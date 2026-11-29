@@ -1,0 +1,118 @@
+diff --git a/apps/web/src/lib/server/domains/api/schemas/conversations.ts b/apps/web/src/lib/server/domains/api/schemas/conversations.ts
+index 2104e9b15..56ab61b09 100644
+--- a/apps/web/src/lib/server/domains/api/schemas/conversations.ts
++++ b/apps/web/src/lib/server/domains/api/schemas/conversations.ts
+@@ -58,6 +58,18 @@ export const ConversationSchema = z.object({
+   createdAt: TimestampSchema,
+ })
+ 
++// An image/file attached to a message (same shape as a ticket message's).
++const MessageAttachmentSchema = z.object({
++  url: z.string().meta({
++    description:
++      'Link to the file. A private file carries a read capability in the query string, minted when the message is read; a file-pipeline link stays valid for 30 to 31 days.',
++    example: '/api/storage/files/2026/06/screenshot.png?read=…&exp=…',
++  }),
++  name: z.string().meta({ example: 'screenshot.png' }),
++  contentType: z.string().meta({ example: 'image/png' }),
++  size: z.number().meta({ description: 'Size in bytes', example: 48213 }),
++})
++
+ // Message schema (GET /conversations/:id/messages)
+ export const MessageSchema = z.object({
+   id: TypeIdSchema.meta({ example: 'conversation_msg_01h455vb4pex5vsknk084sn02q' }),
+@@ -79,6 +91,10 @@ export const MessageSchema = z.object({
+     example: 'Jane Doe',
+   }),
+   content: z.string().meta({ example: 'Hello, I need help with my account.' }),
++  attachments: z
++    .array(MessageAttachmentSchema)
++    .nullable()
++    .meta({ description: 'Image/file attachments, null if none' }),
+   createdAt: TimestampSchema,
+   editedAt: NullableTimestampSchema.meta({
+     description: 'When the author last edited the message, null if never edited',
+diff --git a/apps/web/src/routes/api/v1/conversations/-serialize.ts b/apps/web/src/routes/api/v1/conversations/-serialize.ts
+index 3734aa6f4..d84ff896e 100644
+--- a/apps/web/src/routes/api/v1/conversations/-serialize.ts
++++ b/apps/web/src/routes/api/v1/conversations/-serialize.ts
+@@ -18,7 +18,10 @@ export function serializeConversation(dto: ConversationDTO) {
+   }
+ }
+ 
+-/** Public, stable message shape for the read API. */
++/** Public, stable message shape for the read API. `attachments` are the DTO's
++ *  client form (`attachmentForClient`): each `url` carries a current read
++ *  capability, as on the ticket read API (`serializeTicketMessage`). Without
++ *  them an attachment-only message reads as an empty `content`. */
+ export function serializeMessage(dto: ConversationMessageDTO) {
+   return {
+     id: dto.id,
+@@ -28,6 +31,7 @@ export function serializeMessage(dto: ConversationMessageDTO) {
+     authorPrincipalId: dto.author?.principalId ?? null,
+     authorName: dto.author?.displayName ?? null,
+     content: dto.content,
++    attachments: dto.attachments?.length ? dto.attachments : null,
+     createdAt: dto.createdAt,
+     editedAt: dto.editedAt ?? null,
+   }
+diff --git a/apps/web/src/routes/api/v1/conversations/__tests__/serialize.test.ts b/apps/web/src/routes/api/v1/conversations/__tests__/serialize.test.ts
+index 698e683f3..87fb169c9 100644
+--- a/apps/web/src/routes/api/v1/conversations/__tests__/serialize.test.ts
++++ b/apps/web/src/routes/api/v1/conversations/__tests__/serialize.test.ts
+@@ -75,11 +75,55 @@ describe('serializeMessage', () => {
+       authorPrincipalId: 'principal_a',
+       authorName: 'Agent',
+       content: 'hello',
++      attachments: null,
+       createdAt: '2026-06-05T00:00:00.000Z',
+       editedAt: null,
+     })
+   })
+ 
++  it('returns the attachments of an attachment-only visitor message', () => {
++    const attachment = {
++      url: '/api/storage/files/2026/06/abc-screen.png?read=0123abcd&exp=1780000000000',
++      name: 'screen.png',
++      contentType: 'image/png',
++      size: 48213,
++      fileId: 'file_1',
++      family: 'image',
++    }
++    const m = {
++      id: 'conversation_msg_3',
++      conversationId: 'conversation_1',
++      senderType: 'visitor',
++      content: '',
++      createdAt: '2026-06-05T00:00:00.000Z',
++      author: { principalId: 'principal_v', displayName: 'Sam', avatarUrl: null },
++      attachments: [attachment],
++      isInternal: false,
++      contentJson: null,
++      viaEmail: false,
++      systemEvent: null,
++    } as unknown as ConversationMessageDTO
++    const out = serializeMessage(m)
++    expect(out.content).toBe('')
++    expect(out.attachments).toEqual([attachment])
++  })
++
++  it('reports no attachments as null, also when the DTO omits them', () => {
++    const m = {
++      id: 'conversation_msg_4',
++      conversationId: 'conversation_1',
++      senderType: 'agent',
++      content: 'text only',
++      createdAt: '2026-06-05T00:00:00.000Z',
++      author: null,
++      isInternal: false,
++      contentJson: null,
++      viaEmail: false,
++      systemEvent: null,
++    } as unknown as ConversationMessageDTO
++    expect(serializeMessage(m).attachments).toBeNull()
++  })
++
+   it('handles a system message with no author', () => {
+     const m = {
+       id: 'conversation_msg_2',
