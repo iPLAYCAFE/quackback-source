@@ -1,0 +1,374 @@
+diff --git a/apps/web/src/components/help-center/__tests__/help-center-category-grid.test.tsx b/apps/web/src/components/help-center/__tests__/help-center-category-grid.test.tsx
+index 8cff83b44..cce6edf7e 100644
+--- a/apps/web/src/components/help-center/__tests__/help-center-category-grid.test.tsx
++++ b/apps/web/src/components/help-center/__tests__/help-center-category-grid.test.tsx
+@@ -42,3 +42,12 @@ it('counts articles with the plural rules of the language', () => {
+   expect(screen.getByText('1 article')).toBeInTheDocument()
+   expect(screen.getByText('3 articles')).toBeInTheDocument()
+ })
++
++it('uses the configured default locale in collection links instead of hardcoding en', () => {
++  render(
++    <IntlProvider locale="th">
++      <HelpCenterCategoryGrid categories={[category(2)]} locale="th" />
++    </IntlProvider>
++  )
++  expect(screen.getByRole('link')).toHaveAttribute('href', '/hc/th/collections/1-general')
++})
+diff --git a/apps/web/src/components/help-center/__tests__/help-center-popular-articles.test.tsx b/apps/web/src/components/help-center/__tests__/help-center-popular-articles.test.tsx
+new file mode 100644
+index 000000000..7d04dba04
+--- /dev/null
++++ b/apps/web/src/components/help-center/__tests__/help-center-popular-articles.test.tsx
+@@ -0,0 +1,47 @@
++// @vitest-environment happy-dom
++import { afterEach, expect, it, vi } from 'vitest'
++import { cleanup, render, screen } from '@testing-library/react'
++import { IntlProvider } from 'react-intl'
++
++vi.mock('@tanstack/react-router', () => ({
++  Link: ({ to, children }: { to: string; children: React.ReactNode }) => (
++    <a href={to}>{children}</a>
++  ),
++}))
++
++import { HelpCenterPopularArticles } from '../help-center-popular-articles'
++
++afterEach(cleanup)
++
++const article = {
++  id: 'kb_article_1',
++  urlId: 1,
++  slug: 'about-goodspeed-computer',
++  title: 'เกี่ยวกับ Goodspeed Computer',
++  categorySlug: 'goodspeed-support-guides',
++  categoryName: 'คู่มือการใช้งานและข้อมูลบริการ',
++}
++
++it('uses the configured locale in popular article links instead of hardcoding en', () => {
++  render(
++    <IntlProvider locale="th">
++      <HelpCenterPopularArticles articles={[article]} locale="th" />
++    </IntlProvider>
++  )
++  expect(screen.getByRole('link')).toHaveAttribute(
++    'href',
++    '/hc/th/articles/1-about-goodspeed-computer'
++  )
++})
++
++it('falls back to the default en locale when locale is omitted', () => {
++  render(
++    <IntlProvider locale="en">
++      <HelpCenterPopularArticles articles={[article]} />
++    </IntlProvider>
++  )
++  expect(screen.getByRole('link')).toHaveAttribute(
++    'href',
++    '/hc/en/articles/1-about-goodspeed-computer'
++  )
++})
+diff --git a/apps/web/src/components/help-center/ask-ai.tsx b/apps/web/src/components/help-center/ask-ai.tsx
+index 9d6a79253..90b238c77 100644
+--- a/apps/web/src/components/help-center/ask-ai.tsx
++++ b/apps/web/src/components/help-center/ask-ai.tsx
+@@ -57,9 +57,9 @@ export function useAskAiAvailable(
+ }
+ 
+ /** Public help-center article path. */
+-function articleHref(source: AskAiSourceMeta): string {
++function articleHref(source: AskAiSourceMeta, locale?: string): string {
+   return hcArticlePath({
+-    locale: DEFAULT_LOCALE,
++    locale: locale ?? DEFAULT_LOCALE,
+     urlId: source.urlId,
+     slug: source.slug,
+   })
+@@ -67,12 +67,12 @@ function articleHref(source: AskAiSourceMeta): string {
+ 
+ /** Present cited sources as the shared assistant citation shape so the answer
+  *  renders with the same inline citation dots the messenger uses. */
+-function toCitations(sources: AskAiSourceMeta[]): ConversationMessageCitation[] {
++function toCitations(sources: AskAiSourceMeta[], locale?: string): ConversationMessageCitation[] {
+   return sources.map((s) => ({
+     type: 'article',
+     id: s.articleId,
+     title: s.title,
+-    url: articleHref(s),
++    url: articleHref(s, locale),
+   }))
+ }
+ 
+@@ -402,6 +402,8 @@ interface AskAiAnswerPanelProps {
+   state: AskAiState
+   onDismiss: () => void
+   onSourceClick: (source: AskAiSourceMeta) => void
++  /** Content locale for inline article citations; omitted = default locale. */
++  locale?: string
+ }
+ 
+ /**
+@@ -409,7 +411,7 @@ interface AskAiAnswerPanelProps {
+  * question header with spinner while streaming, dismiss control, the streamed
+  * answer with the shared assistant citation dots, and the source/related list.
+  */
+-export function AskAiAnswerPanel({ state, onDismiss, onSourceClick }: AskAiAnswerPanelProps) {
++export function AskAiAnswerPanel({ state, onDismiss, onSourceClick, locale }: AskAiAnswerPanelProps) {
+   const intl = useIntl()
+   if (state.status === 'idle') return null
+   const busy = state.status === 'loading' || state.status === 'streaming'
+@@ -452,7 +454,7 @@ export function AskAiAnswerPanel({ state, onDismiss, onSourceClick }: AskAiAnswe
+       {(state.status === 'streaming' || state.status === 'done') && (
+         <AssistantAnswer
+           text={state.answer}
+-          citations={toCitations(state.citedSources)}
++          citations={toCitations(state.citedSources, locale)}
+           caret={state.status === 'streaming'}
+           onCitationOpen={openCitation}
+         />
+diff --git a/apps/web/src/components/help-center/help-center-locale-switcher.tsx b/apps/web/src/components/help-center/help-center-locale-switcher.tsx
+index 42507c033..d0e10bab0 100644
+--- a/apps/web/src/components/help-center/help-center-locale-switcher.tsx
++++ b/apps/web/src/components/help-center/help-center-locale-switcher.tsx
+@@ -56,7 +56,7 @@ export function HelpCenterLocaleSwitcher({
+       // 1 year, readable by the server for the browser-detect redirect on /hc.
+       document.cookie = `${HC_LOCALE_COOKIE}=${next}; path=/hc; max-age=31536000; samesite=lax`
+     }
+-    const target = localizedHcPath(next, canonicalPath)
++    const target = localizedHcPath(next, canonicalPath, defaultLocale)
+     void navigate({ to: target as string as '/', replace: true })
+   }
+ 
+diff --git a/apps/web/src/components/help-center/help-center-popular-articles.tsx b/apps/web/src/components/help-center/help-center-popular-articles.tsx
+index 7c1aaaf11..8aa7c7b2f 100644
+--- a/apps/web/src/components/help-center/help-center-popular-articles.tsx
++++ b/apps/web/src/components/help-center/help-center-popular-articles.tsx
+@@ -15,9 +15,11 @@ export interface PopularArticle {
+ 
+ interface HelpCenterPopularArticlesProps {
+   articles: PopularArticle[]
++  /** Content locale (domains/languages §2); omitted = default locale links. */
++  locale?: string
+ }
+ 
+-export function HelpCenterPopularArticles({ articles }: HelpCenterPopularArticlesProps) {
++export function HelpCenterPopularArticles({ articles, locale }: HelpCenterPopularArticlesProps) {
+   if (articles.length === 0) return null
+ 
+   return (
+@@ -31,7 +33,7 @@ export function HelpCenterPopularArticles({ articles }: HelpCenterPopularArticle
+             key={article.id}
+             to={
+               hcArticlePath({
+-                locale: DEFAULT_LOCALE,
++                locale: locale ?? DEFAULT_LOCALE,
+                 urlId: article.urlId,
+                 slug: article.slug,
+               }) as '/hc'
+diff --git a/apps/web/src/components/help-center/help-center-search.tsx b/apps/web/src/components/help-center/help-center-search.tsx
+index 2d2c57361..cc48ee1d3 100644
+--- a/apps/web/src/components/help-center/help-center-search.tsx
++++ b/apps/web/src/components/help-center/help-center-search.tsx
+@@ -204,6 +204,7 @@ export function HelpCenterHeroSearch({ askAiEnabled = false, locale }: HelpCente
+             state={askAiState}
+             onDismiss={dismissAnswer}
+             onSourceClick={handleSourceClick}
++            locale={locale}
+           />
+         </div>
+       )}
+diff --git a/apps/web/src/components/widget/widget-help.tsx b/apps/web/src/components/widget/widget-help.tsx
+index a349e2ecb..b7dd3485c 100644
+--- a/apps/web/src/components/widget/widget-help.tsx
++++ b/apps/web/src/components/widget/widget-help.tsx
+@@ -247,6 +247,7 @@ export function WidgetHelp({
+                 state={askAiState}
+                 onDismiss={dismissAnswer}
+                 onSourceClick={(source) => onArticleSelect?.(source.slug)}
++                locale={intl.locale}
+               />
+             </div>
+           )}
+diff --git a/apps/web/src/lib/shared/__tests__/help-center-url.test.ts b/apps/web/src/lib/shared/__tests__/help-center-url.test.ts
+index c96beba24..6a8774e1e 100644
+--- a/apps/web/src/lib/shared/__tests__/help-center-url.test.ts
++++ b/apps/web/src/lib/shared/__tests__/help-center-url.test.ts
+@@ -78,6 +78,14 @@ describe('localizedHcPath', () => {
+   it('prefixes an article path', () => {
+     expect(localizedHcPath('fr', '/hc/articles/id-slug')).toBe('/hc/fr/articles/id-slug')
+   })
++
++  it('uses an explicit non-English defaultLocale to keep its homepage unprefixed', () => {
++    expect(localizedHcPath('th', '/hc', 'th')).toBe('/hc')
++    expect(localizedHcPath('en', '/hc', 'th')).toBe('/hc/en')
++    expect(localizedHcPath('th', '/hc/collections/guides', 'th')).toBe(
++      '/hc/th/collections/guides'
++    )
++  })
+ })
+ 
+ describe('parseHcLocalePath', () => {
+@@ -121,6 +129,17 @@ describe('parseHcLocalePath', () => {
+       canonicalPath: '/hc/zz/categories/billing',
+     })
+   })
++
++  it('honors an explicit non-English defaultLocale on bare /hc and unprefixed paths', () => {
++    expect(parseHcLocalePath('/hc', ['th', 'en'], 'th')).toEqual({
++      locale: 'th',
++      canonicalPath: '/hc',
++    })
++    expect(parseHcLocalePath('/hc/categories/billing', ['th'], 'th')).toEqual({
++      locale: 'th',
++      canonicalPath: '/hc/categories/billing',
++    })
++  })
+ })
+ 
+ describe('resolveHcLandingLocale', () => {
+diff --git a/apps/web/src/lib/shared/help-center-sitemap.ts b/apps/web/src/lib/shared/help-center-sitemap.ts
+index ad3576175..a9d254a87 100644
+--- a/apps/web/src/lib/shared/help-center-sitemap.ts
++++ b/apps/web/src/lib/shared/help-center-sitemap.ts
+@@ -123,7 +123,7 @@ export function buildHelpCenterSitemapUrlsMultiLocale(
+   const at = urlMaker(baseUrl)
+ 
+   const landingByLocale = new Map(
+-    perLocale.map(({ locale }) => [locale, at(localizedHcPath(locale, '/hc'))])
++    perLocale.map(({ locale }) => [locale, at(localizedHcPath(locale, '/hc', defaultLocale))])
+   )
+   for (const locale of landingByLocale.keys()) {
+     urls.push({
+diff --git a/apps/web/src/lib/shared/help-center-url.ts b/apps/web/src/lib/shared/help-center-url.ts
+index 3ca01ad85..bb54e7975 100644
+--- a/apps/web/src/lib/shared/help-center-url.ts
++++ b/apps/web/src/lib/shared/help-center-url.ts
+@@ -40,29 +40,34 @@ export function hcCollectionPath(opts: { locale: string; urlId: number; slug: st
+  * path — including default-locale articles and collections — carries the
+  * locale (`/hc/en/articles/...`).
+  */
+-export function localizedHcPath(locale: string, path: string): string {
++export function localizedHcPath(
++  locale: string,
++  path: string,
++  defaultLocale: string = DEFAULT_LOCALE
++): string {
+   const isHome = path === '/hc' || path === '/hc/'
+-  if (isHome) return locale === DEFAULT_LOCALE ? '/hc' : `/hc/${locale}`
++  if (isHome) return locale === defaultLocale ? '/hc' : `/hc/${locale}`
+   const rest = path.replace(/^\/hc/, '')
+   return `/hc/${locale}${rest}`
+ }
+ 
+ /**
+  * Inverse of {@link localizedHcPath}: given an actual /hc/* pathname and the
+- * set of enabled additional locales, recover which locale it's in and the
+- * canonical (unprefixed) path. A first segment that isn't an enabled locale
+- * is treated as default-locale content (so `/hc/categories/x` is never
+- * mistaken for locale "categories").
++ * set of enabled locales, recover which locale it's in and the canonical
++ * (unprefixed) path. A first segment that isn't an enabled locale is treated as
++ * default-locale content (so `/hc/categories/x` is never mistaken for locale
++ * "categories").
+  */
+ export function parseHcLocalePath(
+   pathname: string,
+-  enabledLocales: string[]
++  enabledLocales: string[],
++  defaultLocale: string = DEFAULT_LOCALE
+ ): { locale: string; canonicalPath: string } {
+   const match = /^\/hc\/([^/]+)(\/.*)?$/.exec(pathname)
+   if (match && enabledLocales.includes(match[1])) {
+     return { locale: match[1], canonicalPath: `/hc${match[2] ?? ''}` }
+   }
+-  return { locale: DEFAULT_LOCALE, canonicalPath: pathname }
++  return { locale: defaultLocale, canonicalPath: pathname }
+ }
+ 
+ /**
+diff --git a/apps/web/src/routes/_portal/hc.tsx b/apps/web/src/routes/_portal/hc.tsx
+index 0baf4d429..dc41f16ed 100644
+--- a/apps/web/src/routes/_portal/hc.tsx
++++ b/apps/web/src/routes/_portal/hc.tsx
+@@ -41,10 +41,11 @@ function HelpCenterLayoutRoute() {
+   const pathname = useRouterState({ select: (s) => s.location.pathname })
+   const additionalLocales = helpCenterConfig?.locales?.additional ?? []
+   const defaultLocale = helpCenterConfig?.locales?.default ?? 'en'
+-  const { locale, canonicalPath } = parseHcLocalePath(pathname, [
+-    defaultLocale,
+-    ...additionalLocales,
+-  ])
++  const { locale, canonicalPath } = parseHcLocalePath(
++    pathname,
++    [defaultLocale, ...additionalLocales],
++    defaultLocale
++  )
+ 
+   return (
+     <AreaMessages area="helpCenter" messages={messages}>
+diff --git a/apps/web/src/routes/_portal/hc/$locale/index.tsx b/apps/web/src/routes/_portal/hc/$locale/index.tsx
+index 416b2bdc9..f222b647d 100644
+--- a/apps/web/src/routes/_portal/hc/$locale/index.tsx
++++ b/apps/web/src/routes/_portal/hc/$locale/index.tsx
+@@ -58,6 +58,7 @@ export const Route = createFileRoute('/_portal/hc/$locale/')({
+ 
+     return {
+       categories,
++      defaultLocale: helpCenterConfig?.locales?.default ?? 'en',
+       // Unset chrome falls back to the default copy in the app's language,
+       // on the page and in its metadata.
+       title: chrome?.homepageTitle || null,
+@@ -72,9 +73,9 @@ export const Route = createFileRoute('/_portal/hc/$locale/')({
+   },
+   head: ({ loaderData, params, matches }) => {
+     if (!loaderData) return {}
+-    const { workspaceName, logoUrl } = loaderData
++    const { workspaceName, logoUrl, defaultLocale } = loaderData
+     const { helpUrl } = helpCenterHeadPortal(matches)
+-    const canonicalUrl = helpUrl(localizedHcPath(params.locale, '/hc'))
++    const canonicalUrl = helpUrl(localizedHcPath(params.locale, '/hc', defaultLocale))
+     const messages = helpCenterHeadMessages(matches)
+     const { title, description } = landingCopy(
+       loaderData.title,
+diff --git a/apps/web/src/routes/_portal/hc/index.tsx b/apps/web/src/routes/_portal/hc/index.tsx
+index c65ff898d..2f2e0df85 100644
+--- a/apps/web/src/routes/_portal/hc/index.tsx
++++ b/apps/web/src/routes/_portal/hc/index.tsx
+@@ -16,6 +16,7 @@ import {
+   listPopularPublicArticlesFn,
+ } from '@/lib/server/functions/help-center'
+ import { HC_LOCALE_COOKIE, resolveHcLandingLocale } from '@/lib/shared/help-center-url'
++import { DEFAULT_LOCALE } from '@/lib/shared/i18n'
+ import type { HelpCenterConfig } from '@/lib/shared/types/settings'
+ import { landingCopy } from '@/components/help-center/help-center-landing-copy'
+ import { useHelpCenterLandingCopy } from '@/components/help-center/use-help-center-landing-copy'
+@@ -117,6 +118,7 @@ function HelpCenterLandingPage() {
+   const { categories, popularArticles, helpCenterConfig } = Route.useLoaderData()
+   const settings = useWorkspaceSettings()
+   const askAiEnabled = !!settings?.featureFlags?.helpCenter
++  const defaultLocale = helpCenterConfig?.locales?.default ?? DEFAULT_LOCALE
+ 
+   const { title, description } = useHelpCenterLandingCopy(helpCenterConfig)
+   const collectionCount = getTopLevelCategories(categories).length
+@@ -124,7 +126,7 @@ function HelpCenterLandingPage() {
+   return (
+     <>
+       <HelpCenterHero variant="home" title={title} description={description}>
+-        <HelpCenterHeroSearch askAiEnabled={askAiEnabled} />
++        <HelpCenterHeroSearch askAiEnabled={askAiEnabled} locale={defaultLocale} />
+       </HelpCenterHero>
+ 
+       <section
+@@ -146,10 +148,10 @@ function HelpCenterLandingPage() {
+             </span>
+           )}
+         </div>
+-        <HelpCenterCategoryGrid categories={categories} />
++        <HelpCenterCategoryGrid categories={categories} locale={defaultLocale} />
+       </section>
+ 
+-      <HelpCenterPopularArticles articles={popularArticles} />
++      <HelpCenterPopularArticles articles={popularArticles} locale={defaultLocale} />
+     </>
+   )
+ }
