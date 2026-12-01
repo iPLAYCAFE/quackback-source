@@ -18,7 +18,7 @@
   "overlayProfile": "unified34-workers-ai",
   "schemaDigest": "30e3cc8faa7a361251e77df705fac9cb21d860cfb8f2f90d3a3173a52e02aaf0",
   "ledgerLength": 308,
-  "servedImageDigest": "pending image build",
+  "servedImageDigest": "sha256:d1aa2b2aeb68b00193b0bc5113db56a34a8dd110c812037e025f7ce24c91d38d",
   "servedAt": "pending rollout",
   "patches": [
     {
