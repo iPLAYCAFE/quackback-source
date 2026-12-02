@@ -29,7 +29,7 @@ git clone --quiet --no-checkout "$upstream" "$target"
 git -C "$target" config core.longpaths true
 git -C "$target" checkout --quiet --detach "$commit"
 [ "$(git -C "$target" rev-parse HEAD)" = "$commit" ] || { echo "commit mismatch" >&2; exit 1; }
-[ "$(sha256sum "$target/bun.lock" | cut -d' ' -f1)" = "$lock" ] || { echo "bun.lock mismatch" >&2; exit 1; }
+[ "$(cd "$target" && sha256sum bun.lock | cut -d' ' -f1)" = "$lock" ] || { echo "bun.lock mismatch" >&2; exit 1; }
 
 withheld=0
 while IFS= read -r line; do
@@ -44,7 +44,7 @@ while IFS= read -r line; do
   esac
 done < "$rdir/series"
 
-[ "$(sha256sum "$target/bun.lock" | cut -d' ' -f1)" = "$lock" ] || { echo "a patch changed bun.lock" >&2; exit 1; }
+[ "$(cd "$target" && sha256sum bun.lock | cut -d' ' -f1)" = "$lock" ] || { echo "a patch changed bun.lock" >&2; exit 1; }
 if [ "$withheld" -gt 0 ]; then
   echo "NOTE: $withheld patch(es) are withheld under coordinated disclosure; this tree is not yet the complete source of $release."
 fi
