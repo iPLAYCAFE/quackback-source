@@ -77,12 +77,11 @@
     },
     {
       "order": 8,
-      "file": null,
-      "overlayId": null,
+      "file": "patches/08-oauth-expansion-consent.patch",
+      "overlayId": "oauth-expansion-consent",
       "sha256": "32a8d576900c09496498cd125a67623c580e6299d24cf817a8de102fd1e96cbb",
-      "summary": "Withheld under coordinated disclosure; published when the embargo ends.",
-      "status": "withheld",
-      "reason": "security embargo"
+      "summary": "Require re-consent when an MCP OAuth authorize request widens scopes beyond stored consent (published 2026-12-02 after 30-day disclosure window, GHSA-qf8r-26rq-cg5m)",
+      "status": "public"
     },
     {
       "order": 9,
@@ -142,21 +141,19 @@
     },
     {
       "order": 16,
-      "file": null,
-      "overlayId": null,
+      "file": "patches/16-customer-upload-policy.patch",
+      "overlayId": "customer-upload-policy",
       "sha256": "064f5edc893e8577e090c8b7be89ae968ef6abbf020cb2bfd3a7b488b5f49b6c",
-      "summary": "Withheld under coordinated disclosure; published when the embargo ends.",
-      "status": "withheld",
-      "reason": "security embargo"
+      "summary": "Enforce customer upload allowlist blocking executables, scripts, and active content with sniffed media-type validation (published 2026-12-02 after 30-day disclosure window, GHSA-w6w3-rv8p-383g)",
+      "status": "public"
     },
     {
       "order": 17,
-      "file": null,
-      "overlayId": null,
+      "file": "patches/17-pipeline-files-proxy.patch",
+      "overlayId": "pipeline-files-proxy",
       "sha256": "7458db3b3299f67bee8e75b85245d29c9132d3d09023b6549aa679da89f8e820",
-      "summary": "Withheld under coordinated disclosure; published when the embargo ends.",
-      "status": "withheld",
-      "reason": "depends on, and describes, a patch under security embargo"
+      "summary": "Proxy /api/storage/$ files/ keys with attachment, sandbox CSP, and nosniff headers (published 2026-12-02 after 30-day disclosure window)",
+      "status": "public"
     },
     {
       "order": 18,
@@ -167,5 +164,5 @@
       "status": "public"
     }
   ],
-  "complete": false
+  "complete": true
 }

@@ -63,30 +63,30 @@
     },
     {
       "order": 6,
-      "file": null,
-      "overlayId": null,
+      "file": "patches/07-oauth-expansion-consent.patch",
+      "overlayId": "oauth-expansion-consent",
       "sha256": "e57115d3bd6d9b2eff9733e44210bc9c451c959c0fbdbbbb29e0cdad84e3fc99",
-      "summary": "Withheld under coordinated disclosure; published when the embargo ends.",
-      "status": "withheld",
-      "reason": "security embargo"
+      "summary": "Require re-consent when an MCP OAuth authorize request widens scopes beyond stored consent (published 2026-12-02 after 30-day disclosure window, GHSA-qf8r-26rq-cg5m)",
+      "status": "public",
+      "published": true
     },
     {
       "order": 7,
-      "file": null,
-      "overlayId": null,
+      "file": "patches/08-customer-upload-policy.patch",
+      "overlayId": "customer-upload-policy",
       "sha256": "e3e45ee5670b71a12302cdc48a742b4db1f6b5730de4f7cf399cb4ce9c04ee53",
-      "summary": "Withheld under coordinated disclosure; published when the embargo ends.",
-      "status": "withheld",
-      "reason": "security embargo"
+      "summary": "Enforce customer upload allowlist blocking executables, scripts, and active content with sniffed media-type validation (published 2026-12-02 after 30-day disclosure window, GHSA-w6w3-rv8p-383g)",
+      "status": "public",
+      "published": true
     },
     {
       "order": 8,
-      "file": null,
-      "overlayId": null,
+      "file": "patches/09-pipeline-files-proxy.patch",
+      "overlayId": "pipeline-files-proxy",
       "sha256": "e72dbdc690d02aca2ce6c663a2458c8d405de882f3e85dd840d2d1deff106906",
-      "summary": "Withheld under coordinated disclosure; published when the embargo ends.",
-      "status": "withheld",
-      "reason": "depends on, and describes, a patch under security embargo"
+      "summary": "Proxy /api/storage/$ files/ keys with attachment, sandbox CSP, and nosniff headers (published 2026-12-02 after 30-day disclosure window)",
+      "status": "public",
+      "published": true
     },
     {
       "order": 9,
@@ -157,7 +157,7 @@
       "file": "patches/19-admin-panels-user-attributes.patch",
       "overlayId": "admin-panels-user-attributes",
       "sha256": "ed192c6efd2b68807905e51dec07a01ef0e139aadfc4308e76de57ca8a028d4f",
-      "summary": "The admin inbox contact card and the admin post view's customer context show the person's custom user attributes (values from user.metadata, with Settings \u2192 People labels and order when the viewer may read the definitions); parseUserAttributes moves to lib/shared",
+      "summary": "The admin inbox contact card and the admin post view's customer context show the person's custom user attributes (values from user.metadata, with Settings → People labels and order when the viewer may read the definitions); parseUserAttributes moves to lib/shared",
       "status": "public"
     },
     {
@@ -213,5 +213,5 @@
       "published": true
     }
   ],
-  "complete": false
+  "complete": true
 }

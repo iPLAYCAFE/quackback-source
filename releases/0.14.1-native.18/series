@@ -8,7 +8,7 @@
 05-native-evidence.patch
 06-trusted-proxy-peers.patch
 07-native-ledger-guard.patch
-#WITHHELD 08-withheld.patch sha256=32a8d576900c09496498cd125a67623c580e6299d24cf817a8de102fd1e96cbb
+08-oauth-expansion-consent.patch
 09-help-center-native-private.patch
 10-ai-log-safety.patch
 11-bound-evidence-delete.patch
