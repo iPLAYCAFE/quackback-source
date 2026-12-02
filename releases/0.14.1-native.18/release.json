@@ -77,12 +77,11 @@
     },
     {
       "order": 8,
-      "file": null,
-      "overlayId": null,
+      "file": "patches/08-oauth-expansion-consent.patch",
+      "overlayId": "oauth-expansion-consent",
       "sha256": "32a8d576900c09496498cd125a67623c580e6299d24cf817a8de102fd1e96cbb",
-      "summary": "Withheld under coordinated disclosure; published when the embargo ends.",
-      "status": "withheld",
-      "reason": "security embargo"
+      "summary": "Require re-consent when an MCP OAuth authorize request widens scopes beyond stored consent (published 2026-12-02 after 30-day disclosure window, GHSA-qf8r-26rq-cg5m)",
+      "status": "public"
     },
     {
       "order": 9,
@@ -205,5 +204,5 @@
       "status": "public"
     }
   ],
-  "complete": false
+  "complete": true
 }

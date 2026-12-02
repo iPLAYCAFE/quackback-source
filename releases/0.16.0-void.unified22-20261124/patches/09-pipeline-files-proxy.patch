@@ -1,0 +1,187 @@
+diff --git a/apps/web/src/routes/api/storage/$.ts b/apps/web/src/routes/api/storage/$.ts
+index a2ade51d436f157290990aeaaf24f12229a78545..dab0bd2372690fe8b0f163a5f0fcffd22bc0257f 100644
+--- a/apps/web/src/routes/api/storage/$.ts
++++ b/apps/web/src/routes/api/storage/$.ts
+@@ -2,6 +2,7 @@ import { createFileRoute } from '@tanstack/react-router'
+ import { readBodyWithLimit } from '@/lib/server/utils/read-body'
+ import { logger } from '@/lib/server/logger'
+ import { currentWorkspaceNamespace } from '@/lib/server/workspaces/workspace-keyed'
++import { PIPELINE_FILES_PREFIX } from '@/lib/shared/files/file-types'
+ import {
+   downloadHeaders,
+   forcesProxy,
+@@ -422,11 +423,15 @@ async function serveStorageGet(request: Request): Promise<Response> {
+   // download. And a portal font, fetched in CORS mode by @font-face.
+   // Explicit downloads also stay on this origin: an embedding host's frame-src
+   // policy can block a bucket redirect before its attachment header is read.
++  // A pipeline file (`files/…`) is always proxied: a redirect skips the
++  // attachment, sandbox and nosniff headers below, so a stored text/html would
++  // open as a page from the bucket.
+   const forceProxy =
+-    downloadName !== null
+-    || url.searchParams.has('email')
+-    || url.searchParams.has('proxy')
+-    || forcesProxy(key)
++    downloadName !== null ||
++    url.searchParams.has('email') ||
++    url.searchParams.has('proxy') ||
++    forcesProxy(key) ||
++    key.startsWith(`${PIPELINE_FILES_PREFIX}/`)
+   const requestedRange = request.headers.get('range')
+   if (requestedRange && !isSingleByteRange(requestedRange)) {
+     return new Response(null, { status: 416, headers: { 'Accept-Ranges': 'bytes' } })
+diff --git a/apps/web/src/routes/api/storage/__tests__/storage-files-always-proxied.test.ts b/apps/web/src/routes/api/storage/__tests__/storage-files-always-proxied.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d9c785bfffde3773cbdd799355fac47c842f14cd
+--- /dev/null
++++ b/apps/web/src/routes/api/storage/__tests__/storage-files-always-proxied.test.ts
+@@ -0,0 +1,115 @@
++/**
++ * A pipeline file (`files/…`) is always served through this route's proxy, so
++ * its attachment, sandbox and nosniff headers apply even when S3_PROXY is off
++ * and the request carries no `?proxy`: a stored text/html must never be a
++ * redirect to the bucket, where the browser would open it as a page.
++ */
++import { beforeEach, describe, expect, it, vi } from 'vitest'
++
++const mockConfig = { s3Proxy: false }
++
++const getS3Object = vi.fn(async (_key: string, _range?: string) => ({
++  body: new Blob([new TextEncoder().encode('<html><script>alert(1)</script></html>')]).stream(),
++  contentType: 'text/html',
++  contentLength: 38,
++}))
++
++const generatePresignedGetUrl = vi.fn(
++  async (_key: string, _expiresIn?: number, _downloadName?: string, _contentType?: string) =>
++    'https://s3.example.com/presigned'
++)
++
++vi.mock('@/lib/server/config', () => ({ config: mockConfig }))
++vi.mock('@/lib/server/storage/s3', () => ({
++  isS3Usable: vi.fn(() => true),
++  getStorageSigningSecret: vi.fn(() => 'test-secret'),
++  isPublicStorageKey: vi.fn((key: string) => key.startsWith('logos/')),
++  hasExpiringReadToken: vi.fn((key: string) => key.startsWith('files/')),
++  verifyStorageReadToken: vi.fn(
++    (_secret: string, _key: string, sig: string | null) => sig === 'ok'
++  ),
++  isPreNamespaceObject: vi.fn(async () => false),
++  getS3Object,
++  generatePresignedGetUrl,
++  StorageUnavailableError: class StorageUnavailableError extends Error {},
++}))
++
++const { handleStorageGet } = await import('../$')
++
++const get = (path: string) =>
++  handleStorageGet({ request: new Request(`https://app.example.com${path}`) })
++
++const FILE_KEY = 'files/2026/10/3f2b8c1e-1a2b-4c3d-9e8f-0123456789ab-page.html'
++
++beforeEach(() => {
++  mockConfig.s3Proxy = false
++  getS3Object.mockClear()
++  generatePresignedGetUrl.mockClear()
++})
++
++describe('GET /api/storage/files/…, without S3_PROXY and without ?proxy', () => {
++  it('serves a stored text/html as a sandboxed download from this origin, with no redirect', async () => {
++    const exp = Date.now() + 3_600_000
++    const res = await get(`/api/storage/${FILE_KEY}?read=ok&exp=${exp}`)
++    expect(res.status).toBe(200)
++    expect(res.headers.get('Location')).toBeNull()
++    expect(res.headers.get('Content-Type')).toBe('text/html')
++    expect(res.headers.get('Content-Disposition')).toBe('attachment; filename="page.html"')
++    expect(res.headers.get('Content-Security-Policy')).toBe("sandbox; default-src 'none'")
++    expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff')
++    expect(getS3Object).toHaveBeenCalledWith(FILE_KEY)
++    expect(generatePresignedGetUrl).not.toHaveBeenCalled()
++  })
++
++  it('serves a stored PDF as a sandboxed download too, never inline from this origin', async () => {
++    const pdfKey = 'files/2026/10/7a1c2d3e-1a2b-4c3d-9e8f-0123456789ab-report.pdf'
++    const exp = Date.now() + 3_600_000
++    getS3Object.mockResolvedValueOnce({
++      body: new Blob([new TextEncoder().encode('%PDF-1.7\n')]).stream(),
++      contentType: 'application/pdf',
++      contentLength: 9,
++    })
++    // The second request is answered from the proxy cache, which carries the same headers.
++    for (const round of ['first', 'cached']) {
++      const res = await get(`/api/storage/${pdfKey}?read=ok&exp=${exp}`)
++      expect(res.status, round).toBe(200)
++      expect(res.headers.get('Location'), round).toBeNull()
++      expect(res.headers.get('Content-Type'), round).toBe('application/pdf')
++      expect(res.headers.get('Content-Disposition'), round).toBe(
++        'attachment; filename="report.pdf"'
++      )
++      expect(res.headers.get('Content-Security-Policy'), round).toBe("sandbox; default-src 'none'")
++      expect(res.headers.get('X-Content-Type-Options'), round).toBe('nosniff')
++    }
++    expect(getS3Object).toHaveBeenCalledTimes(1)
++    expect(generatePresignedGetUrl).not.toHaveBeenCalled()
++  })
++
++  it('still serves a PDF under another prefix inline, as the brands do under S3_PROXY', async () => {
++    getS3Object.mockResolvedValueOnce({
++      body: new Blob([new TextEncoder().encode('%PDF-1.7\n')]).stream(),
++      contentType: 'application/pdf',
++      contentLength: 9,
++    })
++    const res = await get(
++      '/api/storage/chat-files/2026/10/7a1c2d3e-1a2b-4c3d-9e8f-0123456789ab-other.pdf?read=ok&proxy=1'
++    )
++    expect(res.status).toBe(200)
++    expect(res.headers.get('Content-Disposition')).toBeNull()
++    expect(res.headers.get('Content-Security-Policy')).toBeNull()
++    expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff')
++  })
++
++  it('still requires the read capability', async () => {
++    const res = await get(`/api/storage/${FILE_KEY}`)
++    expect(res.status).toBe(403)
++    expect(getS3Object).not.toHaveBeenCalled()
++  })
++
++  it('leaves every other prefix on its redirect', async () => {
++    const res = await get('/api/storage/chat-files/2026/09/abc-page.html?read=ok')
++    expect(res.status).toBe(302)
++    expect(res.headers.get('Location')).toBe('https://s3.example.com/presigned')
++    expect(getS3Object).not.toHaveBeenCalled()
++  })
++})
+diff --git a/apps/web/src/routes/api/storage/__tests__/storage-files-read.test.ts b/apps/web/src/routes/api/storage/__tests__/storage-files-read.test.ts
+index e21b4f1d0fc5535cd22bf96d83a933c2cdb783b0..4f5a0a11bb6c1b8c99ca0ca1fa088feb7c397220 100644
+--- a/apps/web/src/routes/api/storage/__tests__/storage-files-read.test.ts
++++ b/apps/web/src/routes/api/storage/__tests__/storage-files-read.test.ts
+@@ -102,24 +102,15 @@ describe('GET /api/storage/files/… read links', () => {
+     expect(res.headers.get('Cache-Control')).toBe('private, max-age=600, immutable')
+   })
+ 
+-  it('presigns the redirect for no longer than the link has left', async () => {
++  it('serves a files/ key from this origin without ?proxy, never redirecting to the bucket', async () => {
+     const url = getPublicUrlOrNull(FILE_KEY)!
+     const exp = Number(new URL(url, 'https://x.invalid').searchParams.get('exp'))
+     vi.setSystemTime(exp - 3_600_500)
+     const res = await get(url)
+-    expect(res.status).toBe(302)
+-    expect(generatePresignedGetUrl.mock.calls[0]![1]).toBe(3600)
+-  })
+-
+-  it('presigns for 48 hours while the link has longer left', async () => {
+-    await get(getPublicUrlOrNull(FILE_KEY)!)
+-    expect(generatePresignedGetUrl.mock.calls[0]![1]).toBe(172_800)
+-  })
+-
+-  it('keeps the redirect uncached', async () => {
+-    const res = await get(getPublicUrlOrNull(FILE_KEY)!)
+-    expect(res.status).toBe(302)
+-    expect(res.headers.get('Cache-Control')).toBe('private, no-store')
++    expect(res.status).toBe(200)
++    expect(res.headers.get('Location')).toBeNull()
++    expect(generatePresignedGetUrl).not.toHaveBeenCalled()
++    expect(res.headers.get('Cache-Control')).toBe('private, max-age=3600, immutable')
+   })
+ })
+ 

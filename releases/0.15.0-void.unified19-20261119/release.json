@@ -69,31 +69,28 @@
     },
     {
       "order": 7,
-      "file": null,
-      "overlayId": null,
+      "file": "patches/07-oauth-expansion-consent.patch",
+      "overlayId": "oauth-expansion-consent",
       "sha256": "becdc66b070915a716839a7ddf7a50ba9fa8a0fc8d09e62db3f3da6cfc248ddc",
-      "summary": "Withheld under coordinated disclosure; published when the embargo ends.",
-      "status": "withheld",
-      "reason": "security embargo"
+      "summary": "Require re-consent when an MCP OAuth authorize request widens scopes beyond stored consent (published 2026-12-02 after 30-day disclosure window, GHSA-qf8r-26rq-cg5m)",
+      "status": "public"
     },
     {
       "order": 8,
-      "file": null,
-      "overlayId": null,
+      "file": "patches/08-customer-upload-policy.patch",
+      "overlayId": "customer-upload-policy",
       "sha256": "7261ca4d2df6068a82b50e7a8d2d0d568087ee989a2ca4a11989ce0d6c69efcf",
-      "summary": "Withheld under coordinated disclosure; published when the embargo ends.",
-      "status": "withheld",
-      "reason": "security embargo"
+      "summary": "Enforce customer upload allowlist blocking executables, scripts, and active content with sniffed media-type validation (published 2026-12-02 after 30-day disclosure window, GHSA-w6w3-rv8p-383g)",
+      "status": "public"
     },
     {
       "order": 9,
-      "file": null,
-      "overlayId": null,
+      "file": "patches/09-pipeline-files-proxy.patch",
+      "overlayId": "pipeline-files-proxy",
       "sha256": "e966d044d3f3f2ce3b7e03fc9e604a7f5cae311dddd89858b39e3f0e327b68e2",
-      "summary": "Withheld under coordinated disclosure; published when the embargo ends.",
-      "status": "withheld",
-      "reason": "depends on, and describes, a patch under security embargo"
+      "summary": "Proxy /api/storage/$ files/ keys with attachment, sandbox CSP, and nosniff headers (published 2026-12-02 after 30-day disclosure window)",
+      "status": "public"
     }
   ],
-  "complete": false
+  "complete": true
 }

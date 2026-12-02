@@ -71,30 +71,27 @@
     },
     {
       "order": 7,
-      "file": null,
-      "overlayId": null,
+      "file": "patches/07-oauth-expansion-consent.patch",
+      "overlayId": "oauth-expansion-consent",
       "sha256": "635ebac25032b3b949ce0c394cf1f1cb44d1486b490936ca06b01431535ac8af",
-      "summary": "Withheld under coordinated disclosure; published when the embargo ends.",
-      "status": "withheld",
-      "reason": "security embargo"
+      "summary": "Require re-consent when an MCP OAuth authorize request widens scopes beyond stored consent (published 2026-12-02 after 30-day disclosure window, GHSA-qf8r-26rq-cg5m)",
+      "status": "public"
     },
     {
       "order": 8,
-      "file": null,
-      "overlayId": null,
+      "file": "patches/08-customer-upload-policy.patch",
+      "overlayId": "customer-upload-policy",
       "sha256": "fe7295817aa9a572de786fdc0f5f5a22e08d3bb38c06f6cfb877c366cf741eba",
-      "summary": "Withheld under coordinated disclosure; published when the embargo ends.",
-      "status": "withheld",
-      "reason": "security embargo"
+      "summary": "Enforce customer upload allowlist blocking executables, scripts, and active content with sniffed media-type validation (published 2026-12-02 after 30-day disclosure window, GHSA-w6w3-rv8p-383g)",
+      "status": "public"
     },
     {
       "order": 9,
-      "file": null,
-      "overlayId": null,
+      "file": "patches/09-pipeline-files-proxy.patch",
+      "overlayId": "pipeline-files-proxy",
       "sha256": "817cf9b2ae12379a6edb113e91c9ef88ea81d46b4abbdd73ddeb09b76516b792",
-      "summary": "Withheld under coordinated disclosure; published when the embargo ends.",
-      "status": "withheld",
-      "reason": "depends on, and describes, a patch under security embargo"
+      "summary": "Proxy /api/storage/$ files/ keys with attachment, sandbox CSP, and nosniff headers (published 2026-12-02 after 30-day disclosure window)",
+      "status": "public"
     },
     {
       "order": 10,
@@ -113,5 +110,5 @@
       "status": "public"
     }
   ],
-  "complete": false
+  "complete": true
 }

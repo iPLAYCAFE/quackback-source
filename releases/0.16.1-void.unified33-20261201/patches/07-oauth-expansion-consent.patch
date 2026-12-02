@@ -1,0 +1,339 @@
+diff --git a/apps/web/src/lib/shared/__tests__/native-mcp-default-grant.test.ts b/apps/web/src/lib/shared/__tests__/native-mcp-default-grant.test.ts
+new file mode 100644
+index 000000000..e8fe11034
+--- /dev/null
++++ b/apps/web/src/lib/shared/__tests__/native-mcp-default-grant.test.ts
+@@ -0,0 +1,208 @@
++// @vitest-environment node
++import { readFileSync, readdirSync } from 'node:fs'
++import { createRequire } from 'node:module'
++import { dirname, join } from 'node:path'
++import { describe, expect, it } from 'vitest'
++import { z } from 'zod'
++import { MCP_AS_SCOPES, MCP_FIRST_CONNECT_SCOPES } from '../api-key-scopes'
++import { CLIENT_REQUESTED_SCOPE_PARAM, clientRequestedFromConsentSearch, consentGrantScope,
++  defaultSelectedScopes, parseScopeList, rewriteMcpAuthorizePostRequest, rewriteMcpAuthorizeRequest } from '../mcp-consent-scopes'
++
++// Execute the locked provider's actual authorize decision function with bounded
++// synthetic ports. This is not the blocked historical Node/Auth classifier:
++// no full auth instance, session/network adapter, token mint or external caller.
++const folder = dirname(createRequire(import.meta.url).resolve('@better-auth/oauth-provider'))
++const providerFile = readdirSync(folder).find(name => /^authorize-.*\.mjs$/.test(name))
++if (!providerFile) throw new Error('Locked provider authorize source is missing')
++const primary = readFileSync(join(folder, providerFile), 'utf8')
++const start = primary.indexOf('async function authorizeEndpoint(')
++const end = primary.indexOf('function serializeAuthorizationQuery(', start)
++if (start < 0 || end < start) throw new Error('Locked provider authorize boundary changed')
++const authorizeSource = primary.slice(start, end)
++const parametersStart=primary.indexOf('function getAuthorizationRequestParameters(')
++const parametersEnd=primary.indexOf('const handleRedirect =',parametersStart)
++if(parametersStart<0||parametersEnd<parametersStart)throw new Error('Locked request parameter boundary changed')
++const getAuthorizationRequestParameters=new Function('isRecord',`${primary.slice(parametersStart,parametersEnd)}; return getAuthorizationRequestParameters`)(
++  (value:unknown)=>typeof value==='object'&&value!==null&&!Array.isArray(value))
++
++const introspectFile = readdirSync(folder).find(name => /^introspect-.*\.mjs$/.test(name))
++if(!introspectFile)throw new Error('Locked provider schema source is missing')
++const schemas = readFileSync(join(folder,introspectFile),'utf8')
++const schemaStart = schemas.indexOf('const authorizationQuerySchema =')
++const schemaEnd = schemas.indexOf('const storedAuthorizationQuerySchema =',schemaStart)
++const promptStart = schemas.indexOf('const authorizationPromptTokenSchema =')
++const promptEnd = schemas.indexOf('/** Canonical RFC 7517',promptStart)
++if([schemaStart,schemaEnd,promptStart,promptEnd].some(value=>value<0))throw new Error('Locked provider schema boundary changed')
++const authorizationPromptSchema = new Function('z',`${schemas.slice(promptStart,promptEnd)}; return authorizationPromptSchema`)(z)
++const authorizationQuerySchema = new Function('z','SafeUrlSchema','authorizationPromptSchema','maxAgeSchema','claimsRequestInputSchema','dpopJktSchema','ResourceUriSchema',
++  `${schemas.slice(schemaStart,schemaEnd)}; return authorizationQuerySchema`)(z,z.string(),authorizationPromptSchema,z.unknown(),z.unknown(),z.string(),z.string())
++const parserFolder = dirname(createRequire(createRequire(import.meta.url).resolve('@better-auth/oauth-provider')).resolve('better-call'))
++const parserSource = readFileSync(join(parserFolder,'utils.mjs'),'utf8')
++const parserStart = parserSource.indexOf('const jsonContentTypeRegex =')
++const parserEnd = parserSource.indexOf('function isAPIError(',parserStart)
++if(parserStart<0||parserEnd<parserStart)throw new Error('Locked body parser boundary changed')
++class SyntheticAPIError extends Error {constructor(public status:number){super(String(status))}}
++const getBody = new Function('APIError',`${parserSource.slice(parserStart,parserEnd)}; return getBody`)(SyntheticAPIError) as (request:Request,allowed?:string[])=>Promise<unknown>
++
++const callback = 'https://client.example.test/callback'
++const resource = 'https://feedback.example.test/api/mcp'
++async function nativeAuthorize(request: Request) {
++  const body = request.method === 'POST' ? await getBody(request.clone()) : undefined
++  const query = Object.fromEntries(new URL(request.url).searchParams)
++  const ports = {
++    APIError$1: Error,
++    getAuthorizationRequestParameters,
++    getStringParameter: (value: unknown) => typeof value === 'string' ? value : undefined,
++    authorizationQuerySchema,
++    mapIssuesToOAuthError: () => ({error:'invalid_request'}), authorizationQueryErrorCodesByField: {},
++    authorizeRedirectOnError: () => () => ({kind:'refused'}),
++    oAuthState: {set: async () => {}},
++    serializeAuthorizationQuery: (data: Record<string,string>) => new URLSearchParams(data),
++    parsePrompt: (value: string) => new Set(value.split(' ').filter(Boolean)),
++    getClient: async () => ({clientId: 'synthetic-client', scopes: [...MCP_AS_SCOPES], redirectUris: [callback]}),
++    clientAllowsGrant: () => true,
++    findRegisteredRedirectUri: (values: string[], value: string) => values.includes(value),
++    getRequestedUserInfoClaims: () => [], getSupportedClaims: () => [],
++    isPKCERequired: () => false,
++    isValidOidcClaimsRequest: () => true, canSatisfyEssentialAcrRequest: () => true,
++    resolveResourcePolicy: async () => {},
++    toResourceList: (value: string | undefined) => value ? [value] : [],
++    getSessionFromCtx: async () => ({user: {id: 'synthetic-user'}, session: {id:'synthetic-session',createdAt:new Date()}}),
++    redirectWithPromptCode: (_ctx: unknown, _opts: unknown, prompt: string) => ({kind:'prompt', prompt}),
++    redirectWithPromptNoneError: () => ({kind:'refused'}),
++    redirectWithAuthorizationCode: (_ctx: unknown, _opts: unknown, value: {query: Record<string,string>}) => ({kind:'code', scope:value.query.scope}),
++  }
++  const authorize = new Function(...Object.keys(ports), `${authorizeSource}; return authorizeEndpoint`)(...Object.values(ports))
++  return authorize({request,method:request.method,body,query,context:{adapter:{findOne:async()=>({scopes:[...MCP_AS_SCOPES],resources:[resource]})}}}, {}, {isAuthorize:true}) as Promise<{kind:string;prompt?:string;scope?:string}>
++}
++function original(scope?: string, prompt?: string) {
++  const url = new URL('https://feedback.example.test/api/auth/oauth2/authorize')
++  for (const [key,value] of Object.entries({client_id:'synthetic-client',response_type:'code',redirect_uri:callback,
++    code_challenge:'synthetic-pkce-challenge',code_challenge_method:'S256',state:'synthetic-state',nonce:'synthetic-nonce',resource})) url.searchParams.set(key,value)
++  if(scope!==undefined)url.searchParams.set('scope',scope)
++  if(prompt!==undefined)url.searchParams.set('prompt',prompt)
++  return new Request(url)
++}
++
++describe('native MCP default grants with existing broad consent', () => {
++  it.each([undefined,'read:feedback','read:feedback read:article read:chat'])('requires fresh read-default consent when scope is %s', async scope => {
++    const rewritten = rewriteMcpAuthorizeRequest(original(scope))
++    expect(await nativeAuthorize(rewritten)).toEqual({kind:'prompt',prompt:'consent'})
++    const search = new URL(rewritten.url).searchParams
++    const selected = defaultSelectedScopes(clientRequestedFromConsentSearch({requested:search.get(CLIENT_REQUESTED_SCOPE_PARAM)??undefined,scope:search.get('scope')??undefined}))
++    expect(parseScopeList(consentGrantScope(selected))).toEqual(['openid','profile','email',...MCP_FIRST_CONNECT_SCOPES])
++  })
++  it.each([undefined,'read:feedback'])('silent scope %s never uses the client full allow-list', async scope => {
++    const rewritten = rewriteMcpAuthorizeRequest(original(scope,'none'))
++    expect(new URL(rewritten.url).searchParams.get('prompt')).toBe('none')
++    const result = await nativeAuthorize(rewritten)
++    expect(result.kind).toBe('code')
++    const granted = parseScopeList(result.scope)
++    expect(granted).not.toContain('offline_access')
++    expect(granted.some(value=>value.startsWith('write:'))).toBe(false)
++    if(scope)expect(result.scope).toBe(scope)
++  })
++  it('requires explicit fresh consent for partial write expansion and preserves requested-only silent grants', async () => {
++    const scope='read:feedback write:feedback'
++    const request = rewriteMcpAuthorizeRequest(original(scope))
++    expect((await nativeAuthorize(request))).toEqual({kind:'prompt',prompt:'consent'})
++    const selected = defaultSelectedScopes(parseScopeList(new URL(request.url).searchParams.get(CLIENT_REQUESTED_SCOPE_PARAM)))
++    expect(selected).toContain('write:feedback')
++    expect(selected.some(value=>value==='offline_access'||value==='write:chat'||value==='write:article'||value==='write:changelog')).toBe(false)
++  })
++  it('silent partial write grants contain only the requested subset despite previous broad consent',async()=>{
++    const scope='read:feedback write:feedback'
++    const silent=await nativeAuthorize(rewriteMcpAuthorizeRequest(original(scope,'none')))
++    expect(silent).toEqual({kind:'code',scope})
++  })
++  it('preserves explicit full requests and issuer/resource/PKCE/state parameters', async () => {
++    const source = original(MCP_AS_SCOPES.join(' '))
++    const rewrite = rewriteMcpAuthorizeRequest(source)
++    expect((await nativeAuthorize(rewrite)).kind).toBe('code')
++    for(const scope of [undefined,'read:feedback']) {
++      const initial = original(scope)
++      const rewritten = rewriteMcpAuthorizeRequest(initial)
++      const before = new URL(initial.url), after = new URL(rewritten.url)
++      expect(after.origin+after.pathname).toBe(before.origin+before.pathname)
++      for(const key of ['client_id','redirect_uri','response_type','resource','code_challenge','code_challenge_method','state','nonce'])expect(after.searchParams.get(key)).toBe(before.searchParams.get(key))
++      expect(rewriteMcpAuthorizeRequest(rewritten).url).toBe(rewritten.url)
++    }
++  })
++})
++
++
++describe('native POST authorization scope body matches GET policy', () => {
++  it.each(['application/x-www-form-urlencoded'])('protects omitted and partial %s grants with existing broad consent', async contentType => {
++    for(const scope of [undefined,'read:feedback','read:feedback write:feedback']) {
++      for(const prompt of [undefined,'none']) {
++        const initial = new URL(original(scope,prompt).url)
++        const fields = Object.fromEntries(initial.searchParams)
++        const body = contentType === 'application/json' ? JSON.stringify(fields) : initial.searchParams.toString()
++        // An unrelated broad query must not override the actual POST body.
++        const request = new Request(initial.origin+initial.pathname+'?scope='+encodeURIComponent(MCP_AS_SCOPES.join(' ')),{method:'POST',headers:{'Content-Type':contentType},body})
++        const rewrite = await rewriteMcpAuthorizePostRequest(request)
++        expect(rewrite).toBeInstanceOf(Request)
++        const result = await nativeAuthorize(rewrite as Request)
++        if(prompt==='none') {
++          expect(result.kind).toBe('code')
++          if(scope)expect(result.scope).toBe(scope)
++          else expect(parseScopeList(result.scope).some(value=>value.startsWith('write:')||value==='offline_access')).toBe(false)
++        } else expect(result).toEqual({kind:'prompt',prompt:'consent'})
++        const after = Object.fromEntries(new URLSearchParams(await rewrite.clone().text()))
++        for(const key of ['client_id','redirect_uri','response_type','resource','code_challenge','code_challenge_method','state','nonce'])expect(after[key]).toBe(fields[key])
++      }
++    }
++  })
++  it('does not turn malformed JSON/scope into a valid broad authorization request', async () => {
++    for(const body of ['not JSON',JSON.stringify({scope:['read:feedback'],client_id:'synthetic-client'})]) {
++      const request = new Request('https://feedback.example.test/api/auth/oauth2/authorize',{method:'POST',headers:{'Content-Type':'application/json'},body})
++      expect(await (await rewriteMcpAuthorizePostRequest(request)).text()).toBe(body)
++    }
++  })
++})
++
++
++describe('locked POST parser/schema refusal boundaries',()=>{
++  const base='https://feedback.example.test/api/auth/oauth2/authorize'
++  it.each([null,0,{},['read:feedback']])('rejects nonstring scope %s before full-client defaults',async scope=>{
++    const request=new Request(base,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client_id:'synthetic-client',response_type:'code',redirect_uri:callback,scope})})
++    const forwarded=await rewriteMcpAuthorizePostRequest(request)
++    expect(forwarded).toBeInstanceOf(Request)
++    expect(await nativeAuthorize(forwarded as Request)).toEqual({kind:'refused'})
++  })
++  it('locked authorize media policy rejects untouched JSON before any authorize decision',async()=>{
++    const request=new Request(base,{method:'POST',headers:{'Content-Type':'Application/JSON'},body:JSON.stringify({client_id:'synthetic-client'})})
++    const unchanged=await rewriteMcpAuthorizePostRequest(request)
++    expect(unchanged).toBe(request)
++    const endpoint=primary.slice(primary.indexOf('const oauth2AuthorizeEndpoint ='))
++    const media=endpoint.match(/allowedMediaTypes: (\[[^\]]+\])/)!
++    await expect(getBody(unchanged as Request,JSON.parse(media[1]))).rejects.toMatchObject({status:415})
++  })
++  it.each(['scope=read%3Afeedback&scope=','scope=&scope=read%3Afeedback','prompt=none&prompt=consent'])('refuses ambiguous form %s rather than relying on last-value provider parsing',async extra=>{
++    const fields=new URL(original(undefined).url).searchParams
++    const raw=fields.toString()+'&'+extra
++    const request=new Request(base,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:raw})
++    const body=await getBody(request.clone()) as Record<string,string>
++    const key=extra.startsWith('scope')?'scope':'prompt'
++    expect(body[key]).toBe(new URLSearchParams(extra).getAll(key).at(-1))
++    const result=await rewriteMcpAuthorizePostRequest(request)
++    expect(result).toBeInstanceOf(Response)
++    expect((result as Response).status).toBe(400)
++  })
++  it.each(['Application/X-WWW-Form-Urlencoded; charset=UTF-8','application/x-www-form-urlencoded'])('applies scope policy for case-insensitive media %s',async contentType=>{
++    for(const scope of [undefined,'read:feedback write:feedback']) {
++      const body=new URL(original(scope).url).searchParams.toString()
++      const rewrite=await rewriteMcpAuthorizePostRequest(new Request(base,{method:'POST',headers:{'Content-Type':contentType},body}))
++      expect(await nativeAuthorize(rewrite as Request)).toEqual({kind:'prompt',prompt:'consent'})
++    }
++  })
++})
++
++
++it('does not consume or rewrite other POST auth bodies',async()=>{
++  const body=JSON.stringify({oauth_query:'synthetic-signed-query'})
++  const request=new Request('https://feedback.example.test/api/auth/oauth2/consent',{method:'POST',headers:{'Content-Type':'application/json'},body})
++  expect(await rewriteMcpAuthorizePostRequest(request)).toBe(request)
++  expect(request.bodyUsed).toBe(false)
++  expect(await request.text()).toBe(body)
++})
+diff --git a/apps/web/src/lib/shared/mcp-consent-scopes.ts b/apps/web/src/lib/shared/mcp-consent-scopes.ts
+index 6c6383954..232f4ed83 100644
+--- a/apps/web/src/lib/shared/mcp-consent-scopes.ts
++++ b/apps/web/src/lib/shared/mcp-consent-scopes.ts
+@@ -70,6 +70,18 @@ export function rewriteMcpAuthorizeRequest(request: Request): Request {
+     return new Request(url, request)
+   }
+   url.searchParams.set(CLIENT_REQUESTED_SCOPE_PARAM, scope)
++  const requested = parseScopeList(scope)
++  const prompts = new Set(parseScopeList(url.searchParams.get('prompt')))
++  if (prompts.has('none')) {
++    // Silent authorization must retain the actual least-privilege request.
++    // An omitted scope cannot fall back to the client's full DCR allow-list.
++    url.searchParams.set('scope', requested.length ? scope : consentGrantScope(MCP_FIRST_CONNECT_SCOPES))
++    return new Request(url, request)
++  }
++  // A previous broad consent must not silently add permissions to today's
++  // narrower request, including partial write step-up. Keep native selection.
++  prompts.add('consent')
++  url.searchParams.set('prompt', [...prompts].join(' '))
+   url.searchParams.set('scope', expandAuthorizeScopes())
+   return new Request(url, request)
+ }
+@@ -77,6 +89,33 @@ export function rewriteMcpAuthorizeRequest(request: Request): Request {
+ /** The reads every MCP challenge has asked for since scoped OAuth shipped. */
+ const MCP_CONNECT_READS = ['read:feedback', 'read:article', 'read:chat'] as const
+ 
++/** POST authorize uses the provider body, independently of URL parameters. */
++export async function rewriteMcpAuthorizePostRequest(request: Request): Promise<Request | Response> {
++  if (request.method !== 'POST' || !new URL(request.url).pathname.endsWith('/oauth2/authorize'))
++    return rewriteMcpAuthorizeRequest(request)
++  const contentType = (request.headers.get('content-type') ?? '').toLowerCase()
++  // The native authorize endpoint accepts form bodies only. Preserve unsupported
++  // media for its own validation; do not consume or convert JSON authorization.
++  if (!contentType.includes('application/x-www-form-urlencoded')) return request
++  const params = new URLSearchParams(await request.text())
++  if (['scope','prompt'].some(key => params.getAll(key).length > 1))
++    return Response.json({error:'invalid_request',error_description:'Duplicate authorization parameters'}, {status:400})
++  const url = new URL(request.url)
++  url.search = '' // POST authorize takes its parameters from the body alone.
++  for (const key of ['scope','prompt']) {
++    const value = params.get(key)
++    if (value !== null) url.searchParams.set(key,value)
++  }
++  const rewritten = new URL(rewriteMcpAuthorizeRequest(new Request(url)).url).searchParams
++  for (const key of ['scope','prompt',CLIENT_REQUESTED_SCOPE_PARAM]) {
++    const value = rewritten.get(key)
++    if (value !== null) params.set(key,value)
++  }
++  const headers = new Headers(request.headers)
++  headers.delete('content-length')
++  return new Request(request, {headers, body: params.toString()})
++}
++
+ /**
+  * Prefill. A plain MCP connect defaults to full access: most people connecting
+  * an assistant want it to act, and a reads-only grant fails on the first write
+diff --git a/apps/web/src/routes/api/auth/$.ts b/apps/web/src/routes/api/auth/$.ts
+index 52ec0b57f..58020f355 100644
+--- a/apps/web/src/routes/api/auth/$.ts
++++ b/apps/web/src/routes/api/auth/$.ts
+@@ -158,11 +158,11 @@ export const Route = createFileRoute('/api/auth/$')({
+ 
+         const { rewriteLegacyOAuthCallback } =
+           await import('@/lib/server/auth/legacy-oauth-callback')
+-        const { rewriteMcpAuthorizeRequest } = await import('@/lib/shared/mcp-consent-scopes')
++        const { rewriteMcpAuthorizePostRequest } = await import('@/lib/shared/mcp-consent-scopes')
+         const { auth } = await import('@/lib/server/auth/index')
+-        const response = await auth.handler(
+-          rewriteMcpAuthorizeRequest(rewriteLegacyOAuthCallback(request))
+-        )
++        const authorizedRequest = await rewriteMcpAuthorizePostRequest(rewriteLegacyOAuthCallback(request))
++        if (authorizedRequest instanceof Response) return authorizedRequest
++        const response = await auth.handler(authorizedRequest)
+         if (restoreRedirectUris && response.ok) {
+           return restoreMcpDcrRegisteredRedirectUris(response, restoreRedirectUris)
+         }
+diff --git a/apps/web/src/routes/api/auth/__tests__/native-mcp-default-grant.test.ts b/apps/web/src/routes/api/auth/__tests__/native-mcp-default-grant.test.ts
+new file mode 100644
+index 000000000..e94754337
+--- /dev/null
++++ b/apps/web/src/routes/api/auth/__tests__/native-mcp-default-grant.test.ts
+@@ -0,0 +1,42 @@
++// @vitest-environment node
++import { beforeEach, describe, expect, it, vi } from 'vitest'
++const captured = vi.hoisted(() => ({handler:vi.fn<(request:Request)=>Promise<Response>>(async()=>new Response())}))
++vi.mock('@tanstack/react-router',()=>({createFileRoute:()=> (options:unknown)=>({options})}))
++vi.mock('@/lib/server/auth/index',()=>({auth:{handler:captured.handler}}))
++vi.mock('@/lib/server/domains/api/rate-limit',()=>({getClientIp:()=> '127.0.0.1'}))
++import { Route } from '../$'
++const handlers = (Route as unknown as {options:{server:{handlers:Record<string,(value:{request:Request})=>Promise<Response>>}}}).options.server.handlers
++beforeEach(()=>vi.clearAllMocks())
++
++describe('actual auth catch-all applies native least-privilege authorize rewrite',()=>{
++  it.each(['GET','FORM'])('wires %s authorization parameters to the provider with fresh consent',async method=>{
++    const params = new URLSearchParams({client_id:'synthetic-client',response_type:'code',redirect_uri:'https://client.example.test/callback',code_challenge:'synthetic-challenge',code_challenge_method:'S256',resource:'https://feedback.example.test/api/mcp'})
++    const base='https://feedback.example.test/api/auth/oauth2/authorize'
++    const request=method==='GET' ? new Request(base+'?'+params) : new Request(base,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:params.toString()})
++    await handlers[method==='GET'?'GET':'POST']({request})
++    expect(captured.handler).toHaveBeenCalledOnce()
++    const forwarded=captured.handler.mock.calls[0][0]
++    expect(forwarded).toBeInstanceOf(Request)
++    const fields=method==='GET'?Object.fromEntries(new URL(forwarded.url).searchParams):method==='JSON'?await forwarded.json():Object.fromEntries(new URLSearchParams(await forwarded.text()))
++    expect(fields.prompt).toBe('consent')
++    expect(fields.qb_requested_scope).toBe('')
++    for(const [key,value] of params)expect(fields[key]).toBe(value)
++  })
++})
++
++
++it('actual POST caller returns explicit duplicate-parameter refusal without delegating to auth',async()=>{
++  const request=new Request('https://feedback.example.test/api/auth/oauth2/authorize',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'client_id=synthetic-client&scope=read%3Afeedback&scope='})
++  const result=await handlers.POST({request})
++  expect(result.status).toBe(400)
++  expect(captured.handler).not.toHaveBeenCalled()
++})
++
++
++it('actual POST caller preserves unsupported JSON body for native provider media validation',async()=>{
++  const body=JSON.stringify({client_id:'synthetic-client',scope:null,code_challenge:'synthetic-pkce'})
++  const request=new Request('https://feedback.example.test/api/auth/oauth2/authorize',{method:'POST',headers:{'Content-Type':'Application/JSON'},body})
++  await handlers.POST({request})
++  expect(captured.handler.mock.calls[0][0]).toBe(request)
++  expect(await captured.handler.mock.calls[0][0].text()).toBe(body)
++})
