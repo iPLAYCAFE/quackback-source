@@ -1,0 +1,347 @@
+diff --git a/apps/web/src/lib/server/jobs/__tests__/analytics-refresh.test.ts b/apps/web/src/lib/server/jobs/__tests__/analytics-refresh.test.ts
+index de6a6e719..4efe661d9 100644
+--- a/apps/web/src/lib/server/jobs/__tests__/analytics-refresh.test.ts
++++ b/apps/web/src/lib/server/jobs/__tests__/analytics-refresh.test.ts
+@@ -31,9 +31,10 @@ beforeEach(() => {
+ })
+ 
+ describe('the hourly analytics refresh', () => {
+-  it('is scheduled every hour', () => {
++  it('is scheduled every hour with a 120s lease', () => {
+     const def = JOB_DEFINITIONS.find((d) => d.name === 'analytics')
+     expect(def?.cron).toBe('0 * * * *')
++    expect(def?.leaseMs).toBe(120_000)
+   })
+ 
+   it('refreshes the feedback stats, then the visitor analytics on the workspace database', async () => {
+diff --git a/apps/web/src/lib/server/jobs/definitions.ts b/apps/web/src/lib/server/jobs/definitions.ts
+index c4a51c8b8..2c7f17091 100644
+--- a/apps/web/src/lib/server/jobs/definitions.ts
++++ b/apps/web/src/lib/server/jobs/definitions.ts
+@@ -425,6 +425,7 @@ export const JOB_DEFINITIONS: readonly JobDefinition[] = [
+     name: 'analytics',
+     cron: '0 * * * *',
+     fleetConcurrency: 4,
++    leaseMs: 120_000,
+     maxAttempts: 3,
+     // Past a database restart's recovery, not inside it. The next slot is an
+     // hour away, so a late retry costs nothing.
+diff --git a/packages/db/src/__tests__/visitor-rollup.unit.test.ts b/packages/db/src/__tests__/visitor-rollup.unit.test.ts
+new file mode 100644
+index 000000000..77d996944
+--- /dev/null
++++ b/packages/db/src/__tests__/visitor-rollup.unit.test.ts
+@@ -0,0 +1,136 @@
++import { describe, it, expect } from 'vitest'
++import type { SQL } from 'drizzle-orm'
++import { PgDialect } from 'drizzle-orm/pg-core'
++import type { Database } from '../client'
++import { VISITOR_SURFACES } from '../schema/visitor-analytics'
++import { computeTopStats, refreshVisitorAnalytics, VISITOR_PERIODS } from '../visitor-rollup'
++
++describe('visitor-rollup sequential execution and bounded partition queries', () => {
++  const dialect = new PgDialect()
++
++  function createMockRollupDb(opts?: { emptyDayStats?: boolean }) {
++    let activeExecute = 0
++    let maxExecute = 0
++    let activeTotal = 0
++    let maxTotal = 0
++    const executedSql: string[] = []
++
++    const yieldTick = () => new Promise<void>((resolve) => setTimeout(resolve, 1))
++
++    const mockDb = {
++      async execute(query: SQL) {
++        activeExecute += 1
++        activeTotal += 1
++        maxExecute = Math.max(maxExecute, activeExecute)
++        maxTotal = Math.max(maxTotal, activeTotal)
++        const queryText = dialect.sqlToQuery(query).sql
++        executedSql.push(queryText)
++        try {
++          await yieldTick()
++          if (opts?.emptyDayStats && queryText.includes('WITH scoped AS')) {
++            return []
++          }
++          if (queryText.includes('WITH scoped AS')) {
++            return [{ surface: 'portal', uniques: 1, pageviews: 2, visits: 1 }]
++          }
++          return [{ dimension: 'page', label: '/home', visitors: 1 }]
++        } finally {
++          activeExecute -= 1
++          activeTotal -= 1
++        }
++      },
++      insert() {
++        return {
++          values() {
++            return {
++              async onConflictDoUpdate() {
++                activeTotal += 1
++                maxTotal = Math.max(maxTotal, activeTotal)
++                try {
++                  await yieldTick()
++                } finally {
++                  activeTotal -= 1
++                }
++              },
++            }
++          },
++        }
++      },
++      async transaction(fn: (tx: unknown) => Promise<void>) {
++        activeTotal += 1
++        maxTotal = Math.max(maxTotal, activeTotal)
++        const tx = {
++          delete() {
++            return {
++              async where() {
++                await yieldTick()
++              },
++            }
++          },
++          insert() {
++            return {
++              async values() {
++                await yieldTick()
++              },
++            }
++          },
++        }
++        try {
++          await fn(tx)
++        } finally {
++          activeTotal -= 1
++        }
++      },
++    }
++
++    return {
++      db: mockDb as unknown as Database,
++      executedSql,
++      getMaxExecute: () => maxExecute,
++      getMaxTotal: () => maxTotal,
++    }
++  }
++
++  it('bounds computeTopStats queries with occurred_at < toDate::date to prune future partitions', async () => {
++    const { db: mockDb, executedSql } = createMockRollupDb()
++    await computeTopStats(mockDb, '2026-11-24', '2026-12-03', 'portal')
++
++    expect(executedSql).toHaveLength(1)
++    const query = executedSql[0]!
++    const matches = query.match(
++      /occurred_at >= '2026-11-24'::date AND occurred_at < '2026-12-03'::date/g
++    )
++    expect(matches).toHaveLength(6)
++    expect(query).toContain("AND surface = 'portal'")
++  })
++
++  it('runs daily and (period, surface) queries strictly sequentially with utcDay(now, 2) upper bound', async () => {
++    const now = new Date('2026-12-01T12:00:00.000Z')
++    const expectedToDate = '2026-12-03'
++    const { db: mockDb, executedSql, getMaxExecute, getMaxTotal } = createMockRollupDb()
++
++    await refreshVisitorAnalytics(mockDb, { now })
++
++    expect(getMaxExecute()).toBe(1)
++    expect(getMaxTotal()).toBe(1)
++
++    const expectedTopCount = Object.keys(VISITOR_PERIODS).length * VISITOR_SURFACES.length
++    expect(executedSql).toHaveLength(2 + expectedTopCount)
++
++    const topQueries = executedSql.slice(2)
++    expect(topQueries).toHaveLength(12)
++    for (const q of topQueries) {
++      expect(q).toContain(`AND occurred_at < '${expectedToDate}'::date`)
++    }
++  })
++
++  it('continues past an empty yesterday rollup to finish today and all top-stat snapshots', async () => {
++    const now = new Date('2026-12-01T12:00:00.000Z')
++    const { db: mockDb, executedSql, getMaxExecute } = createMockRollupDb({ emptyDayStats: true })
++
++    await refreshVisitorAnalytics(mockDb, { now })
++
++    expect(getMaxExecute()).toBe(1)
++    expect(executedSql).toHaveLength(2 + Object.keys(VISITOR_PERIODS).length * VISITOR_SURFACES.length)
++  })
++})
+diff --git a/packages/db/src/visitor-rollup.ts b/packages/db/src/visitor-rollup.ts
+index a73e5f720..d79ed676e 100644
+--- a/packages/db/src/visitor-rollup.ts
++++ b/packages/db/src/visitor-rollup.ts
+@@ -106,13 +106,18 @@ const DIMENSION_COLUMNS: Record<string, string> = {
+ }
+ 
+ /** Top-N labels per dimension for one (period, surface) scope, visitor-ranked. */
+-async function computeTopStats(db: Database, fromDate: string, surface: string): Promise<TopRow[]> {
++export async function computeTopStats(
++  db: Database,
++  fromDate: string,
++  toDate: string,
++  surface: string
++): Promise<TopRow[]> {
+   const surfaceFilter = surface === 'all' ? '' : `AND surface = '${surface}'`
+   const blocks = Object.entries(DIMENSION_COLUMNS).map(
+     ([dimension, column]) => `(
+       SELECT '${dimension}' AS dimension, ${column} AS label, count(DISTINCT visitor_hash)::int AS visitors
+       FROM page_views
+-      WHERE occurred_at >= '${fromDate}'::date AND ${column} IS NOT NULL ${surfaceFilter}
++      WHERE occurred_at >= '${fromDate}'::date AND occurred_at < '${toDate}'::date AND ${column} IS NOT NULL ${surfaceFilter}
+       GROUP BY ${column}
+       ORDER BY visitors DESC, label ASC
+       LIMIT ${TOP_N}
+@@ -130,81 +135,80 @@ async function computeTopStats(db: Database, fromDate: string, surface: string):
+ export async function refreshVisitorAnalytics(db: Database, opts?: { now?: Date }): Promise<void> {
+   const now = opts?.now ?? new Date()
+ 
+-  // Daily rows: both days recompute concurrently, one multi-row upsert each.
+-  await Promise.all(
+-    [-1, 0].map(async (offset) => {
+-      const date = utcDay(now, offset)
+-      const stats = await computeDayStats(db, date)
+-      const rows = VISITOR_SURFACES.map((surface) => {
+-        const row = stats.find((s) => s.surface === surface)
+-        return {
+-          date,
+-          surface,
+-          uniqueVisitors: row?.uniqueVisitors ?? 0,
+-          pageviews: row?.pageviews ?? 0,
+-          visits: row?.visits ?? 0,
+-          computedAt: new Date(),
+-        }
+-        // Days with no traffic get zero rows only while recomputed (today or
+-        // yesterday); truly empty historical days simply have no row.
+-      }).filter((row) => !(offset === -1 && row.pageviews === 0))
+-      if (rows.length === 0) return
+-      await db
+-        .insert(visitorStatsDaily)
+-        .values(rows)
+-        .onConflictDoUpdate({
+-          target: [visitorStatsDaily.date, visitorStatsDaily.surface],
+-          set: {
+-            uniqueVisitors: sql`excluded.unique_visitors`,
+-            pageviews: sql`excluded.pageviews`,
+-            visits: sql`excluded.visits`,
+-            computedAt: sql`excluded.computed_at`,
+-          },
+-        })
+-    })
+-  )
++  // Daily rows: recompute sequentially so at most one DB connection is held at
++  // a time (avoiding pool/lock exhaustion under PlanetScale PS-5 limits).
++  for (const offset of [-1, 0]) {
++    const date = utcDay(now, offset)
++    const stats = await computeDayStats(db, date)
++    const rows = VISITOR_SURFACES.map((surface) => {
++      const row = stats.find((s) => s.surface === surface)
++      return {
++        date,
++        surface,
++        uniqueVisitors: row?.uniqueVisitors ?? 0,
++        pageviews: row?.pageviews ?? 0,
++        visits: row?.visits ?? 0,
++        computedAt: new Date(),
++      }
++      // Days with no traffic get zero rows only while recomputed (today or
++      // yesterday); truly empty historical days simply have no row.
++    }).filter((row) => !(offset === -1 && row.pageviews === 0))
++    if (rows.length === 0) continue
++    await db
++      .insert(visitorStatsDaily)
++      .values(rows)
++      .onConflictDoUpdate({
++        target: [visitorStatsDaily.date, visitorStatsDaily.surface],
++        set: {
++          uniqueVisitors: sql`excluded.unique_visitors`,
++          pageviews: sql`excluded.pageviews`,
++          visits: sql`excluded.visits`,
++          computedAt: sql`excluded.computed_at`,
++        },
++      })
++  }
+ 
+-  // Top snapshots: all (period, surface) scans are independent reads, so they
+-  // run concurrently (bounded by the pool); each period then swaps its
+-  // snapshot rows in one transaction.
+-  await Promise.all(
+-    Object.entries(VISITOR_PERIODS).map(async ([period, days]) => {
+-      const fromDate = utcDay(now, -days)
+-      const perSurface = await Promise.all(
+-        VISITOR_SURFACES.map(async (surface) => ({
+-          surface,
+-          rows: await computeTopStats(db, fromDate, surface),
+-        }))
+-      )
++  // Top snapshots: run (period, surface) scans strictly sequentially so at
++  // most one DB connection is used at a time, bounded by toDate = utcDay(now, 2)
++  // to prune future empty page_views_* partitions.
++  const toDate = utcDay(now, 2)
++  for (const [period, days] of Object.entries(VISITOR_PERIODS)) {
++    const fromDate = utcDay(now, -days)
++    const perSurface: Array<{ surface: string; rows: TopRow[] }> = []
++    for (const surface of VISITOR_SURFACES) {
++      perSurface.push({
++        surface,
++        rows: await computeTopStats(db, fromDate, toDate, surface),
++      })
++    }
+ 
+-      const snapshots: (typeof visitorTopStats.$inferInsert)[] = []
+-      for (const { surface, rows } of perSurface) {
+-        let currentDimension = ''
+-        let rank = 0
+-        for (const row of rows) {
+-          if (row.dimension !== currentDimension) {
+-            currentDimension = row.dimension
+-            rank = 0
+-          }
+-          rank += 1
+-          snapshots.push({
+-            period,
+-            surface,
+-            dimension: row.dimension,
+-            rank,
+-            label: row.label,
+-            count: row.visitors,
+-            computedAt: new Date(),
+-          })
++    const snapshots: (typeof visitorTopStats.$inferInsert)[] = []
++    for (const { surface, rows } of perSurface) {
++      let currentDimension = ''
++      let rank = 0
++      for (const row of rows) {
++        if (row.dimension !== currentDimension) {
++          currentDimension = row.dimension
++          rank = 0
+         }
++        rank += 1
++        snapshots.push({
++          period,
++          surface,
++          dimension: row.dimension,
++          rank,
++          label: row.label,
++          count: row.visitors,
++          computedAt: new Date(),
++        })
+       }
++    }
+ 
+-      await db.transaction(async (tx) => {
+-        await tx.delete(visitorTopStats).where(sql`period = ${period}`)
+-        if (snapshots.length > 0) {
+-          await tx.insert(visitorTopStats).values(snapshots)
+-        }
+-      })
++    await db.transaction(async (tx) => {
++      await tx.delete(visitorTopStats).where(sql`period = ${period}`)
++      if (snapshots.length > 0) {
++        await tx.insert(visitorTopStats).values(snapshots)
++      }
+     })
+-  )
++  }
+ }
