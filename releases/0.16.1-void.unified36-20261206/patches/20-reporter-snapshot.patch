@@ -1,0 +1,858 @@
+diff --git a/apps/web/src/components/admin/feedback/__tests__/customer-context-panel.test.tsx b/apps/web/src/components/admin/feedback/__tests__/customer-context-panel.test.tsx
+index 977c7c9cfc5585c0504c9c903a4009af05e47c3f..d6cf3be30e504bbbbcc178578fadb0b3be1c5bfa 100644
+--- a/apps/web/src/components/admin/feedback/__tests__/customer-context-panel.test.tsx
++++ b/apps/web/src/components/admin/feedback/__tests__/customer-context-panel.test.tsx
+@@ -36,15 +36,56 @@ vi.mock('@tanstack/react-router', () => ({
+ import { getPortalUserFn, listUserAttributesFn } from '@/lib/server/functions/admin'
+ import { CustomerContextPanel } from '../customer-context-panel'
+ 
+-function renderPanel(props: { email?: string | null; principalId?: string | null }) {
++function renderPanel(props: {
++  email?: string | null
++  principalId?: string | null
++  reporterSnapshot?: Record<string, string> | null
++}) {
+   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+   return render(
+     <QueryClientProvider client={client}>
+-      <CustomerContextPanel email={props.email ?? null} principalId={props.principalId} />
++      <CustomerContextPanel
++        email={props.email ?? null}
++        principalId={props.principalId}
++        reporterSnapshot={props.reporterSnapshot}
++      />
+     </QueryClientProvider>
+   )
+ }
+ 
++describe('<CustomerContextPanel> snapshot taken when posting', () => {
++  afterEach(() => {
++    routeContextState.permissions = undefined
++  })
++
++  it('shows "When posted" from the reporter snapshot next to the current values', async () => {
++    routeContextState.permissions = ['people.view', 'user_attribute.view']
++    vi.mocked(getPortalUserFn).mockResolvedValue({
++      metadata: JSON.stringify({ ipc_station: 'PC-12' }),
++    } as never)
++    vi.mocked(listUserAttributesFn).mockResolvedValue([
++      { id: 'user_attr_2', key: 'ipc_station', label: 'PC', type: 'string' },
++    ] as never)
++
++    renderPanel({ principalId: 'principal_author', reporterSnapshot: { ipc_station: 'PC-07' } })
++
++    expect(await screen.findByText('PC-12')).toBeInTheDocument()
++    expect(screen.getByText('When posted')).toBeInTheDocument()
++    expect(screen.getByText('PC-07')).toBeInTheDocument()
++    expect(screen.getByText('Now')).toBeInTheDocument()
++  })
++
++  it('shows the snapshot even when the author profile is not readable', async () => {
++    routeContextState.permissions = []
++
++    renderPanel({ principalId: 'principal_author', reporterSnapshot: { ipc_station: 'PC-07' } })
++
++    expect(await screen.findByText('PC-07')).toBeInTheDocument()
++    expect(screen.getByText('ipc_station')).toBeInTheDocument()
++    expect(screen.queryByText('Now')).not.toBeInTheDocument()
++  })
++})
++
+ describe('<CustomerContextPanel> custom attributes', () => {
+   beforeEach(() => {
+     vi.mocked(getPortalUserFn)
+diff --git a/apps/web/src/components/admin/feedback/customer-context-panel.tsx b/apps/web/src/components/admin/feedback/customer-context-panel.tsx
+index 7dd7a648ee382c8e0ba153d85a87d6bffde22c9b..1bf54fef7e824ef911d5f17b02f96f9283cf5cab 100644
+--- a/apps/web/src/components/admin/feedback/customer-context-panel.tsx
++++ b/apps/web/src/components/admin/feedback/customer-context-panel.tsx
+@@ -28,9 +28,15 @@ interface CustomerContextPanelProps {
+   email: string | null | undefined
+   /** The author's principal, for their custom attributes (null for none). */
+   principalId?: string | null
++  /** Where the author was when posting (reporter snapshot of the post). */
++  reporterSnapshot?: Record<string, string> | null
+ }
+ 
+-export function CustomerContextPanel({ email, principalId }: CustomerContextPanelProps) {
++export function CustomerContextPanel({
++  email,
++  principalId,
++  reporterSnapshot,
++}: CustomerContextPanelProps) {
+   const { data: cards = [] } = useQuery({
+     ...customerContextQuery(email ?? ''),
+     enabled: !!email,
+@@ -41,16 +47,30 @@ export function CustomerContextPanel({ email, principalId }: CustomerContextPane
+     enabled: canViewPeople && !!principalId,
+   })
+   const attributeRows = useUserCustomAttributeRows(author?.metadata)
++  const postedRows = useUserCustomAttributeRows(
++    reporterSnapshot && Object.keys(reporterSnapshot).length > 0
++      ? JSON.stringify(reporterSnapshot)
++      : null
++  )
+   const showCards = !!email && cards.length > 0
+ 
+-  if (!showCards && attributeRows.length === 0) return null
++  if (!showCards && attributeRows.length === 0 && postedRows.length === 0) return null
+ 
+   return (
+     <div className="space-y-2">
+       <h3 className="text-[11px] font-medium text-muted-foreground">Customer context</h3>
+       <div className="space-y-2">
++        {postedRows.length > 0 && (
++          <div className="space-y-1.5 rounded-lg border border-border/50 bg-card p-3">
++            <p className="text-[11px] font-medium text-muted-foreground">When posted</p>
++            <UserCustomAttributeList rows={postedRows} />
++          </div>
++        )}
+         {attributeRows.length > 0 && (
+-          <div className="rounded-lg border border-border/50 bg-card p-3">
++          <div className="space-y-1.5 rounded-lg border border-border/50 bg-card p-3">
++            {postedRows.length > 0 && (
++              <p className="text-[11px] font-medium text-muted-foreground">Now</p>
++            )}
+             <UserCustomAttributeList rows={attributeRows} />
+           </div>
+         )}
+diff --git a/apps/web/src/components/admin/feedback/post-modal.tsx b/apps/web/src/components/admin/feedback/post-modal.tsx
+index a8656e4324a685f9d89933394007a38d81590d50..73cdcebc2143155c5298016a4523c03a93c4137d 100644
+--- a/apps/web/src/components/admin/feedback/post-modal.tsx
++++ b/apps/web/src/components/admin/feedback/post-modal.tsx
+@@ -600,7 +600,11 @@ export const PostModalContent = memo(function PostModalContent({
+           </Suspense>
+ 
+           {/* Customer context from connected CRM integrations (WO-9), on demand. */}
+-          <CustomerContextPanel email={post.authorEmail} principalId={post.principalId} />
++          <CustomerContextPanel
++            email={post.authorEmail}
++            principalId={post.principalId}
++            reporterSnapshot={post.reporterSnapshot}
++          />
+         </div>
+       </ScrollArea>
+ 
+diff --git a/apps/web/src/lib/server/domains/conversation/__tests__/conversation-send-service.test.ts b/apps/web/src/lib/server/domains/conversation/__tests__/conversation-send-service.test.ts
+index 993c3a93559f21f3bafca6eaed7f05a956abe4f9..d271e0d51d8ea04cd174738235c3c235c6b9ab75 100644
+--- a/apps/web/src/lib/server/domains/conversation/__tests__/conversation-send-service.test.ts
++++ b/apps/web/src/lib/server/domains/conversation/__tests__/conversation-send-service.test.ts
+@@ -175,6 +175,13 @@ vi.mock('@/lib/server/db', () => {
+   }
+ })
+ 
++// Reporter snapshot (user attributes copied onto a new conversation): empty
++// unless a test sets it.
++const snapshotMock = vi.hoisted(() => ({
++  loadConversationSnapshot: vi.fn(async (): Promise<Record<string, unknown>> => ({})),
++}))
++vi.mock('@/lib/server/domains/users/reporter-snapshot', () => snapshotMock)
++
+ import { sendVisitorMessage } from '../conversation.service'
+ import {
+   publishConversationMessage as publishConversationMessageFn,
+@@ -343,6 +350,60 @@ describe('sendVisitorMessage first-message conversation creation', () => {
+   })
+ })
+ 
++describe('sendVisitorMessage reporter snapshot', () => {
++  const SNAPSHOT = {
++    ipc_station: { v: 'PC-07', src: 'workflow', at: '2026-11-30T03:00:00.000Z' },
++  }
++
++  it("writes the reporter's snapshot into a new conversation's custom attributes", async () => {
++    snapshotMock.loadConversationSnapshot.mockResolvedValueOnce(SNAPSHOT)
++
++    await sendVisitorMessage({ content: 'Hello there' }, { principalId: visitor }, visitorActor)
++
++    expect(snapshotMock.loadConversationSnapshot).toHaveBeenCalledWith(visitor)
++    expect(insertedConversations[0]).toMatchObject({ customAttributes: SNAPSHOT })
++  })
++
++  it('never snapshots onto an existing conversation', async () => {
++    existingConversation = {
++      id: 'conversation_existing',
++      visitorPrincipalId: visitor,
++      assignedAgentPrincipalId: 'principal_agent',
++      status: 'open',
++      channel: 'messenger',
++      subject: 'Hello there',
++      visitorEmail: null,
++      waitingSince: null,
++      resolvedAt: null,
++      lastMessageAt: new Date(),
++      createdAt: new Date(),
++      updatedAt: null,
++    }
++
++    await sendVisitorMessage(
++      { conversationId: 'conversation_existing' as ConversationId, content: 'One more thing' },
++      { principalId: visitor },
++      visitorActor
++    )
++
++    expect(snapshotMock.loadConversationSnapshot).not.toHaveBeenCalled()
++    expect(updatedConversations.some((u) => 'customAttributes' in u)).toBe(false)
++  })
++
++  it('still starts the conversation when the snapshot cannot load', async () => {
++    snapshotMock.loadConversationSnapshot.mockRejectedValueOnce(new Error('db down'))
++
++    const result = await sendVisitorMessage(
++      { content: 'Hello there' },
++      { principalId: visitor },
++      visitorActor
++    )
++
++    expect(result.created).toBe(true)
++    expect(insertedConversations[0]).not.toHaveProperty('customAttributes')
++  })
++})
++
+ describe('sendVisitorMessage content derivation from contentJson', () => {
+   it('derives content from a text-bearing contentJson when content is blank', async () => {
+     const contentJson = {
+diff --git a/apps/web/src/lib/server/domains/conversation/conversation.service.ts b/apps/web/src/lib/server/domains/conversation/conversation.service.ts
+index a49d5461383cdd28d640453eabdb9c2bd97bdd2e..f15362185d3d36afc6de1c1f570e771ab30ec231 100644
+--- a/apps/web/src/lib/server/domains/conversation/conversation.service.ts
++++ b/apps/web/src/lib/server/domains/conversation/conversation.service.ts
+@@ -400,6 +400,17 @@ export async function sendVisitorMessage(
+           author.principalId
+         )
+       )
++  // A new conversation keeps where its reporter was when it started (user
++  // attributes snapshotted onto it, see reporter-snapshot). Loaded outside the
++  // transaction and fail-open: a missing snapshot never blocks a message.
++  const reporterSnapshot = input.conversationId
++    ? {}
++    : await import('@/lib/server/domains/users/reporter-snapshot')
++        .then((m) => m.loadConversationSnapshot(author.principalId))
++        .catch((err: unknown) => {
++          log.warn({ err }, 'reporter snapshot failed; conversation starts without it')
++          return {}
++        })
+ 
+   let created = false
+   // The conversation's status BEFORE this message, so the assistant trigger can
+@@ -461,6 +472,9 @@ export async function sendVisitorMessage(
+           channel: 'messenger',
+           status: fixedSpamSignal ? 'closed' : 'open',
+           subject: preview(singleLineSubject(content) || fallbackLabel, attachments),
++          ...(Object.keys(reporterSnapshot).length > 0
++            ? { customAttributes: reporterSnapshot }
++            : {}),
+           ...(testOwner ? { assignedAgentPrincipalId: testOwner } : {}),
+           // The Spam-view shape autoFileConversationAsSpam writes, in the
+           // insert so the thread is never open.
+diff --git a/apps/web/src/lib/server/domains/users/__tests__/reporter-snapshot.db.test.ts b/apps/web/src/lib/server/domains/users/__tests__/reporter-snapshot.db.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..47a21abc4f2a59b126363be2ce1a84b5ffd209ae
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/users/__tests__/reporter-snapshot.db.test.ts
+@@ -0,0 +1,121 @@
++/**
++ * Reporter snapshot loaders against a real database (rolled back per test):
++ * the snapshot keys are the user attributes that have a live conversation
++ * attribute with the same key, and the person's values come from user.metadata.
++ */
++import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest'
++import { createId, type PrincipalId, type UserId } from '@quackback/ids'
++
++process.env.BASE_URL = 'https://quackback.test'
++process.env.SECRET_KEY ||= 'x'.repeat(32)
++
++import { createDbTestFixture, testDb } from '@/lib/server/__tests__/db-test-fixture'
++import {
++  conversationAttributeDefinitions,
++  principal,
++  user,
++  userAttributeDefinitions,
++} from '@/lib/server/db'
++
++vi.mock('@/lib/server/db', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@/lib/server/db')>()),
++  db: (await import('@/lib/server/__tests__/db-test-fixture')).testDb,
++}))
++
++import {
++  loadConversationSnapshot,
++  loadPrincipalMetadata,
++  loadSnapshotTargets,
++} from '../reporter-snapshot'
++
++const fixture = await createDbTestFixture({
++  probe: async (db) => {
++    await db
++      .select({ key: conversationAttributeDefinitions.key })
++      .from(conversationAttributeDefinitions)
++      .limit(0)
++    await db.select({ key: userAttributeDefinitions.key }).from(userAttributeDefinitions).limit(0)
++  },
++})
++
++async function seedPerson(metadata: Record<string, unknown>): Promise<PrincipalId> {
++  const userId = createId('user') as UserId
++  const principalId = createId('principal') as PrincipalId
++  await testDb.insert(user).values({
++    id: userId,
++    name: 'Player',
++    email: `${userId}@example.test`,
++    metadata: JSON.stringify(metadata),
++  })
++  await testDb
++    .insert(principal)
++    .values({ id: principalId, userId, role: 'user', type: 'user', createdAt: new Date() })
++  return principalId
++}
++
++async function seedDefinitions(): Promise<void> {
++  for (const [key, type] of [
++    ['ipc_station', 'string'],
++    ['ipc_seen_at', 'date'],
++    ['plan', 'string'],
++  ] as const) {
++    await testDb
++      .insert(userAttributeDefinitions)
++      .values({ id: createId('user_attr'), key, label: key, type })
++  }
++  await testDb.insert(conversationAttributeDefinitions).values([
++    { id: createId('conversation_attribute'), key: 'ipc_station', label: 'PC', fieldType: 'text' },
++    {
++      id: createId('conversation_attribute'),
++      key: 'ipc_seen_at',
++      label: 'Seen at',
++      fieldType: 'date',
++    },
++    // A conversation attribute with no matching user attribute: not a target.
++    { id: createId('conversation_attribute'), key: 'topic', label: 'Topic', fieldType: 'text' },
++    // Archived: not a target.
++    {
++      id: createId('conversation_attribute'),
++      key: 'plan',
++      label: 'Plan',
++      fieldType: 'text',
++      archivedAt: new Date(),
++    },
++  ])
++}
++
++describe.skipIf(!fixture.available)('reporter snapshot loaders (real DB, rolled back)', () => {
++  beforeEach(fixture.begin)
++  afterEach(fixture.rollback)
++  afterAll(fixture.close)
++
++  it('targets only live conversation attributes that match a user attribute', async () => {
++    await seedDefinitions()
++    const keys = (await loadSnapshotTargets()).map((t) => t.key).sort()
++    expect(keys).toEqual(['ipc_seen_at', 'ipc_station'])
++  })
++
++  it("reads the person's metadata through their principal", async () => {
++    const principalId = await seedPerson({ ipc_station: 'PC-07' })
++    expect(JSON.parse((await loadPrincipalMetadata(principalId))!)).toEqual({
++      ipc_station: 'PC-07',
++    })
++  })
++
++  it('builds the conversation snapshot from both', async () => {
++    await seedDefinitions()
++    const principalId = await seedPerson({
++      ipc_station: 'PC-07',
++      ipc_seen_at: '2026-11-30T02:59:00.000Z',
++      plan: 'pro',
++    })
++    const snapshot = await loadConversationSnapshot(principalId)
++    expect(Object.keys(snapshot).sort()).toEqual(['ipc_seen_at', 'ipc_station'])
++    expect(snapshot.ipc_station).toMatchObject({ v: 'PC-07', src: 'workflow' })
++  })
++
++  it('is empty when no keys match', async () => {
++    const principalId = await seedPerson({ ipc_station: 'PC-07' })
++    expect(await loadConversationSnapshot(principalId)).toEqual({})
++  })
++})
+diff --git a/apps/web/src/lib/server/domains/users/__tests__/reporter-snapshot.test.ts b/apps/web/src/lib/server/domains/users/__tests__/reporter-snapshot.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2ea2ab3bd453cf7d90615b056d1262c5dfd1a587
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/users/__tests__/reporter-snapshot.test.ts
+@@ -0,0 +1,108 @@
++/**
++ * Reporter snapshot: user attributes copied onto a new conversation (as
++ * workflow-sourced attribute envelopes) and onto a widget post's metadata
++ * (server values only; the client cannot supply snapshot keys).
++ */
++import { describe, expect, it, vi } from 'vitest'
++
++// The pure functions never touch the database; the module still imports it.
++vi.mock('@/lib/server/db', () => ({ db: {} }))
++vi.mock('@/lib/server/events/dispatch', () => ({
++  dispatchConversationAttributeChanged: vi.fn(),
++}))
++
++import {
++  conversationSnapshotAttributes,
++  pickPostSnapshot,
++  postSnapshotMetadata,
++} from '../reporter-snapshot'
++
++const TARGETS = [
++  { key: 'ipc_cafe_id', fieldType: 'text', options: null },
++  { key: 'ipc_cafe_name', fieldType: 'text', options: null },
++  { key: 'ipc_station', fieldType: 'text', options: null },
++  { key: 'ipc_seen_at', fieldType: 'date', options: null },
++]
++const AT = new Date('2026-11-30T03:00:00.000Z')
++const METADATA = JSON.stringify({
++  ipc_cafe_id: 'cafe_1',
++  ipc_cafe_name: 'Branch One',
++  ipc_station: 'PC-07',
++  ipc_seen_at: '2026-11-30T02:59:00.000Z',
++  plan: 'pro',
++  _externalUserId: 'u_1',
++})
++
++describe('conversationSnapshotAttributes', () => {
++  it('wraps each target value the person has in a workflow envelope', () => {
++    expect(conversationSnapshotAttributes(METADATA, TARGETS, AT)).toEqual({
++      ipc_cafe_id: { v: 'cafe_1', src: 'workflow', at: AT.toISOString() },
++      ipc_cafe_name: { v: 'Branch One', src: 'workflow', at: AT.toISOString() },
++      ipc_station: { v: 'PC-07', src: 'workflow', at: AT.toISOString() },
++      ipc_seen_at: { v: '2026-11-30T02:59:00.000Z', src: 'workflow', at: AT.toISOString() },
++    })
++  })
++
++  it('copies only target keys, and nothing without targets or metadata', () => {
++    const out = conversationSnapshotAttributes(METADATA, TARGETS, AT)
++    expect(out).not.toHaveProperty('plan')
++    expect(out).not.toHaveProperty('_externalUserId')
++    expect(conversationSnapshotAttributes(METADATA, [], AT)).toEqual({})
++    expect(conversationSnapshotAttributes(null, TARGETS, AT)).toEqual({})
++  })
++
++  it('skips a value the conversation attribute cannot hold', () => {
++    const out = conversationSnapshotAttributes(
++      JSON.stringify({ ipc_seen_at: 'not a date', ipc_station: 'PC-07' }),
++      TARGETS,
++      AT
++    )
++    expect(Object.keys(out)).toEqual(['ipc_station'])
++  })
++})
++
++describe('postSnapshotMetadata', () => {
++  it("adds the author's values and keeps the client's other keys", () => {
++    expect(postSnapshotMetadata({ page: '/help' }, METADATA, TARGETS)).toEqual({
++      ipc_cafe_id: 'cafe_1',
++      ipc_cafe_name: 'Branch One',
++      ipc_station: 'PC-07',
++      ipc_seen_at: '2026-11-30T02:59:00.000Z',
++      page: '/help',
++    })
++  })
++
++  it('lets the server value win over a client-sent one', () => {
++    const out = postSnapshotMetadata({ ipc_station: 'PC-99' }, METADATA, TARGETS)
++    expect(out?.ipc_station).toBe('PC-07')
++  })
++
++  it('drops client-sent snapshot keys the author has no value for (no forging)', () => {
++    const out = postSnapshotMetadata(
++      { ipc_cafe_name: 'Forged Branch', ipc_station: 'PC-99', page: '/help' },
++      null,
++      TARGETS
++    )
++    expect(out).toEqual({ page: '/help' })
++  })
++
++  it('leaves the metadata alone when no snapshot keys are defined', () => {
++    const client = { ipc_station: 'PC-99' }
++    expect(postSnapshotMetadata(client, METADATA, [])).toBe(client)
++    expect(postSnapshotMetadata(undefined, null, TARGETS)).toBeUndefined()
++  })
++})
++
++describe('pickPostSnapshot', () => {
++  it('returns only the snapshot keys of the widget metadata', () => {
++    expect(
++      pickPostSnapshot({ ipc_station: 'PC-07', source: 'live_chat', page: '/help' }, TARGETS)
++    ).toEqual({ ipc_station: 'PC-07' })
++  })
++
++  it('is null when the post carries no snapshot', () => {
++    expect(pickPostSnapshot({ page: '/help' }, TARGETS)).toBeNull()
++    expect(pickPostSnapshot(null, TARGETS)).toBeNull()
++    expect(pickPostSnapshot({ ipc_station: 'PC-07' }, [])).toBeNull()
++  })
++})
+diff --git a/apps/web/src/lib/server/domains/users/reporter-snapshot.ts b/apps/web/src/lib/server/domains/users/reporter-snapshot.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c606b5bd11cb94c9448e25693e479849362d9acc
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/users/reporter-snapshot.ts
+@@ -0,0 +1,189 @@
++/**
++ * Reporter snapshot: a person's user attributes copied onto a conversation or
++ * a widget post when it is created, so staff later see where the person was
++ * at that moment, not where they are now (user attributes keep only the
++ * latest value).
++ *
++ * Which keys: a user attribute (Settings → People) is snapshotted when a
++ * conversation attribute (Settings → Conversation data) with the same key
++ * exists and is not archived. With no such pair nothing is copied, so the
++ * feature is off until a workspace defines matching keys.
++ *
++ * Written once at creation, never refreshed, never backfilled.
++ */
++import {
++  db,
++  eq,
++  isNull,
++  posts,
++  principal,
++  user,
++  userAttributeDefinitions,
++  conversationAttributeDefinitions,
++  type ConversationAttributeOption,
++  type Database,
++  type Transaction,
++} from '@/lib/server/db'
++import type { PostId, PrincipalId } from '@quackback/ids'
++import { parseUserAttributes } from '@/lib/shared/user-attribute-rows'
++import type { ConversationAttributeEnvelope } from '@/lib/shared/conversation/attribute-values'
++import type { JsonValue } from '@/lib/shared/json'
++import { validateAttributeValue } from '@/lib/server/domains/conversation-attributes/set-attribute.service'
++
++type Executor = Database | Transaction
++
++/** A conversation attribute definition as the snapshot needs it. */
++export interface SnapshotTarget {
++  key: string
++  fieldType: string
++  options: ConversationAttributeOption[] | null
++}
++
++/** The keys a snapshot may carry: user attribute keys that have a live conversation attribute. */
++export async function loadSnapshotTargets(executor: Executor = db): Promise<SnapshotTarget[]> {
++  const rows = await executor
++    .select({
++      key: conversationAttributeDefinitions.key,
++      fieldType: conversationAttributeDefinitions.fieldType,
++      options: conversationAttributeDefinitions.options,
++    })
++    .from(conversationAttributeDefinitions)
++    .innerJoin(
++      userAttributeDefinitions,
++      eq(userAttributeDefinitions.key, conversationAttributeDefinitions.key)
++    )
++    .where(isNull(conversationAttributeDefinitions.archivedAt))
++  return rows as SnapshotTarget[]
++}
++
++/** The raw user.metadata of the user behind a principal (null for none). */
++export async function loadPrincipalMetadata(
++  principalId: PrincipalId,
++  executor: Executor = db
++): Promise<string | null> {
++  const [row] = await executor
++    .select({ metadata: user.metadata })
++    .from(principal)
++    .innerJoin(user, eq(principal.userId, user.id))
++    .where(eq(principal.id, principalId))
++    .limit(1)
++  return row?.metadata ?? null
++}
++
++/** A user attribute value in the shape a conversation attribute of this type accepts. */
++function toAttributeInput(target: SnapshotTarget, value: unknown): unknown {
++  switch (target.fieldType) {
++    case 'text':
++      return typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value)
++    case 'number':
++      return typeof value === 'number' ? value : Number(value)
++    case 'checkbox':
++      return value === true || value === 'true'
++        ? true
++        : value === false || value === 'false'
++          ? false
++          : value
++    default:
++      return value
++  }
++}
++
++/**
++ * The `custom_attributes` entries to write on a new conversation: one
++ * `{ v, src: 'workflow', at }` envelope per target key the person has a valid
++ * value for. Pure.
++ */
++export function conversationSnapshotAttributes(
++  metadata: string | null,
++  targets: readonly SnapshotTarget[],
++  at: Date = new Date()
++): Record<string, JsonValue> {
++  const values = parseUserAttributes(metadata)
++  const out: Record<string, JsonValue> = {}
++  for (const target of targets) {
++    if (!Object.prototype.hasOwnProperty.call(values, target.key)) continue
++    let normalized: unknown
++    try {
++      normalized = validateAttributeValue(target, toAttributeInput(target, values[target.key]))
++    } catch {
++      continue // a value the conversation attribute cannot hold is skipped, not an error
++    }
++    if (normalized === null) continue
++    out[target.key] = {
++      v: normalized,
++      src: 'workflow',
++      at: at.toISOString(),
++    } satisfies ConversationAttributeEnvelope as unknown as JsonValue
++  }
++  return out
++}
++
++/**
++ * Widget post metadata with the snapshot applied: every target key the
++ * client sent is dropped (it cannot be forged), then the person's own values
++ * are added as strings. Pure.
++ */
++export function postSnapshotMetadata(
++  clientMetadata: Record<string, string> | undefined,
++  metadata: string | null,
++  targets: readonly SnapshotTarget[]
++): Record<string, string> | undefined {
++  if (targets.length === 0) return clientMetadata
++  const keys = new Set(targets.map((t) => t.key))
++  const values = parseUserAttributes(metadata)
++  const snapshot: Record<string, string> = {}
++  for (const key of keys) {
++    const value = values[key]
++    if (value === null || value === undefined || value === '') continue
++    snapshot[key] = typeof value === 'object' ? JSON.stringify(value) : String(value)
++  }
++  const rest: Record<string, string> = {}
++  for (const [key, value] of Object.entries(clientMetadata ?? {})) {
++    if (!keys.has(key)) rest[key] = value
++  }
++  const merged = { ...snapshot, ...rest }
++  return Object.keys(merged).length > 0 || clientMetadata ? merged : undefined
++}
++
++/**
++ * The snapshot keys of a post's widget metadata, for team views. Only keys
++ * that are snapshot targets now are returned (other widget metadata is
++ * client-supplied and is not shown as the author's context). Pure.
++ */
++export function pickPostSnapshot(
++  widgetMetadata: Record<string, string> | null | undefined,
++  targets: readonly SnapshotTarget[]
++): Record<string, string> | null {
++  if (!widgetMetadata) return null
++  const out: Record<string, string> = {}
++  for (const t of targets) {
++    const value = widgetMetadata[t.key]
++    if (typeof value === 'string' && value !== '') out[t.key] = value
++  }
++  return Object.keys(out).length > 0 ? out : null
++}
++
++/** A post's reporter snapshot (team views only; null when there is none). */
++export async function loadPostSnapshot(
++  postId: PostId,
++  executor: Executor = db
++): Promise<Record<string, string> | null> {
++  const targets = await loadSnapshotTargets(executor)
++  if (targets.length === 0) return null
++  const [row] = await executor
++    .select({ widgetMetadata: posts.widgetMetadata })
++    .from(posts)
++    .where(eq(posts.id, postId))
++    .limit(1)
++  return pickPostSnapshot(row?.widgetMetadata, targets)
++}
++
++/** Load and build a new conversation's snapshot attributes (empty when nothing applies). */
++export async function loadConversationSnapshot(
++  principalId: PrincipalId,
++  executor: Executor = db
++): Promise<Record<string, JsonValue>> {
++  const targets = await loadSnapshotTargets(executor)
++  if (targets.length === 0) return {}
++  return conversationSnapshotAttributes(await loadPrincipalMetadata(principalId, executor), targets)
++}
+diff --git a/apps/web/src/lib/server/functions/__tests__/anonymous-feature-flags.test.ts b/apps/web/src/lib/server/functions/__tests__/anonymous-feature-flags.test.ts
+index 609b374a67ea78e91d955c6a77c36f6a77aa136f..9f33df0e58b3bf4b65ebe0a47c6e24ae2298fdd1 100644
+--- a/apps/web/src/lib/server/functions/__tests__/anonymous-feature-flags.test.ts
++++ b/apps/web/src/lib/server/functions/__tests__/anonymous-feature-flags.test.ts
+@@ -131,6 +131,21 @@ vi.mock('@/lib/server/domains/posts/post.service', () => ({
+   createPost: (...args: unknown[]) => mockCreatePost(...args),
+ }))
+ 
++// Reporter snapshot: no snapshot keys unless a test sets them; the merge is real.
++const snapshot = vi.hoisted(() => ({
++  targets: [] as { key: string; fieldType: string; options: null }[],
++  userMetadata: null as string | null,
++}))
++vi.mock('@/lib/server/domains/users/reporter-snapshot', async (importOriginal) => {
++  const actual =
++    await importOriginal<typeof import('@/lib/server/domains/users/reporter-snapshot')>()
++  return {
++    ...actual,
++    loadSnapshotTargets: async () => snapshot.targets,
++    loadPrincipalMetadata: async () => snapshot.userMetadata,
++  }
++})
++
+ vi.mock('@/lib/server/sanitize-tiptap', () => ({
+   sanitizeTiptapContent: (v: unknown) => v,
+ }))
+@@ -380,6 +395,34 @@ describe('createPublicPostFn anonymous feature flag', () => {
+     expect(mockReserveAnonPostSlot).not.toHaveBeenCalled()
+   })
+ 
++  it("snapshots the author's attributes into widget metadata; client copies cannot forge them", async () => {
++    mockRequireAuth.mockResolvedValue(USER_AUTH)
++    setupPostMocks({ features: { allowAnonymous: false } })
++    mockGetMemberByUser.mockResolvedValue({ id: USER_PRINCIPAL.id })
++    snapshot.targets = [
++      { key: 'ipc_station', fieldType: 'text', options: null },
++      { key: 'ipc_cafe_name', fieldType: 'text', options: null },
++    ]
++    snapshot.userMetadata = JSON.stringify({ ipc_station: 'PC-07' })
++    try {
++      await createPublicPostHandler({
++        data: {
++          ...POST_DATA,
++          metadata: { ipc_station: 'PC-99', ipc_cafe_name: 'Forged Branch', page: '/help' },
++        },
++      })
++      expect(mockCreatePost.mock.calls.at(-1)![0]).toMatchObject({
++        widgetMetadata: { ipc_station: 'PC-07', page: '/help' },
++      })
++      expect(mockCreatePost.mock.calls.at(-1)![0].widgetMetadata).not.toHaveProperty(
++        'ipc_cafe_name'
++      )
++    } finally {
++      snapshot.targets = []
++      snapshot.userMetadata = null
++    }
++  })
++
+   it('tells the author when their new post is held for review', async () => {
+     mockRequireAuth.mockResolvedValue(USER_AUTH)
+     setupPostMocks({ features: { allowAnonymous: false } })
+diff --git a/apps/web/src/lib/server/functions/__tests__/fetch-post-with-details.test.ts b/apps/web/src/lib/server/functions/__tests__/fetch-post-with-details.test.ts
+index 77b26281d66678337af5d6293939bac666adbdd3..92d09df1fd46b9f0243a9349138ec232e7b7e137 100644
+--- a/apps/web/src/lib/server/functions/__tests__/fetch-post-with-details.test.ts
++++ b/apps/web/src/lib/server/functions/__tests__/fetch-post-with-details.test.ts
+@@ -52,6 +52,9 @@ function held<T>(name: string, value: T) {
+   }
+ }
+ const post = { canonicalPostId: null as PostId | null }
++vi.mock('@/lib/server/domains/users/reporter-snapshot', () => ({
++  loadPostSnapshot: held('snapshot', { ipc_station: 'PC-07' }),
++}))
+ vi.mock('@/lib/server/domains/plan-limits/plan-limits.board-guard', () => ({
+   isBoardOpenFor: vi.fn(async () => true),
+ }))
+@@ -111,10 +114,17 @@ describe('fetchPostWithDetails', () => {
+     const call = fetchPostWithDetails({ data: { id: 'post_1' } })
+     await new Promise((resolve) => setTimeout(resolve, 0))
+ 
+-    expect(started.sort()).toEqual(['comments', 'merged', 'post', 'voted'])
++    expect(started.sort()).toEqual(['comments', 'merged', 'post', 'snapshot', 'voted'])
+     await settle(call)
+   })
+ 
++  it("returns the post's reporter snapshot to the admin modal", async () => {
++    const result = (await settle(fetchPostWithDetails({ data: { id: 'post_1' } }))) as {
++      reporterSnapshot: Record<string, string> | null
++    }
++    expect(result.reporterSnapshot).toEqual({ ipc_station: 'PC-07' })
++  })
++
+   it('skips the policy actor for a post not merged into another', async () => {
+     await settle(fetchPostWithDetails({ data: { id: 'post_1' } }))
+ 
+diff --git a/apps/web/src/lib/server/functions/posts.ts b/apps/web/src/lib/server/functions/posts.ts
+index d6aa6b77992aea58ba6f6a3dded39da10f816bba..74d57e2681133361efa3d7dc2c4d4ca592d83e87 100644
+--- a/apps/web/src/lib/server/functions/posts.ts
++++ b/apps/web/src/lib/server/functions/posts.ts
+@@ -322,7 +322,7 @@ export const fetchPostWithDetails = createServerFn({ method: 'GET' })
+ 
+     const postId = data.id as PostId
+ 
+-    const [result, commentsPage, voted, panels, mergedPosts] = await Promise.all([
++    const [result, commentsPage, voted, panels, mergedPosts, reporterSnapshot] = await Promise.all([
+       getPostWithDetails(postId),
+       getPaginatedCommentsWithReplies(postId, {
+         principalId: auth.principal.id,
+@@ -341,6 +341,11 @@ export const fetchPostWithDetails = createServerFn({ method: 'GET' })
+           mergedAt: toIsoString(p.mergedAt),
+         }))
+       ),
++      // Where the author was when posting (reporter snapshot keys of the
++      // widget metadata; admin modal only, not part of the shared post detail).
++      import('@/lib/server/domains/users/reporter-snapshot').then((m) =>
++        m.loadPostSnapshot(postId)
++      ),
+     ])
+     const comments = commentsPage.comments
+     log.debug(
+@@ -402,6 +407,7 @@ export const fetchPostWithDetails = createServerFn({ method: 'GET' })
+       mergedPosts: mergedPosts.length > 0 ? mergedPosts : undefined,
+       mergeInfo,
+       panels,
++      reporterSnapshot,
+     }
+   })
+ 
+diff --git a/apps/web/src/lib/server/functions/public-posts.ts b/apps/web/src/lib/server/functions/public-posts.ts
+index 6c5a8bd59b774c8e1dfc87c7c44652c591c73d51..7e26f834a6933d85de3b436b7aaec2c986fc9fbd 100644
+--- a/apps/web/src/lib/server/functions/public-posts.ts
++++ b/apps/web/src/lib/server/functions/public-posts.ts
+@@ -484,6 +484,23 @@ export const runCreatePublicPost = createServerOnlyFn(async function runCreatePu
+     actor,
+   }
+ 
++  // Where the author was when posting (reporter-snapshot): snapshot keys come
++  // from the server, never from the client's metadata. If the author's values
++  // cannot be read, the client's copies of those keys are still dropped. (If
++  // the definitions cannot be read the database is down and createPost below
++  // fails too.)
++  const widgetMetadata = await import('@/lib/server/domains/users/reporter-snapshot').then(
++    async (m) => {
++      const targets = await m.loadSnapshotTargets().catch((err: unknown) => {
++        log.warn({ err }, 'reporter snapshot targets unavailable')
++        return []
++      })
++      if (targets.length === 0) return metadata
++      const userMetadata = await m.loadPrincipalMetadata(author.principalId).catch(() => null)
++      return m.postSnapshotMetadata(metadata, userMetadata, targets)
++    }
++  )
++
+   // Create the post (events dispatched by service layer)
+   // Visitors get the neutral line at the posts cap; the upgrade wording is for admins.
+   const post = await withVisitorPostCapCopy(() =>
+@@ -494,7 +511,7 @@ export const runCreatePublicPost = createServerOnlyFn(async function runCreatePu
+         content,
+         contentJson: contentJson ? sanitizeTiptapContent(contentJson) : undefined,
+         statusId: defaultStatus?.id,
+-        widgetMetadata: metadata,
++        widgetMetadata,
+         customFields,
+       },
+       author,
+diff --git a/apps/web/src/lib/shared/types/inbox.ts b/apps/web/src/lib/shared/types/inbox.ts
+index 8c147e20eee101b5007cb84aa5dbda9c24482ee2..041b8ab4e2a0c24f4196b1f0a20b2e3129483981 100644
+--- a/apps/web/src/lib/shared/types/inbox.ts
++++ b/apps/web/src/lib/shared/types/inbox.ts
+@@ -96,6 +96,8 @@ export interface PostDetails {
+     canonicalPostBoardSlug: string
+     mergedAt: Date | string
+   } | null
++  /** Where the author was when posting (reporter snapshot; admin only). */
++  reporterSnapshot?: Record<string, string> | null
+ }
+ 
+ export interface MergedPostItem {

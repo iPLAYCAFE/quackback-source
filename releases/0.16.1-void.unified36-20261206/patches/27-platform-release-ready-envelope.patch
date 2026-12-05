@@ -1,0 +1,153 @@
+diff --git a/apps/web/src/routes/api/__tests__/health-probes.test.ts b/apps/web/src/routes/api/__tests__/health-probes.test.ts
+index d9e48699022a92789ea5abe58672058dc44c1ad1..0a522e4d18439e6f6f0fde2ca63d6cf817bd71a0 100644
+--- a/apps/web/src/routes/api/__tests__/health-probes.test.ts
++++ b/apps/web/src/routes/api/__tests__/health-probes.test.ts
+@@ -182,6 +182,67 @@ describe('GET /api/health/ready', () => {
+     const body = await res.json()
+     expect(body.checks.workers).toMatchObject({ loops: 2, inFlight: 3, schemaMissing: 1 })
+   })
++
++  it('omits platformRelease when release env vars are unset or incomplete', async () => {
++    const unsetRes = await handleReadinessProbe()
++    expect(unsetRes.status).toBe(200)
++    const unsetBody = await unsetRes.json()
++    expect('platformRelease' in unsetBody).toBe(false)
++
++    vi.stubEnv('PLATFORM_RELEASE_ID', '0.16.1-void.unified35-20261205')
++    vi.stubEnv('PLATFORM_RELEASE_CONTRACT', 'iplaycafe.feedback/native-2')
++    const partialRes = await handleReadinessProbe()
++    expect(partialRes.status).toBe(200)
++    const partialBody = await partialRes.json()
++    expect('platformRelease' in partialBody).toBe(false)
++    vi.unstubAllEnvs()
++  })
++
++  it('includes the 7-key platformRelease envelope when all PLATFORM_RELEASE_* vars are valid', async () => {
++    vi.stubEnv('PLATFORM_RELEASE_ID', '0.16.1-void.unified35-20261205')
++    vi.stubEnv(
++      'PLATFORM_RELEASE_IMAGE',
++      'ghcr.io/iplaycafe/quackback-void@sha256:' + 'a'.repeat(64)
++    )
++    vi.stubEnv('PLATFORM_RELEASE_SOURCE_REVISION', '02fc3c8a665ccdc70702df4ce106cfb515519b0c')
++    vi.stubEnv(
++      'PLATFORM_RELEASE_SCHEMA_DIGEST',
++      '30e3cc8faa7a361251e77df705fac9cb21d860cfb8f2f90d3a3173a52e02aaf0'
++    )
++    vi.stubEnv('PLATFORM_RELEASE_ENV_VERSION', 'fb-dev-20261205')
++    vi.stubEnv('PLATFORM_RELEASE_CONTRACT', 'iplaycafe.feedback/native-2')
++    vi.stubEnv('PLATFORM_RELEASE_GENERATION', '0')
++
++    const res = await handleReadinessProbe()
++    expect(res.status).toBe(200)
++    const body = await res.json()
++    expect(Object.keys(body.platformRelease).sort()).toEqual([
++      'contract',
++      'environmentVersion',
++      'generation',
++      'image',
++      'releaseId',
++      'schemaDigest',
++      'sourceRevision',
++    ])
++    expect(body.platformRelease).toEqual({
++      contract: 'iplaycafe.feedback/native-2',
++      environmentVersion: 'fb-dev-20261205',
++      generation: 0,
++      image: 'ghcr.io/iplaycafe/quackback-void@sha256:' + 'a'.repeat(64),
++      releaseId: '0.16.1-void.unified35-20261205',
++      schemaDigest: '30e3cc8faa7a361251e77df705fac9cb21d860cfb8f2f90d3a3173a52e02aaf0',
++      sourceRevision: '02fc3c8a665ccdc70702df4ce106cfb515519b0c',
++    })
++
++    for (const badGen of ['-1', '1.5', 'abc', '01', '']) {
++      vi.stubEnv('PLATFORM_RELEASE_GENERATION', badGen)
++      const badRes = await handleReadinessProbe()
++      const badBody = await badRes.json()
++      expect('platformRelease' in badBody).toBe(false)
++    }
++    vi.unstubAllEnvs()
++  })
+ })
+ 
+ describe('GET /api/health/ready on a prober in another place', () => {
+diff --git a/apps/web/src/routes/api/health.ready.ts b/apps/web/src/routes/api/health.ready.ts
+index 290680db5ef6bd004cfffdbe834370d990ecb2fe..790819645bf9077f0a3b55e045393b4dc487f774 100644
+--- a/apps/web/src/routes/api/health.ready.ts
++++ b/apps/web/src/routes/api/health.ready.ts
+@@ -160,6 +160,65 @@ async function checkMigrations(): Promise<void> {
+  * A hung dependency still degrades rather than hangs: `runCheck` gives each one
+  * `CHECK_TIMEOUT_MS` and reports `timeout`.
+  */
++export interface PlatformReleaseEnvelope {
++  contract: string
++  environmentVersion: string
++  generation: number
++  image: string
++  releaseId: string
++  schemaDigest: string
++  sourceRevision: string
++}
++
++function readNonEmptyEnv(name: string): string | null {
++  const value = process.env[name]?.trim()
++  return value && value.length > 0 ? value : null
++}
++
++/**
++ * Optional platform release envelope for native/container deployments where
++ * no edge controller wraps `/api/health/ready`. Emitted only when all 7 fields
++ * are configured with a non-negative base-10 integer generation.
++ */
++function readPlatformReleaseEnvelope(): PlatformReleaseEnvelope | null {
++  const contract = readNonEmptyEnv('PLATFORM_RELEASE_CONTRACT')
++  const environmentVersion = readNonEmptyEnv('PLATFORM_RELEASE_ENV_VERSION')
++  const rawGeneration = readNonEmptyEnv('PLATFORM_RELEASE_GENERATION')
++  const image = readNonEmptyEnv('PLATFORM_RELEASE_IMAGE')
++  const releaseId = readNonEmptyEnv('PLATFORM_RELEASE_ID')
++  const schemaDigest = readNonEmptyEnv('PLATFORM_RELEASE_SCHEMA_DIGEST')
++  const sourceRevision = readNonEmptyEnv('PLATFORM_RELEASE_SOURCE_REVISION')
++
++  if (
++    !contract ||
++    !environmentVersion ||
++    !rawGeneration ||
++    !image ||
++    !releaseId ||
++    !schemaDigest ||
++    !sourceRevision
++  ) {
++    return null
++  }
++  if (!/^(?:0|[1-9]\d*)$/.test(rawGeneration)) {
++    return null
++  }
++  const generation = Number.parseInt(rawGeneration, 10)
++  if (!Number.isSafeInteger(generation) || generation < 0) {
++    return null
++  }
++
++  return {
++    contract,
++    environmentVersion,
++    generation,
++    image,
++    releaseId,
++    schemaDigest,
++    sourceRevision,
++  }
++}
++
+ export async function handleReadinessProbe(): Promise<Response> {
+   // A prober in another place has no database and runs no workers: it is
+   // ready once it serves. Whether the app accepts it is in its log.
+@@ -215,6 +274,10 @@ export async function handleReadinessProbe(): Promise<Response> {
+     const pools = getPoolCacheStats()
+     body.pools = { entries: pools.live, evictions: pools.evicted }
+   }
++  const platformRelease = readPlatformReleaseEnvelope()
++  if (platformRelease) {
++    body.platformRelease = platformRelease
++  }
+   return Response.json(body, { status: ready ? 200 : 503 })
+ }
+ 

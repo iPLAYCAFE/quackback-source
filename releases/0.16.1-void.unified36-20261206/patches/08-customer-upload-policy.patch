@@ -1,0 +1,3321 @@
+diff --git a/apps/web/src/lib/client/__tests__/native-host-attachment.test.ts b/apps/web/src/lib/client/__tests__/native-host-attachment.test.ts
+index 81af786e08ce394b8a92d0e2ad19504aa3937a9d..6949fe64f5495cd594705b06b66717f70219b417 100644
+--- a/apps/web/src/lib/client/__tests__/native-host-attachment.test.ts
++++ b/apps/web/src/lib/client/__tests__/native-host-attachment.test.ts
+@@ -77,7 +77,7 @@ describe('native upload-attachment', () => {
+     })
+     expect(sent).toHaveLength(1)
+     expect(sent[0].method).toBe('POST')
+-    expect(sent[0].url).toBe('/api/widget/files?name=report.png')
++    expect(sent[0].url).toBe('/api/widget/files?name=report.png&policy=media')
+     expect(sent[0].headers.authorization).toBe('Bearer synthetic-native-session')
+     expect(sent[0].headers['content-type']).toBe('image/png')
+     const body = sent[0].body as File
+@@ -85,13 +85,22 @@ describe('native upload-attachment', () => {
+     expect(body.name).toBe('report.png')
+     expect(new Uint8Array(await body.arrayBuffer())).toEqual(bytes())
+   })
++  it('asks the server for the media-only policy, and maps its refusal to ATTACHMENT_TYPE_REFUSED', async () => {
++    reply(415, { error: "This file type can't be sent", reason: 'blocked' })
++    await expect(
++      uploadNativeAttachment({ file: new Blob([bytes()], { type: 'image/png' }), name: 'a.png' })
++    ).rejects.toThrow('ATTACHMENT_TYPE_REFUSED')
++    expect(new URL(sent[0].url, 'http://localhost').searchParams.get('policy')).toBe('media')
++  })
+   it('encodes the display name in the query and returns the stored name and type', async () => {
+     reply(201, { ...stored, name: 'รายงาน 1.webm', contentType: 'video/webm' })
+     const result = await uploadNativeAttachment({
+       file: new Blob([bytes()], { type: 'video/webm' }),
+       name: 'รายงาน 1.webm',
+     })
+-    expect(sent[0].url).toBe(`/api/widget/files?name=${encodeURIComponent('รายงาน 1.webm')}`)
++    expect(sent[0].url).toBe(
++      `/api/widget/files?name=${encodeURIComponent('รายงาน 1.webm')}&policy=media`
++    )
+     expect(result).toMatchObject({ name: 'รายงาน 1.webm', mimeType: 'video/webm' })
+   })
+   it.each([
+diff --git a/apps/web/src/lib/client/files/__tests__/upload-file.test.ts b/apps/web/src/lib/client/files/__tests__/upload-file.test.ts
+index c2b3bb8be66f8dccb460df9bed41434d55f51a66..e33244891d4539c2fed640446aab23cd5df6d97d 100644
+--- a/apps/web/src/lib/client/files/__tests__/upload-file.test.ts
++++ b/apps/web/src/lib/client/files/__tests__/upload-file.test.ts
+@@ -98,6 +98,12 @@ describe('uploadFile', () => {
+     expect(lastXhr().headers.Authorization).toBe('Bearer tok')
+   })
+ 
++  it('appends the extra query parameters after the name', async () => {
++    const f = file('a.png', 1, 'image/png')
++    void uploadFile(f, { endpoint: '/api/widget/files', query: { policy: 'media' } })
++    expect(lastXhr().url).toBe('/api/widget/files?name=a.png&policy=media')
++  })
++
+   it('falls back to application/octet-stream when the file has no type', async () => {
+     const f = file('data.bin', 1, '')
+     void uploadFile(f, { endpoint: '/api/upload/file' })
+diff --git a/apps/web/src/lib/client/files/upload-file.ts b/apps/web/src/lib/client/files/upload-file.ts
+index 11f89180161af8aa42ccc15373f2e64f57d7509f..22934ac66a3aa62466137ca26549212ec88a846f 100644
+--- a/apps/web/src/lib/client/files/upload-file.ts
++++ b/apps/web/src/lib/client/files/upload-file.ts
+@@ -23,6 +23,8 @@ export class UploadError extends Error {
+ 
+ export interface UploadFileOptions {
+   endpoint: string
++  /** Extra query parameters, sent after `name`. */
++  query?: Record<string, string>
+   headers?: HeadersInit
+   onProgress?: (progress: number) => void
+   signal?: AbortSignal
+@@ -59,7 +61,7 @@ function fallbackName(file: File): string {
+ /** POSTs `file`'s raw bytes to `${endpoint}?name=<name>`, resolving the
+  *  stored UploadedFile or rejecting with an UploadError. */
+ export function uploadFile(file: File, options: UploadFileOptions): Promise<UploadedFile> {
+-  const { endpoint, headers, onProgress, signal } = options
++  const { endpoint, query, headers, onProgress, signal } = options
+   const name = fallbackName(file)
+ 
+   return new Promise((resolve, reject) => {
+@@ -69,7 +71,10 @@ export function uploadFile(file: File, options: UploadFileOptions): Promise<Uplo
+     }
+ 
+     const xhr = new XMLHttpRequest()
+-    xhr.open('POST', `${endpoint}?name=${encodeURIComponent(name)}`)
++    const extra = Object.entries(query ?? {})
++      .map(([key, value]) => `&${encodeURIComponent(key)}=${encodeURIComponent(value)}`)
++      .join('')
++    xhr.open('POST', `${endpoint}?name=${encodeURIComponent(name)}${extra}`)
+     if (headers) {
+       new Headers(headers).forEach((value, key) => xhr.setRequestHeader(key, value))
+     }
+diff --git a/apps/web/src/lib/client/native-host-attachment.ts b/apps/web/src/lib/client/native-host-attachment.ts
+index d59de22f6480971681d28c7c8e82d613f8e08562..a1725597ebab7fa4fe31fcca28998fff25d8a6d5 100644
+--- a/apps/web/src/lib/client/native-host-attachment.ts
++++ b/apps/web/src/lib/client/native-host-attachment.ts
+@@ -25,8 +25,15 @@ export interface NativeAttachmentResult {
+ 
+ export type NativeAttachmentUpload = (file: File) => Promise<UploadedFile>
+ 
++// `policy=media` makes the server store only the native set (png, jpeg, webp, gif, avif,
++// heic, heif, webm, mp4, quicktime, m4v, pdf, zip, json, csv and plain text); anything
++// else answers 415 'blocked' (ATTACHMENT_TYPE_REFUSED).
+ const defaultUpload: NativeAttachmentUpload = (file) =>
+-  uploadFile(file, { endpoint: '/api/widget/files', headers: getWidgetAuthHeaders() })
++  uploadFile(file, {
++    endpoint: '/api/widget/files',
++    query: { policy: 'media' },
++    headers: getWidgetAuthHeaders(),
++  })
+ 
+ /** A display name only: no path, no control character, no dot-only name. */
+ export function isNativeAttachmentName(value: unknown): value is string {
+diff --git a/apps/web/src/lib/server/content/__tests__/file-sniff-customer-policy.test.ts b/apps/web/src/lib/server/content/__tests__/file-sniff-customer-policy.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..58a09e6fe4c602a41a5e3d86217ea633e951b0f9
+--- /dev/null
++++ b/apps/web/src/lib/server/content/__tests__/file-sniff-customer-policy.test.ts
+@@ -0,0 +1,451 @@
++import { describe, it, expect } from 'vitest'
++import { strToU8, zipSync } from 'fflate'
++import {
++  sniffFile,
++  isRefusedFromUnverifiedSender,
++  isRefusedFromCustomer,
++  isOutsideMediaPolicy,
++  isRefusedFromNativeMedia,
++  looksLikeMarkup,
++} from '../file-sniff'
++
++const text = (value: string) => new TextEncoder().encode(value)
++const bytes = (...parts: (number[] | string)[]): Uint8Array => {
++  const out: number[] = []
++  for (const part of parts) {
++    if (typeof part === 'string') for (const c of part) out.push(c.charCodeAt(0))
++    else out.push(...part)
++  }
++  while (out.length < 64) out.push(0x20)
++  return new Uint8Array(out)
++}
++
++const refusedFromCustomer = (data: Uint8Array, name: string) =>
++  isRefusedFromCustomer(sniffFile(data, name), name)
++const outsideMedia = (data: Uint8Array, name: string) => isOutsideMediaPolicy(sniffFile(data, name))
++// What `storeFile` asks for a native upload: the customer policy first, then the native set.
++const refusedOnNativeUpload = (data: Uint8Array, name: string) => {
++  const sniffed = sniffFile(data, name)
++  return isRefusedFromCustomer(sniffed, name) || isRefusedFromNativeMedia(sniffed, data, name)
++}
++const ftyp = (brand: string) => bytes([0, 0, 0, 24], `ftyp${brand}`)
++const zipOf = (entries: Record<string, string>) =>
++  zipSync(Object.fromEntries(Object.entries(entries).map(([name, body]) => [name, strToU8(body)])))
++
++describe('isRefusedFromCustomer', () => {
++  it('refuses what an unverified sender is refused, executables and scripts', () => {
++    const exe = bytes([0x4d, 0x5a])
++    expect(refusedFromCustomer(exe, 'invoice.pdf')).toBe(true)
++    expect(refusedFromCustomer(text('echo hi'), 'run.sh')).toBe(true)
++    expect(refusedFromCustomer(text('alert(1)'), 'x.js')).toBe(true)
++  })
++
++  it('refuses active content that the unverified-sender list lets through', () => {
++    const html = text('<!doctype html><html><body><script>alert(1)</script></body></html>')
++    const svg = text('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
++    const xml = text('<?xml version="1.0"?><a/>')
++    for (const [data, name] of [
++      [html, 'page.html'],
++      [html, 'report.pdf'],
++      [svg, 'logo.svg'],
++      [svg, 'photo.png'],
++      [xml, 'data.xml'],
++      [xml, 'data.dat'],
++      [text('From: a'), 'saved.mhtml'],
++      [text('<html></html>'), 'a.xhtml'],
++      [text('<xsl:stylesheet/>'), 'style.xsl'],
++    ] as const) {
++      expect(refusedFromCustomer(data, name), name).toBe(true)
++    }
++    // The unverified-sender rule alone does not stop HTML: that is the gap.
++    expect(isRefusedFromUnverifiedSender(sniffFile(html, 'page.html'), 'page.html')).toBe(false)
++  })
++
++  it('accepts PDFs, documents, images, video and plain data', () => {
++    expect(refusedFromCustomer(bytes('%PDF-1.7'), 'report.pdf')).toBe(false)
++    expect(
++      refusedFromCustomer(bytes([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), 'a.png')
++    ).toBe(false)
++    expect(refusedFromCustomer(bytes([0x1a, 0x45, 0xdf, 0xa3]), 'a.webm')).toBe(false)
++    expect(refusedFromCustomer(text('a,b\n1,2\n'), 'rows.csv')).toBe(false)
++    expect(refusedFromCustomer(text('{"a":1}'), 'data.json')).toBe(false)
++    expect(refusedFromCustomer(text('hello'), 'notes.txt')).toBe(false)
++  })
++
++  it('stores text that only looks like markup as inert text/plain, where neither bytes nor name say active', () => {
++    // The refusal follows the sniffed type and the name; a text-family name keeps the sniffer on
++    // text/plain, which is served with nosniff and never rendered. This pins that limit.
++    const bom = bytes([0xef, 0xbb, 0xbf], '<!doctype html><script>alert(1)</script>')
++    for (const [data, name] of [
++      [bom, 'a.txt'],
++      [text('<script>alert(1)</script>'), 'a.png'],
++      [text('<!-- x --><html><script>alert(1)</script></html>'), 'a.png'],
++    ] as const) {
++      expect(sniffFile(data, name).contentType, name).toBe('text/plain')
++      expect(refusedFromCustomer(data, name), name).toBe(false)
++    }
++  })
++})
++
++describe('isOutsideMediaPolicy', () => {
++  it('passes the original seven media signatures', () => {
++    const inside: Array<[Uint8Array, string]> = [
++      [bytes([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), 'a.png'],
++      [bytes([0xff, 0xd8, 0xff, 0xe0]), 'a.jpg'],
++      [bytes('RIFF', [0, 0, 0, 0], 'WEBP'), 'a.webp'],
++      [bytes('GIF89a'), 'a.gif'],
++      [bytes([0x1a, 0x45, 0xdf, 0xa3]), 'a.webm'],
++      [ftyp('isom'), 'a.mp4'],
++      [ftyp('qt  '), 'a.mov'],
++    ]
++    for (const [data, name] of inside) expect(outsideMedia(data, name), name).toBe(false)
++  })
++
++  it('judges the bytes, not the name: HTML named .png is outside', () => {
++    expect(outsideMedia(text('<!doctype html><html></html>'), 'shot.png')).toBe(true)
++    expect(outsideMedia(text('<svg xmlns="http://www.w3.org/2000/svg"/>'), 'shot.png')).toBe(true)
++    expect(outsideMedia(bytes([0x4d, 0x5a]), 'shot.png')).toBe(true)
++    // A real png named .html is still a png: the type is the bytes'.
++    expect(outsideMedia(bytes([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), 'a.html')).toBe(
++      false
++    )
++  })
++
++  it('refuses every other type, including images, audio and documents the sniffer knows', () => {
++    const outside: Array<[Uint8Array, string]> = [
++      [ftyp('M4A '), 'a.m4a'],
++      [bytes('BM', new Array(30).fill(0)), 'a.bmp'],
++      [bytes('ID3', [3, 0]), 'a.mp3'],
++      [bytes([0x1f, 0x8b, 8, 0]), 'a.gz'],
++      [text('a\tb\n1\t2\n'), 'rows.tsv'],
++      [text('# notes\n'), 'notes.md'],
++      [text('<svg xmlns="http://www.w3.org/2000/svg"/>'), 'logo.svg'],
++      [text('<!doctype html><html></html>'), 'page.html'],
++    ]
++    for (const [data, name] of outside) expect(outsideMedia(data, name), name).toBe(true)
++  })
++})
++
++describe('the native upload set', () => {
++  const widened: Array<[string, Uint8Array, string, string]> = [
++    ['avif', ftyp('avif'), 'a.avif', 'image/avif'],
++    ['heic', ftyp('heic'), 'a.heic', 'image/heic'],
++    // A HEIF file carries a heic or mif1 brand; the sniffer reports both as image/heic.
++    ['heif', ftyp('mif1'), 'a.heif', 'image/heic'],
++    // M4V is an ISO base media file; the sniffer reports it as video/mp4.
++    ['m4v', ftyp('M4V '), 'a.m4v', 'video/mp4'],
++    ['pdf', bytes('%PDF-1.7'), 'report.pdf', 'application/pdf'],
++    ['zip', zipOf({ 'log.txt': 'it crashed', 'shots/a.png': 'x' }), 'logs.zip', 'application/zip'],
++    ['json', text('{"a":1,"b":[1,2]}'), 'data.json', 'application/json'],
++    ['csv', text('a,b\n1,2\n'), 'rows.csv', 'text/csv'],
++    ['plain text', text('The app crashed when I pressed save.\n'), 'notes.txt', 'text/plain'],
++  ]
++
++  it.each(widened)('stores %s on its sniffed type, from a customer', (_label, data, name, type) => {
++    expect(sniffFile(data, name).contentType).toBe(type)
++    expect(outsideMedia(data, name)).toBe(false)
++    expect(refusedOnNativeUpload(data, name)).toBe(false)
++  })
++
++  it('refuses an executable under every new name, signed in or not', () => {
++    const exe = bytes([0x4d, 0x5a, 0x90, 0])
++    const elf = bytes([0x7f, 0x45, 0x4c, 0x46])
++    for (const name of [
++      'a.txt',
++      'a.json',
++      'a.csv',
++      'a.zip',
++      'a.pdf',
++      'a.avif',
++      'a.heic',
++      'a.m4v',
++    ]) {
++      expect(refusedOnNativeUpload(exe, name), `PE ${name}`).toBe(true)
++      expect(refusedOnNativeUpload(elf, name), `ELF ${name}`).toBe(true)
++    }
++    for (const name of ['a.txt', 'a.csv', 'a.json']) {
++      expect(refusedOnNativeUpload(text('#!/bin/sh\necho hi\n'), name), `script ${name}`).toBe(true)
++    }
++  })
++
++  it('refuses HTML, SVG, XML and script bytes under every new name', () => {
++    const page = text('<!doctype html><html><body><script>alert(1)</script></body></html>')
++    const svg = text('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
++    const xml = text('<?xml version="1.0"?><a/>')
++    const fragment = text('<script>alert(1)</script>')
++    const bom = bytes([0xef, 0xbb, 0xbf], '<!doctype html><script>alert(1)</script>')
++    // Not a.json: JSON is data whatever its strings hold, and is served as such (see below).
++    const names = ['a.txt', 'a.csv', 'a.zip', 'a.pdf', 'a.avif', 'a.heic', 'a.m4v']
++    for (const [label, data] of [
++      ['html', page],
++      ['svg', svg],
++      ['xml', xml],
++      ['script', fragment],
++      ['bom html', bom],
++    ] as const) {
++      for (const name of names) {
++        expect(refusedOnNativeUpload(data, name), `${label} as ${name}`).toBe(true)
++      }
++    }
++  })
++
++  it('refuses a page in a text or CSV file even where the customer policy keeps it as inert text', () => {
++    const bom = bytes([0xef, 0xbb, 0xbf], '<!doctype html><script>alert(1)</script>')
++    // The customer policy stores this as text/plain, which is served as that, inert.
++    expect(sniffFile(bom, 'a.txt').contentType).toBe('text/plain')
++    expect(refusedFromCustomer(bom, 'a.txt')).toBe(false)
++    // The native upload is stricter and refuses it by its bytes.
++    expect(refusedOnNativeUpload(bom, 'a.txt')).toBe(true)
++    // The sniffer takes a .csv name as the type of the bytes, so only the bytes catch it.
++    const page = text('<!doctype html><html><script>alert(1)</script></html>')
++    expect(sniffFile(page, 'a.csv').contentType).toBe('text/csv')
++    expect(refusedOnNativeUpload(page, 'a.csv')).toBe(true)
++    expect(refusedOnNativeUpload(page, 'a.txt')).toBe(true)
++  })
++
++  it('stores a HAR and a JSON file whose strings hold HTML, as application/json', () => {
++    const har = text(
++      JSON.stringify({
++        log: {
++          version: '1.2',
++          entries: [
++            {
++              request: { method: 'GET', url: 'https://example.com/' },
++              response: {
++                status: 200,
++                content: {
++                  mimeType: 'text/html',
++                  text: '<!doctype html><html><head><script>alert(1)</script></head><body><iframe src="x"></iframe></body></html>',
++                },
++              },
++            },
++          ],
++        },
++      })
++    )
++    for (const name of ['x.har', 'x.json']) {
++      expect(sniffFile(har, name).contentType, name).toBe('application/json')
++      expect(refusedFromCustomer(har, name), `customer ${name}`).toBe(false)
++      expect(refusedOnNativeUpload(har, name), `native ${name}`).toBe(false)
++    }
++    // JSON is not read for markup at all; it is a download with the sandbox policy and nosniff.
++    expect(refusedOnNativeUpload(text('{"a":"<b>bold</b>"}'), 'data.json')).toBe(false)
++    // The name still has to be a JSON name, and a page under it is still a page named .html.
++    expect(refusedOnNativeUpload(har, 'x.html')).toBe(true)
++    expect(refusedOnNativeUpload(har, 'x.html.')).toBe(true)
++    expect(refusedOnNativeUpload(har, 'x.txt')).toBe(true)
++  })
++
++  it('refuses a data type that wears another format name, or an extension the type does not have', () => {
++    expect(refusedOnNativeUpload(text('hello'), 'shot.png')).toBe(true)
++    expect(refusedOnNativeUpload(text('hello'), 'report.pdf')).toBe(true)
++    expect(refusedOnNativeUpload(text('{"a":1}'), 'report.pdf')).toBe(true)
++    expect(refusedOnNativeUpload(text('a,b'), 'archive.zip')).toBe(true)
++    expect(refusedOnNativeUpload(text('hello world'), 'notes.dat')).toBe(true)
++    // No extension, or one the type has, is fine.
++    for (const name of ['notes', 'notes.txt', 'NOTES.LOG', 'rows.csv', 'data.json', 'trace.har']) {
++      expect(refusedOnNativeUpload(text('hello world'), name), name).toBe(false)
++    }
++  })
++
++  it('binds the name to the type for the binary types too', () => {
++    const png = bytes([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
++    expect(refusedOnNativeUpload(png, 'shot.png')).toBe(false)
++    expect(refusedOnNativeUpload(png, 'shot')).toBe(false)
++    for (const name of ['shot.txt', 'shot.url', 'shot.zip', 'shot.pdf']) {
++      expect(refusedOnNativeUpload(png, name), name).toBe(true)
++    }
++    expect(refusedOnNativeUpload(bytes('%PDF-1.7'), 'invoice.url')).toBe(true)
++    expect(refusedOnNativeUpload(bytes('%PDF-1.7'), 'invoice.pdf')).toBe(false)
++    expect(refusedOnNativeUpload(bytes('%PDF-1.7'), 'invoice.docx')).toBe(true)
++    expect(refusedOnNativeUpload(ftyp('isom'), 'clip.mp4')).toBe(false)
++    expect(refusedOnNativeUpload(ftyp('isom'), 'clip.exe')).toBe(true)
++  })
++
++  // Windows saves `page.html.` as `page.html`, and an extension check that sees no extension
++  // there lets a page, a script or a shortcut through. Each of these was stored before.
++  it('sees through trailing dots and spaces on every name, on every customer path', () => {
++    const cases: Array<[string, Uint8Array, string]> = [
++      ['html', text('x<details open ontoggle=alert(1)>'), 'page.html.'],
++      ['html, two dots', text('x<details open ontoggle=alert(1)>'), 'page.html..'],
++      ['html, space', text('x<details open ontoggle=alert(1)>'), 'page.html '],
++      ['html, dot and space', text('x<details open ontoggle=alert(1)>'), 'page.html. .'],
++      ['hta', text('x<marquee onstart="GetObject(\'script:https://a/x.sct\')">'), 'update.hta.'],
++      ['bat', text('calc.exe\r\n'), 'run.bat.'],
++      ['html around a pdf', text('<!doctype html><script>alert(1)</script>%PDF-1.4'), 'r.html.'],
++      ['svg', text('<svg xmlns="http://www.w3.org/2000/svg"/>'), 'a.svg.'],
++      ['alternate data stream', text('x<details open ontoggle=alert(1)>'), 'page.html::$DATA'],
++      ['named stream', text('hello'), 'run.bat:evil'],
++    ]
++    for (const [label, data, name] of cases) {
++      // Refused for every customer upload, and by the native upload as well.
++      expect(refusedFromCustomer(data, name), `customer ${label}`).toBe(true)
++      expect(refusedOnNativeUpload(data, name), `native ${label}`).toBe(true)
++    }
++  })
++
++  it('refuses the shortcut, package and settings extensions for every customer upload', () => {
++    const body = text('[InternetShortcut]\r\nURL=file://\\\\203.0.113.5\\s\\a.exe\r\n')
++    for (const ext of [
++      'url',
++      'website',
++      'scf',
++      'appref-ms',
++      'application',
++      'msix',
++      'msixbundle',
++      'appx',
++      'appxbundle',
++      'vsix',
++      'xpi',
++      'inf',
++      'settingcontent-ms',
++      'library-ms',
++      'search-ms',
++      'desktop',
++      'gadget',
++      'xll',
++      'xlam',
++      'chm',
++      'msc',
++      'wsc',
++      'sct',
++      'URL',
++    ]) {
++      for (const name of [`a.${ext}`, `a.${ext}.`]) {
++        expect(refusedFromCustomer(body, name), name).toBe(true)
++        expect(refusedFromCustomer(bytes('%PDF-1.7'), name), `pdf ${name}`).toBe(true)
++      }
++    }
++    expect(refusedFromCustomer(text('[Shell]\r\nCommand=2\r\n'), 'x.scf')).toBe(true)
++    expect(refusedFromCustomer(text('[Desktop Entry]\nExec=sh -c id\n'), 'a.desktop')).toBe(true)
++    // The same JSON under its own name is data, as before.
++    expect(refusedFromCustomer(text('{"a":1}'), 'a.json')).toBe(false)
++  })
++
++  it('refuses an internet shortcut and a package that pose as JSON, text, PDF or zip', () => {
++    const shortcut = text('[InternetShortcut]\r\nURL=file://\\\\203.0.113.5\\s\\a.exe\r\n')
++    expect(sniffFile(shortcut, 'invoice.url').contentType).toBe('application/json')
++    expect(refusedOnNativeUpload(shortcut, 'invoice.url')).toBe(true)
++    // Named .txt it is a text file, and data like any other.
++    expect(refusedOnNativeUpload(shortcut, 'invoice.txt')).toBe(false)
++    const shortcutPdf = text('[InternetShortcut]\r\nURL=file://x\r\n%PDF-1.7\r\n')
++    expect(sniffFile(shortcutPdf, 'invoice.url').contentType).toBe('application/pdf')
++    expect(refusedOnNativeUpload(shortcutPdf, 'invoice.url')).toBe(true)
++    const archive = zipOf({ 'a.txt': 'x' })
++    for (const name of ['Setup.msix', 'ext.vsix', 'App.appx', 'addon.xpi', 'x.msixbundle']) {
++      expect(refusedOnNativeUpload(archive, name), name).toBe(true)
++      expect(refusedFromCustomer(archive, name), `customer ${name}`).toBe(true)
++    }
++    expect(refusedOnNativeUpload(archive, 'logs.zip')).toBe(false)
++  })
++
++  it('refuses a zip holding an entry saved as an executable, script, shortcut or active content', () => {
++    for (const entry of [
++      'setup.exe',
++      'run.bat',
++      'x.lnk',
++      'x.hta',
++      'x.ps1',
++      'x.js',
++      'x.vbs',
++      'x.cmd',
++      'page.html',
++      'logo.svg',
++      'invoice.url',
++      'x.scf',
++      'x.msi',
++      'dir/setup.EXE',
++      'a.exe.',
++      'a.exe::$DATA',
++      'Tool.app/',
++    ]) {
++      const archive = zipOf({ 'readme.txt': 'hi', [entry]: 'x' })
++      expect(refusedOnNativeUpload(archive, 'logs.zip'), entry).toBe(true)
++    }
++    // Ordinary logs and screenshots are fine, and so are folders.
++    expect(
++      refusedOnNativeUpload(
++        zipOf({ 'log.txt': 'x', 'shots/a.png': 'x', 'data.json': '{}' }),
++        'a.zip'
++      )
++    ).toBe(false)
++    // A zip that cannot be read is refused rather than trusted.
++    expect(refusedOnNativeUpload(bytes([0x50, 0x4b, 0x03, 0x04]), 'a.zip')).toBe(true)
++  })
++
++  it('looks for a page in the whole of a plain text or CSV file, not a window of it', () => {
++    const late = text('a'.repeat(70_000) + '<script>alert(1)</script>')
++    expect(refusedOnNativeUpload(late, 'x.txt')).toBe(true)
++    expect(refusedOnNativeUpload(text('a'.repeat(70_000) + '\nall fine\n'), 'x.txt')).toBe(false)
++    // Opens with a tag, a doctype, an xml declaration or a comment (after a BOM and whitespace).
++    for (const opening of [
++      '<html>',
++      '<b>x</b>',
++      '<!doctype html>',
++      '<!DOCTYPE html>',
++      '<?xml version="1.0"?>',
++      '<!-- x -->',
++      '\n  <p>',
++    ]) {
++      for (const name of ['x.txt', 'x.csv']) {
++        expect(refusedOnNativeUpload(text(`${opening}\nrest`), name), `${opening} ${name}`).toBe(
++          true
++        )
++        const withBom = bytes([0xef, 0xbb, 0xbf], `${opening}\nrest`)
++        expect(refusedOnNativeUpload(withBom, name), `bom ${opening} ${name}`).toBe(true)
++      }
++    }
++    // An active element anywhere, in any case.
++    for (const element of [
++      '<script>1</script>',
++      '<SCRIPT>1</SCRIPT>',
++      '<iframe src="x">',
++      '<svg onload=1>',
++      '<object data=x>',
++      '<embed src=x>',
++      '<html lang=en>',
++      '<body onload=1>',
++    ]) {
++      for (const name of ['x.txt', 'x.csv', 'x.log']) {
++        expect(refusedOnNativeUpload(text(`a,b\n${element}\nc`), name), `${element} ${name}`).toBe(
++          true
++        )
++      }
++    }
++    expect(refusedOnNativeUpload(text('a,b\n<iframe src="x">,c\n'), 'x.csv')).toBe(true)
++  })
++
++  it('stores a log or prose that merely has angle brackets in it, as text/plain', () => {
++    const log = text(
++      [
++        '2026-10-31T10:00:00Z ERROR java.lang.ClassCastException: List<String> cannot be cast',
++        'if a<b and b>c then retry; x <- 5; I <3 this; 1<2',
++        'Map<String, List<Integer>> m = new HashMap<>();',
++        '<<< retry 3 >>>',
++      ].join('\n')
++    )
++    for (const name of ['app.log', 'notes.txt', 'notes']) {
++      expect(sniffFile(log, name).contentType, name).toBe('text/plain')
++      expect(refusedOnNativeUpload(log, name), name).toBe(false)
++    }
++    expect(refusedOnNativeUpload(text('a,b\nList<String>,a<b\n'), 'rows.csv')).toBe(false)
++  })
++})
++
++describe('looksLikeMarkup', () => {
++  it('does not take ordinary prose, code talk or numbers for a page', () => {
++    expect(looksLikeMarkup(text('if x < y and y > z then stop'))).toBe(false)
++    expect(looksLikeMarkup(text('x <- 5; I <3 this; 1<2'))).toBe(false)
++    expect(looksLikeMarkup(text('a,b\n1,2\n'))).toBe(false)
++    expect(looksLikeMarkup(text('List<String> a<b'))).toBe(false)
++    expect(looksLikeMarkup(text('see below\n<a href="x">y</a>'))).toBe(false)
++  })
++
++  it('takes a page for one', () => {
++    expect(looksLikeMarkup(text('<script>alert(1)</script>'))).toBe(true)
++    expect(looksLikeMarkup(text('see below\n<iframe src="x"></iframe>'))).toBe(true)
++    expect(looksLikeMarkup(text('  \n<a href="x">y</a>'))).toBe(true)
++    expect(looksLikeMarkup(text('x <HTML>'))).toBe(true)
++  })
++})
+diff --git a/apps/web/src/lib/server/content/file-sniff.ts b/apps/web/src/lib/server/content/file-sniff.ts
+index bfa77262c9ec1ea98aacf3664cf0a3067e23db23..e0e80699b9f9b5034e79b3ccdd5dc7ebbf0390c1 100644
+--- a/apps/web/src/lib/server/content/file-sniff.ts
++++ b/apps/web/src/lib/server/content/file-sniff.ts
+@@ -15,7 +15,12 @@
+ import { readZipIndex } from '@/lib/shared/files/zip-budget'
+ import {
+   fileExtension,
++  isActiveContentExtension,
++  isActiveContentType,
+   isBlockedExtension,
++  isNativeMediaRow,
++  isNativeMediaType,
++  isNativeTextType,
+   typeForExtension,
+   type FileFamily,
+ } from '@/lib/shared/files/file-types'
+@@ -284,3 +289,88 @@ export function sniffFile(input: Uint8Array, name: string): SniffedFile {
+ export function isRefusedFromUnverifiedSender(sniffed: SniffedFile, name: string): boolean {
+   return sniffed.executable || isBlockedExtension(name)
+ }
++
++/**
++ * Whether a customer may send this file: an anonymous or signed-in widget
++ * visitor, a portal user or an inbound email. Everything an unverified sender
++ * is refused, and also active content (HTML, SVG, XML and XSL, MHTML,
++ * JavaScript) whoever the customer is, on the sniffed type and on the name.
++ * PDFs, documents, images and video stay accepted. Text that neither its bytes
++ * nor its name identify as active content (HTML under a .txt name, say) is
++ * stored as text/plain, and is served as that, inert.
++ */
++export function isRefusedFromCustomer(sniffed: SniffedFile, name: string): boolean {
++  return (
++    isRefusedFromUnverifiedSender(sniffed, name) ||
++    isActiveContentType(sniffed.contentType) ||
++    isActiveContentExtension(name)
++  )
++}
++
++/**
++ * Whether a file's sniffed type is outside the native media set (the native
++ * host upload): png, jpeg, webp, gif, webm, mp4, quicktime, avif, heic, heif,
++ * m4v, pdf, zip, json, csv and plain text, decided on the sniffed type alone.
++ * The sniffer reports the media types from the leading signature of the bytes,
++ * so a name or declared type cannot pass a file that lacks it; what follows
++ * the signature is not parsed, and the file is served as the type it sniffed
++ * as, with nosniff, as a download with the sandbox policy where it is not an
++ * inline type. An executable or active-content type is never in the set.
++ */
++export function isOutsideMediaPolicy(sniffed: SniffedFile): boolean {
++  return !isNativeMediaType(sniffed.contentType)
++}
++
++/**
++ * A page or active element anywhere in the text: `<script`, `<iframe`, `<svg`, `<object`,
++ * `<embed`, `<html` or `<body`, in any case.
++ */
++const ACTIVE_ELEMENT = /<(?:script|iframe|svg|object|embed|html|body)\b/i
++/** A text that opens with a tag, a doctype, an xml declaration or a comment. */
++const OPENS_WITH_MARKUP = /^[\uFEFF\s]*<[A-Za-z!?/]/
++
++/**
++ * Whether plain text or CSV reads as a page: it opens (after a byte-order mark and
++ * whitespace) with a tag, `<!doctype`, `<?xml` or `<!--`, or carries an active element
++ * anywhere in the whole of it. Logs and prose do not (`List<String>`, `a<b`); a page
++ * saved under a text name does. Not applied to JSON, whose strings (a HAR's response
++ * bodies) routinely hold HTML: JSON is stored and served as `application/json`, a
++ * download with the sandbox policy and nosniff, which a browser never renders.
++ */
++export function looksLikeMarkup(input: Uint8Array): boolean {
++  const text = new TextDecoder('utf-8').decode(input)
++  return OPENS_WITH_MARKUP.test(text) || ACTIVE_ELEMENT.test(text)
++}
++
++/** Whether a name inside an archive saves as something that runs or renders when opened. */
++function isRiskyEntryName(entry: string): boolean {
++  const name = entry.replace(/\/+$/, '')
++  return isBlockedExtension(name) || isActiveContentExtension(name)
++}
++
++/**
++ * Whether the native host upload refuses a file: it is outside the native set,
++ * its name claims another format than its type (`invoice.url` that is JSON,
++ * `Setup.msix` that is a zip), it is plain text or CSV that reads as a page,
++ * or it is a zip that cannot be read or that holds an entry saved as
++ * an executable, script, shortcut, package or active content. The sniffer
++ * takes a text-family name as the type of the bytes, so a page under a .txt or
++ * .csv name arrives here typed as data and is caught by its bytes; JSON is not read
++ * for markup. Executables
++ * and active content in the bytes never get this far: the customer policy has
++ * refused them already.
++ */
++export function isRefusedFromNativeMedia(
++  sniffed: SniffedFile,
++  input: Uint8Array,
++  name: string
++): boolean {
++  if (isOutsideMediaPolicy(sniffed)) return true
++  if (!isNativeMediaRow(sniffed.contentType, name)) return true
++  if (isNativeTextType(sniffed.contentType)) return looksLikeMarkup(input)
++  if (sniffed.contentType === 'application/zip') {
++    const entries = zipEntryNames(input)
++    return entries === null || entries.some(isRiskyEntryName)
++  }
++  return false
++}
+diff --git a/apps/web/src/lib/server/domains/files/__tests__/files.customer-policy.test.ts b/apps/web/src/lib/server/domains/files/__tests__/files.customer-policy.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf3eeb24e10b254d452140c977d480a417f8a9f5
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/files/__tests__/files.customer-policy.test.ts
+@@ -0,0 +1,689 @@
++/**
++ * The upload policy for customers, without a database: what `storeFile`
++ * refuses for a customer (signed in or not) and under the media-only policy,
++ * what a team member still stores, and what `resolveAttachments` refuses when
++ * a customer's message or a native ticket attaches a stored file.
++ */
++import { beforeEach, describe, expect, it, vi } from 'vitest'
++import { strToU8, zipSync } from 'fflate'
++
++const inserted: Array<Record<string, unknown>> = []
++let selectedRows: Array<Record<string, unknown>> = []
++vi.mock('@/lib/server/db', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@/lib/server/db')>()),
++  db: {
++    insert: () => ({
++      values: (value: Record<string, unknown>) => ({
++        returning: async () => {
++          inserted.push(value)
++          return [{ id: 'file_01kexample', ...value }]
++        },
++      }),
++    }),
++    select: () => ({ from: () => ({ where: async () => selectedRows }) }),
++  },
++}))
++vi.mock('@/lib/server/storage/s3', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@/lib/server/storage/s3')>()),
++  uploadObject: vi.fn(async (key: string) => `/api/storage/${key}`),
++  getPublicUrlOrNull: (key: string | null | undefined) => (key ? `/api/storage/${key}` : null),
++}))
++vi.mock('@/lib/server/storage/trusted-url', () => ({
++  isTrustedAttachmentUrl: (url: string) =>
++    typeof url === 'string' && url.startsWith('/api/storage/'),
++  namesPipelineFile: (url: string) => url.startsWith('/api/storage/files/'),
++  PIPELINE_FILES_PREFIX: 'files',
++}))
++vi.mock('@/lib/server/storage/asset-url', () => ({ toUserContentUrl: (url: string) => url }))
++vi.mock('@/lib/server/jobs/job-queue', () => ({
++  enqueueJob: vi.fn(async () => ({ inserted: true, jobId: 'job_x' })),
++}))
++
++import { storeFile, resolveAttachments, FileRejectedError } from '../files.service'
++import { ValidationError } from '@/lib/shared/errors'
++
++const text = (value: string) => new TextEncoder().encode(value)
++const zipOf = (entries: Record<string, string>) =>
++  zipSync(Object.fromEntries(Object.entries(entries).map(([name, body]) => [name, strToU8(body)])))
++const exe = () => new Uint8Array([0x4d, 0x5a, 0x90, 0, 3, 0, 0, 0, 4])
++const pdf = () => text('%PDF-1.7\n' + 'x'.repeat(200))
++const html = () => text('<!doctype html><html><body><script>alert(1)</script></body></html>')
++const svg = () => text('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
++const png = () => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])
++const webm = () => new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0])
++const mp4 = () => new Uint8Array([0, 0, 0, 24, ...text('ftypisom'), 0, 0, 0, 0])
++
++const customer = { source: 'visitor', unverifiedSender: false, customerSender: true } as const
++const nativeCustomer = { ...customer, mediaOnly: true } as const
++
++beforeEach(() => {
++  inserted.length = 0
++  selectedRows = []
++})
++
++describe('storeFile: a customer, signed in or not', () => {
++  it('refuses an executable from an identified visitor, by bytes and by name', async () => {
++    await expect(
++      storeFile({ ...customer, bytes: exe(), name: 'invoice.pdf' })
++    ).rejects.toMatchObject({
++      reason: 'blocked',
++    })
++    await expect(
++      storeFile({ ...customer, bytes: text('echo hi'), name: 'run.sh' })
++    ).rejects.toMatchObject({ reason: 'blocked' })
++    expect(inserted).toHaveLength(0)
++  })
++
++  it('refuses HTML, SVG, XML, MHTML and script from an identified visitor', async () => {
++    const refused: Array<[Uint8Array, string]> = [
++      [html(), 'page.html'],
++      [html(), 'report.pdf'],
++      [svg(), 'logo.svg'],
++      [svg(), 'photo.png'],
++      [text('<?xml version="1.0"?><a/>'), 'data.xml'],
++      [text('<?xml version="1.0"?><a/>'), 'data.dat'],
++      [text('From: a\nContent-Type: multipart/related'), 'saved.mhtml'],
++      [text('<html><body>x</body></html>'), 'x.xhtml'],
++      [text('alert(1)'), 'x.js'],
++    ]
++    for (const [bytes, name] of refused) {
++      const result = await storeFile({ ...customer, bytes, name }).then(
++        () => 'stored',
++        (error: unknown) => (error instanceof FileRejectedError ? error.reason : 'other')
++      )
++      expect(result, name).toBe('blocked')
++    }
++    expect(inserted).toHaveLength(0)
++  })
++
++  it('refuses active content from an unverified sender that is not flagged as a customer', async () => {
++    await expect(
++      storeFile({ source: 'email', unverifiedSender: true, bytes: html(), name: 'a.html' })
++    ).rejects.toMatchObject({ reason: 'blocked' })
++  })
++
++  it('still accepts a PDF, an image and a document for a customer', async () => {
++    const pdfRow = await storeFile({ ...customer, bytes: pdf(), name: 'report.pdf' })
++    expect(pdfRow).toMatchObject({ contentType: 'application/pdf', family: 'pdf' })
++    const pngRow = await storeFile({ ...customer, bytes: png(), name: 'shot.png' })
++    expect(pngRow.contentType).toBe('image/png')
++    const csv = await storeFile({ ...customer, bytes: text('a,b\n1,2\n'), name: 'rows.csv' })
++    expect(csv.contentType).toBe('text/csv')
++  })
++
++  it('keeps the team path unrestricted: a team member still stores HTML and an executable', async () => {
++    const page = await storeFile({
++      source: 'agent',
++      unverifiedSender: false,
++      bytes: html(),
++      name: 'page.html',
++    })
++    expect(page.contentType).toBe('text/html')
++    const tool = await storeFile({
++      source: 'api',
++      unverifiedSender: false,
++      bytes: exe(),
++      name: 'tool.exe',
++    })
++    expect(tool.family).toBe('other')
++  })
++})
++
++describe('storeFile: the media-only policy', () => {
++  it('refuses HTML bytes named .png, because the type is sniffed from the bytes', async () => {
++    await expect(
++      storeFile({ ...nativeCustomer, bytes: html(), name: 'shot.png' })
++    ).rejects.toMatchObject({
++      reason: 'blocked',
++    })
++    // Not HTML but not an image either: plain text under a media name.
++    await expect(
++      storeFile({ ...nativeCustomer, bytes: text('<script>1</script>'), name: 'shot.png' })
++    ).rejects.toMatchObject({ reason: 'blocked' })
++    expect(inserted).toHaveLength(0)
++  })
++
++  it('refuses everything outside the native types', async () => {
++    const outside: Array<[Uint8Array, string]> = [
++      [exe(), 'tool.png'],
++      [svg(), 'logo.svg'],
++      [new Uint8Array([0, 0, 0, 24, ...text('ftypM4A '), 0, 0, 0, 0]), 'a.m4a'],
++      [new Uint8Array([0x1f, 0x8b, 8, 0, 0, 0, 0, 0]), 'a.gz'],
++      [text('a\tb\n1\t2\n'), 'rows.tsv'],
++      [text('# notes\n'), 'notes.md'],
++    ]
++    for (const [bytes, name] of outside) {
++      await expect(storeFile({ ...nativeCustomer, bytes, name }), name).rejects.toMatchObject({
++        reason: 'blocked',
++      })
++    }
++    expect(inserted).toHaveLength(0)
++  })
++
++  it('stores the nine widened types on their sniffed type, from an identified visitor', async () => {
++    const ftyp = (brand: string) =>
++      new Uint8Array([0, 0, 0, 24, ...text(`ftyp${brand}`), 0, 0, 0, 0])
++    const widened: Array<[Uint8Array, string, string, string]> = [
++      [ftyp('avif'), 'a.avif', 'image/avif', 'image'],
++      [ftyp('heic'), 'a.heic', 'image/heic', 'image'],
++      [ftyp('mif1'), 'a.heif', 'image/heic', 'image'],
++      [ftyp('M4V '), 'a.m4v', 'video/mp4', 'video'],
++      [pdf(), 'report.pdf', 'application/pdf', 'pdf'],
++      [zipOf({ 'log.txt': 'it crashed' }), 'logs.zip', 'application/zip', 'archive'],
++      [text('{"a":1}'), 'data.json', 'application/json', 'code'],
++      [text('a,b\n1,2\n'), 'rows.csv', 'text/csv', 'csv'],
++      [text('it crashed on save\n'), 'notes.txt', 'text/plain', 'text'],
++    ]
++    for (const [bytes, name, contentType, family] of widened) {
++      const row = await storeFile({ ...nativeCustomer, bytes, name })
++      expect(row, name).toMatchObject({ contentType, family })
++    }
++    expect(inserted).toHaveLength(widened.length)
++  })
++
++  it('still refuses an executable, HTML and SVG under each widened name', async () => {
++    const page = html()
++    const bom = new Uint8Array([
++      0xef,
++      0xbb,
++      0xbf,
++      ...text('<!doctype html><script>alert(1)</script>'),
++    ])
++    const refused: Array<[Uint8Array, string]> = []
++    for (const name of ['a.txt', 'a.csv', 'a.zip', 'a.pdf', 'a.avif', 'a.heic', 'a.m4v']) {
++      refused.push([exe(), name], [page, name], [svg(), name], [text('<script>1</script>'), name])
++    }
++    // JSON is data whatever its strings hold; only what is not JSON at all is refused by its bytes.
++    refused.push([exe(), 'a.json'], [text('#!/bin/sh\necho hi\n'), 'a.json'])
++    refused.push([bom, 'a.txt'], [text('#!/bin/sh\necho hi\n'), 'a.txt'])
++    for (const [bytes, name] of refused) {
++      await expect(storeFile({ ...nativeCustomer, bytes, name }), name).rejects.toMatchObject({
++        reason: 'blocked',
++      })
++    }
++    expect(inserted).toHaveLength(0)
++  })
++
++  it('refuses trailing-dot and trailing-space names that Windows would save as a page, script or shortcut', async () => {
++    const payloads: Array<[Uint8Array, string]> = [
++      [text('x<details open ontoggle=alert(1)>'), 'page.html.'],
++      [text('x<details open ontoggle=alert(1)>'), 'page.html '],
++      [text('x<marquee onstart=alert(1)>'), 'update.hta.'],
++      [text('calc.exe\r\n'), 'run.bat.'],
++      [text('<!doctype html><script>alert(1)</script>%PDF-1.4'), 'r.html.'],
++      [text('x<details open ontoggle=alert(1)>'), 'page.html::$DATA'],
++    ]
++    for (const [bytes, name] of payloads) {
++      // Refused for every customer upload, with or without the native policy.
++      await expect(
++        storeFile({ ...customer, bytes, name }),
++        `customer ${name}`
++      ).rejects.toMatchObject({
++        reason: 'blocked',
++      })
++      await expect(
++        storeFile({ ...nativeCustomer, bytes, name }),
++        `native ${name}`
++      ).rejects.toMatchObject({ reason: 'blocked' })
++    }
++    expect(inserted).toHaveLength(0)
++  })
++
++  it('stores a harmless trailing-dot name without the dots, so every check sees the stored name', async () => {
++    const row = await storeFile({
++      ...nativeCustomer,
++      bytes: text('it crashed\n'),
++      name: 'notes.txt.',
++    })
++    expect(row.name).toBe('notes.txt')
++    const lone = await storeFile({ ...customer, bytes: text('hello'), name: '...' })
++    expect(lone.name).toBe('file')
++  })
++
++  it('refuses a shortcut, a package and a settings file whatever they sniff as, and a name the type does not have', async () => {
++    const shortcut = text('[InternetShortcut]\r\nURL=file://\\\\203.0.113.5\\s\\a.exe\r\n')
++    const refused: Array<[Uint8Array, string]> = [
++      [shortcut, 'invoice.url'],
++      [text('[InternetShortcut]\r\nURL=file://x\r\n%PDF-1.7\r\n'), 'invoice.url'],
++      [text('[Shell]\r\nCommand=2\r\n'), 'x.scf'],
++      [text('[Desktop Entry]\nExec=sh -c id\n'), 'a.desktop'],
++      [zipOf({ 'a.txt': 'x' }), 'Setup.msix'],
++      [zipOf({ 'a.txt': 'x' }), 'ext.vsix'],
++      [zipOf({ 'a.txt': 'x' }), 'App.appx'],
++      [zipOf({ 'a.txt': 'x' }), 'addon.xpi'],
++    ]
++    for (const [bytes, name] of refused) {
++      await expect(
++        storeFile({ ...customer, bytes, name }),
++        `customer ${name}`
++      ).rejects.toMatchObject({
++        reason: 'blocked',
++      })
++      await expect(
++        storeFile({ ...nativeCustomer, bytes, name }),
++        `native ${name}`
++      ).rejects.toMatchObject({ reason: 'blocked' })
++    }
++    // Native only: the type's own names. A png that is a pdf, or text that is called .dat.
++    await expect(
++      storeFile({ ...nativeCustomer, bytes: pdf(), name: 'report.docx' })
++    ).rejects.toMatchObject({ reason: 'blocked' })
++    await expect(
++      storeFile({ ...nativeCustomer, bytes: text('hello'), name: 'notes.dat' })
++    ).rejects.toMatchObject({ reason: 'blocked' })
++    expect(inserted).toHaveLength(0)
++  })
++
++  it('refuses a zip that holds an executable, script, shortcut or page, and one it cannot read', async () => {
++    for (const entry of ['setup.exe', 'run.bat', 'x.lnk', 'x.hta', 'page.html', 'invoice.url']) {
++      await expect(
++        storeFile({
++          ...nativeCustomer,
++          bytes: zipOf({ 'readme.txt': 'hi', [entry]: 'x' }),
++          name: 'logs.zip',
++        }),
++        entry
++      ).rejects.toMatchObject({ reason: 'blocked' })
++    }
++    await expect(
++      storeFile({
++        ...nativeCustomer,
++        bytes: new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0, 0, 0, 0]),
++        name: 'a.zip',
++      })
++    ).rejects.toMatchObject({ reason: 'blocked' })
++    expect(inserted).toHaveLength(0)
++    // The ordinary customer policy keeps an archive as an archive.
++    const kept = await storeFile({
++      ...customer,
++      bytes: zipOf({ 'run.bat': 'x' }),
++      name: 'logs.zip',
++    })
++    expect(kept.contentType).toBe('application/zip')
++  })
++
++  const ATTACH_ID = 'file_01h455vb4pex5vsknk084sn02q'
++  it('marks the zip, text and csv rows it stores under the native policy, so they can attach', async () => {
++    for (const [bytes, name] of [
++      [zipOf({ 'log.txt': 'x' }), 'logs.zip'],
++      [text('a,b\n1,2\n'), 'rows.csv'],
++    ] as const) {
++      const native = await storeFile({ ...nativeCustomer, bytes, name })
++      expect(native.meta, name).toMatchObject({ nativeMedia: true })
++      selectedRows = [
++        { ...native, id: ATTACH_ID, deletedAt: null, uploadedById: 'principal_owner' },
++      ]
++      await expect(
++        resolveAttachments([{ fileId: ATTACH_ID, url: '', name: '', contentType: '', size: 0 }], {
++          principalId: 'principal_owner' as never,
++          canAttachAnyFile: false,
++          mediaOnly: true,
++        }),
++        name
++      ).resolves.toHaveLength(1)
++    }
++    // The plain customer upload of the same bundle carries no marker and cannot attach.
++    const plain = await storeFile({
++      ...customer,
++      bytes: zipOf({ 'evil.hta': 'x' }),
++      name: 'bundle.zip',
++    })
++    expect(plain.meta).not.toHaveProperty('nativeMedia')
++    selectedRows = [{ ...plain, id: ATTACH_ID, deletedAt: null, uploadedById: 'principal_owner' }]
++    await expect(
++      resolveAttachments([{ fileId: ATTACH_ID, url: '', name: '', contentType: '', size: 0 }], {
++        principalId: 'principal_owner' as never,
++        canAttachAnyFile: false,
++        mediaOnly: true,
++      })
++    ).rejects.toBeInstanceOf(ValidationError)
++  })
++
++  it('marks a row it stores under the native policy, and only that one', async () => {
++    const native = await storeFile({ ...nativeCustomer, bytes: text('hello\n'), name: 'notes.txt' })
++    expect(native.meta).toMatchObject({ nativeMedia: true })
++    const plain = await storeFile({ ...customer, bytes: text('hello\n'), name: 'notes.txt' })
++    expect(plain.meta).not.toHaveProperty('nativeMedia')
++  })
++
++  it('refuses a page in a plain text or CSV file under the native policy, wherever it sits in the file', async () => {
++    await expect(
++      storeFile({
++        ...nativeCustomer,
++        bytes: text('a'.repeat(70_000) + '<script>1</script>'),
++        name: 'x.txt',
++      })
++    ).rejects.toMatchObject({ reason: 'blocked' })
++    await expect(
++      storeFile({ ...nativeCustomer, bytes: text('<html>\nhello\n'), name: 'x.txt' })
++    ).rejects.toMatchObject({ reason: 'blocked' })
++    await expect(
++      storeFile({ ...nativeCustomer, bytes: text('a,b\n<iframe src="x">,c\n'), name: 'x.csv' })
++    ).rejects.toMatchObject({ reason: 'blocked' })
++    expect(inserted).toHaveLength(0)
++  })
++
++  it('stores a HAR and a log: HTML in a JSON string, and angle brackets in a log, are data', async () => {
++    const har = text(
++      JSON.stringify({
++        log: {
++          entries: [{ response: { content: { text: '<html><script>alert(1)</script></html>' } } }],
++        },
++      })
++    )
++    for (const name of ['x.har', 'x.json']) {
++      const row = await storeFile({ ...nativeCustomer, bytes: har, name })
++      expect(row, name).toMatchObject({ contentType: 'application/json', name })
++    }
++    const log = text('ERROR ClassCastException: List<String> cannot be cast\nif a<b then retry\n')
++    const logRow = await storeFile({ ...nativeCustomer, bytes: log, name: 'app.log' })
++    expect(logRow).toMatchObject({ contentType: 'text/plain' })
++  })
++
++  it('refuses a data type under another format name, and keeps inert text for a non-native customer', async () => {
++    await expect(
++      storeFile({ ...nativeCustomer, bytes: text('hello'), name: 'shot.png' })
++    ).rejects.toMatchObject({ reason: 'blocked' })
++    await expect(
++      storeFile({ ...nativeCustomer, bytes: text('{"a":1}'), name: 'report.pdf' })
++    ).rejects.toMatchObject({ reason: 'blocked' })
++    expect(inserted).toHaveLength(0)
++    // The customer policy alone stores markup-looking text as inert text/plain, as before.
++    const inert = await storeFile({ ...customer, bytes: text('<script>1</script>'), name: 'a.png' })
++    expect(inert.contentType).toBe('text/plain')
++  })
++
++  it('stores a real png, webm, mp4 and quicktime recording', async () => {
++    expect((await storeFile({ ...nativeCustomer, bytes: png(), name: 'a.png' })).contentType).toBe(
++      'image/png'
++    )
++    expect(
++      (await storeFile({ ...nativeCustomer, bytes: webm(), name: 'a.webm' })).contentType
++    ).toBe('video/webm')
++    expect((await storeFile({ ...nativeCustomer, bytes: mp4(), name: 'a.mp4' })).contentType).toBe(
++      'video/mp4'
++    )
++    const mov = new Uint8Array([0, 0, 0, 24, ...text('ftypqt  '), 0, 0, 0, 0])
++    expect((await storeFile({ ...nativeCustomer, bytes: mov, name: 'a.mov' })).contentType).toBe(
++      'video/quicktime'
++    )
++  })
++
++  it('is stricter than the customer policy and opt-in: omitting it still gets the customer policy', async () => {
++    await expect(storeFile({ ...customer, bytes: pdf(), name: 'a.pdf' })).resolves.toBeTruthy()
++    await expect(storeFile({ ...customer, bytes: html(), name: 'a.png' })).rejects.toMatchObject({
++      reason: 'blocked',
++    })
++  })
++})
++
++describe('resolveAttachments: what a stored file may be attached as', () => {
++  const FILE_ID = 'file_01h455vb4pex5vsknk084sn02q'
++  const row = (contentType: string, name: string, meta: Record<string, unknown> = {}) => ({
++    id: FILE_ID,
++    storageKey: `files/2026/10/abc-${name}`,
++    name,
++    contentType,
++    size: 10,
++    family: 'other',
++    uploadedById: 'principal_owner',
++    deletedAt: null,
++    meta,
++  })
++  const ref = [{ fileId: FILE_ID, url: '', name: '', contentType: '', size: 0 }]
++  const owner = { principalId: 'principal_owner' as never, canAttachAnyFile: false }
++
++  it('refuses a stored active-content row for a customer, but not for a team member', async () => {
++    for (const [type, name] of [
++      ['text/html', 'a.html'],
++      ['image/svg+xml', 'a.svg'],
++      ['application/xml', 'a.xml'],
++      ['text/plain', 'a.mhtml'],
++    ]) {
++      selectedRows = [row(type!, name!)]
++      await expect(resolveAttachments(ref, owner), type).rejects.toBeInstanceOf(ValidationError)
++      await expect(
++        resolveAttachments(ref, { principalId: null, canAttachAnyFile: true }),
++        type
++      ).resolves.toHaveLength(1)
++    }
++  })
++
++  it('still attaches a customer PDF', async () => {
++    selectedRows = [row('application/pdf', 'a.pdf')]
++    await expect(resolveAttachments(ref, owner)).resolves.toHaveLength(1)
++  })
++
++  it('refuses a row outside the native types for a native ticket', async () => {
++    const native = { ...owner, mediaOnly: true }
++    for (const [type, name] of [
++      ['text/markdown', 'a.md'],
++      ['application/octet-stream', 'a.bin'],
++      ['application/gzip', 'a.gz'],
++      ['text/tab-separated-values', 'a.tsv'],
++      ['audio/mp4', 'a.m4a'],
++      ['text/html', 'a.html'],
++      ['image/svg+xml', 'a.svg'],
++      ['application/xml', 'a.xml'],
++      ['application/x-msdownload', 'a.exe'],
++    ]) {
++      selectedRows = [row(type!, name!)]
++      await expect(resolveAttachments(ref, native), type).rejects.toBeInstanceOf(ValidationError)
++    }
++    // A data row wearing another format's name is a disguise, as at upload.
++    for (const [type, name] of [
++      ['text/plain', 'a.png'],
++      ['text/plain', 'a.pdf'],
++      ['application/json', 'a.png'],
++      ['text/csv', 'a.zip'],
++    ]) {
++      selectedRows = [row(type!, name!)]
++      await expect(resolveAttachments(ref, native), `${type} ${name}`).rejects.toBeInstanceOf(
++        ValidationError
++      )
++    }
++  })
++
++  it('attaches every native type to a native ticket: the original seven and the nine widened', async () => {
++    const native = { ...owner, mediaOnly: true }
++    for (const [type, name] of [
++      ['image/png', 'a.png'],
++      ['image/jpeg', 'a.jpg'],
++      ['image/webp', 'a.webp'],
++      ['image/gif', 'a.gif'],
++      ['video/webm', 'a.webm'],
++      ['video/mp4', 'a.mp4'],
++      ['video/quicktime', 'a.mov'],
++      ['image/avif', 'a.avif'],
++      ['image/heic', 'a.heic'],
++      ['image/heif', 'a.heif'],
++      ['video/x-m4v', 'a.m4v'],
++      ['application/pdf', 'a.pdf'],
++      // A row with no extension.
++      ['image/png', 'screenshot'],
++    ]) {
++      selectedRows = [row(type!, name!)]
++      await expect(resolveAttachments(ref, native), type).resolves.toHaveLength(1)
++    }
++    // A JSON row needs no marker; a row the native upload stored carries it.
++    selectedRows = [row('application/json', 'a.har')]
++    await expect(resolveAttachments(ref, native)).resolves.toHaveLength(1)
++    for (const [type, name] of [
++      ['application/zip', 'a.zip'],
++      ['application/json', 'a.json'],
++      ['text/csv', 'a.csv'],
++      ['text/plain', 'a.txt'],
++      ['text/plain', 'notes'],
++    ]) {
++      selectedRows = [row(type!, name!, { nativeMedia: true })]
++      await expect(resolveAttachments(ref, native), `${type} ${name}`).resolves.toHaveLength(1)
++    }
++  })
++
++  it('takes a plain text, CSV or zip row for a native ticket only if the native upload stored it', async () => {
++    const native = { ...owner, mediaOnly: true }
++    // The same rows a plain /api/widget/files upload leaves (no marker): inert, but unscanned. A zip
++    // there is never read, so bundle.zip holding evil.hta, or an unreadable one, must not attach.
++    for (const [type, name] of [
++      ['text/plain', 'a.txt'],
++      ['text/csv', 'a.csv'],
++      ['application/zip', 'bundle.zip'],
++    ]) {
++      selectedRows = [row(type!, name!)]
++      await expect(resolveAttachments(ref, native), type).rejects.toBeInstanceOf(ValidationError)
++      selectedRows = [row(type!, name!, { nativeMedia: false })]
++      await expect(resolveAttachments(ref, native), type).rejects.toBeInstanceOf(ValidationError)
++    }
++    // JSON is not read for markup, so its row needs no marker (a HAR from any customer upload).
++    selectedRows = [row('application/json', 'a.har')]
++    await expect(resolveAttachments(ref, native)).resolves.toHaveLength(1)
++    // A non-native sender is not asked for it.
++    selectedRows = [row('text/plain', 'a.txt')]
++    await expect(resolveAttachments(ref, owner)).resolves.toHaveLength(1)
++    selectedRows = [row('application/zip', 'bundle.zip')]
++    await expect(resolveAttachments(ref, owner)).resolves.toHaveLength(1)
++  })
++
++  it('holds a native ticket to the name as well as the type, and a customer to the blocked names', async () => {
++    const native = { ...owner, mediaOnly: true }
++    for (const [type, name] of [
++      ['image/png', 'a.url'],
++      ['application/pdf', 'invoice.url'],
++      ['application/zip', 'Setup.msix'],
++      ['application/zip', 'ext.vsix'],
++      ['application/pdf', 'a.pdf.hta'],
++      ['image/png', 'a.png:evil.exe'],
++    ]) {
++      selectedRows = [row(type!, name!, { nativeMedia: true })]
++      await expect(resolveAttachments(ref, native), `${type} ${name}`).rejects.toBeInstanceOf(
++        ValidationError
++      )
++    }
++    // A row stored before the policy under a blocked or trailing-dot name is no customer attachment.
++    for (const [type, name] of [
++      ['text/plain', 'run.bat'],
++      ['text/plain', 'run.bat.'],
++      ['text/plain', 'page.html.'],
++      ['text/plain', 'update.hta '],
++      ['application/zip', 'Setup.msix'],
++      ['application/json', 'invoice.url'],
++      ['text/plain', 'page.html::$DATA'],
++    ]) {
++      selectedRows = [row(type!, name!)]
++      await expect(resolveAttachments(ref, owner), `${type} ${name}`).rejects.toBeInstanceOf(
++        ValidationError
++      )
++      await expect(
++        resolveAttachments(ref, { principalId: null, canAttachAnyFile: true }),
++        `team ${name}`
++      ).resolves.toHaveLength(1)
++    }
++  })
++
++  it('leaves the ownership refusal first, so another principal learns nothing about the type', async () => {
++    selectedRows = [row('text/html', 'a.html')]
++    await expect(
++      resolveAttachments(ref, { principalId: 'principal_other' as never, canAttachAnyFile: false })
++    ).rejects.toThrow('Invalid attachment')
++  })
++
++  describe('an attachment without a file id (the upstream media routes reference by url)', () => {
++    const image = {
++      url: '/api/storage/chat-images/screenshot.png',
++      name: 'screenshot.png',
++      contentType: 'image/png',
++      size: 10,
++    }
++
++    it('accepts a customer image under a media prefix, as upstream does', async () => {
++      for (const prefix of [
++        'chat-images',
++        'comment-images',
++        'portal-images',
++        'portal-media',
++        'widget-images',
++        'widget-media',
++      ]) {
++        const entry = { ...image, url: `/api/storage/${prefix}/abc-screenshot.png?read=x` }
++        await expect(resolveAttachments([entry], owner), prefix).resolves.toEqual([entry])
++      }
++      // A url-only entry needs no stored row, so no ownership lookup is made for it.
++      await expect(
++        resolveAttachments([image], { principalId: null, canAttachAnyFile: false })
++      ).resolves.toEqual([image])
++    })
++
++    it('refuses a customer entry whose url path is active content, whatever name and type claim', async () => {
++      for (const url of [
++        '/api/storage/uploads/abc-x.html',
++        '/api/storage/uploads/abc-x.svg?read=x',
++        '/api/storage/uploads/abc-x.XHTML',
++        '/api/storage/uploads/abc-x%2Ehtml',
++        '/api/storage/uploads/abc-x.js#frag',
++        '/api/storage/uploads/abc-x.html%20',
++        '/api/storage/uploads/abc-x.svg%2E',
++      ]) {
++        await expect(resolveAttachments([{ ...image, url }], owner), url).rejects.toThrow(
++          "this file type can't be sent"
++        )
++      }
++    })
++
++    it('refuses a customer entry whose claimed name or type is active content', async () => {
++      for (const claim of [
++        { name: 'a.html' },
++        { name: 'logo.svg' },
++        { name: 'a.mhtml' },
++        { name: 'a.html ' },
++        { name: 'a.html.' },
++        { name: 'a.svg. .' },
++        { contentType: 'text/html' },
++        { contentType: 'image/svg+xml' },
++        { contentType: 'application/xhtml+xml; charset=utf-8' },
++        { contentType: 'application/javascript' },
++      ]) {
++        await expect(
++          resolveAttachments([{ ...image, ...claim }], owner),
++          JSON.stringify(claim)
++        ).rejects.toThrow("this file type can't be sent")
++      }
++    })
++
++    it('keeps the upstream rules: an untrusted url, a pipeline file and an oversize entry are refused', async () => {
++      await expect(
++        resolveAttachments([{ ...image, url: 'https://evil.example/a.png' }], owner)
++      ).rejects.toThrow('Invalid attachment')
++      await expect(
++        resolveAttachments([{ ...image, url: '/api/storage/files/2026/10/abc-a.png' }], owner)
++      ).rejects.toThrow('attach this file by its fileId')
++      await expect(
++        resolveAttachments([{ ...image, size: 26 * 1024 * 1024 }], owner)
++      ).rejects.toThrow('Attachment too large')
++    })
++
++    it('refuses any url-only entry from the native media sender, valid or not', async () => {
++      const native = { ...owner, mediaOnly: true }
++      for (const entry of [
++        image,
++        { ...image, url: '/api/storage/uploads/abc-x.html' },
++        { ...image, name: 'a.html', contentType: 'text/html' },
++      ]) {
++        await expect(resolveAttachments([entry], native)).rejects.toThrow(
++          'attach this file by its fileId'
++        )
++      }
++    })
++
++    it('leaves a team member unchanged: the entry passes whatever it claims', async () => {
++      const team = { principalId: null, canAttachAnyFile: true }
++      await expect(resolveAttachments([image], team)).resolves.toEqual([image])
++      const page = {
++        ...image,
++        url: '/api/storage/uploads/abc-x.html',
++        name: 'x.html',
++        contentType: 'text/html',
++      }
++      await expect(resolveAttachments([page], team)).resolves.toEqual([page])
++    })
++  })
++})
+diff --git a/apps/web/src/lib/server/domains/files/files.service.ts b/apps/web/src/lib/server/domains/files/files.service.ts
+index 546b5cc0da7120e0e8445f42b07e2d0a964fc7db..ca8130e75e00e79bfaa834f29e10d7be32202e1d 100644
+--- a/apps/web/src/lib/server/domains/files/files.service.ts
++++ b/apps/web/src/lib/server/domains/files/files.service.ts
+@@ -22,7 +22,11 @@ import {
+   type Transaction,
+ } from '@/lib/server/db'
+ import type { ConversationAttachment, FilePreviewMeta, FileRecord } from '@/lib/server/db'
+-import { sniffFile, isRefusedFromUnverifiedSender } from '@/lib/server/content/file-sniff'
++import {
++  sniffFile,
++  isRefusedFromCustomer,
++  isRefusedFromNativeMedia,
++} from '@/lib/server/content/file-sniff'
+ import { generateStorageKey, uploadObject, getPublicUrlOrNull } from '@/lib/server/storage/s3'
+ import { isTrustedAttachmentUrl, namesPipelineFile } from '@/lib/server/storage/trusted-url'
+ import { toUserContentUrl } from '@/lib/server/storage/asset-url'
+@@ -30,6 +34,11 @@ import {
+   familyFor,
+   maxBytesForFamily,
+   formatBytes,
++  isActiveContentExtension,
++  isActiveContentType,
++  isBlockedExtension,
++  isNativeMediaRow,
++  isNativeScannedType,
+   PIPELINE_FILES_PREFIX,
+   type FileFamily,
+ } from '@/lib/shared/files/file-types'
+@@ -71,9 +80,22 @@ export interface StoreFileInput {
+   uploadedById?: PrincipalId | null
+   /**
+    * Anonymous widget visitors and inbound email: their identity is not
+-   * verified, so executables and scripts are refused.
++   * verified, so executables, scripts and active content are refused.
+    */
+   unverifiedSender: boolean
++  /**
++   * A customer upload (the widget and the portal), signed in or not: refused
++   * the same, because an agent opens what a customer sends and identity does
++   * not make an HTML or SVG file safe to open.
++   */
++  customerSender?: boolean
++  /**
++   * Native host upload: the sniffed type must be one of the native set (png,
++   * jpeg, webp, gif, avif, heic, heif, webm, mp4, quicktime, m4v, pdf, zip,
++   * json, csv or plain text), and plain text or CSV must not read as a page, or wear
++   * another format's name. Stricter than the sender policy above.
++   */
++  mediaOnly?: boolean
+ }
+ 
+ /**
+@@ -85,7 +107,11 @@ export function cleanFileName(raw: string | null | undefined): string {
+     .replace(/[\\/]+$/, '')
+     .split(/[\\/]/)
+     .pop()!
+-  const cleaned = stripInvisible(base).trim()
++  // Trailing dots and spaces go: Windows drops them when it saves a file, so `page.html.`
++  // would be saved as `page.html` after every extension check had seen no extension.
++  const cleaned = stripInvisible(base)
++    .trim()
++    .replace(/[.\s]+$/, '')
+   if (!cleaned || cleaned === '.' || cleaned === '..') return 'file'
+   if (cleaned.length <= 255) return cleaned
+   const dot = cleaned.lastIndexOf('.')
+@@ -115,7 +141,10 @@ export async function storeFile(input: StoreFileInput): Promise<FileRecord> {
+   if (size === 0) throw new FileRejectedError('empty', 'The file is empty')
+ 
+   const sniffed = sniffFile(input.bytes, name)
+-  if (input.unverifiedSender && isRefusedFromUnverifiedSender(sniffed, name)) {
++  if ((input.unverifiedSender || input.customerSender) && isRefusedFromCustomer(sniffed, name)) {
++    throw new FileRejectedError('blocked', "This file type can't be sent")
++  }
++  if (input.mediaOnly && isRefusedFromNativeMedia(sniffed, input.bytes, name)) {
+     throw new FileRejectedError('blocked', "This file type can't be sent")
+   }
+   const cap = maxBytesForFamily(sniffed.family)
+@@ -125,7 +154,13 @@ export async function storeFile(input: StoreFileInput): Promise<FileRecord> {
+   await uploadObject(key, input.bytes, sniffed.contentType)
+ 
+   const sha256 = createHash('sha256').update(input.bytes).digest('hex')
+-  const meta: FilePreviewMeta = sniffed.macro ? { macro: true } : {}
++  // A row stored under the native policy says so: its plain text, CSV or zip bytes were read (for a
++  // page, or for entries saved as something that runs), which a row (type and name only) cannot
++  // show later, so a native ticket takes those only with it.
++  const meta: FilePreviewMeta & { nativeMedia?: true } = {
++    ...(sniffed.macro ? { macro: true } : {}),
++    ...(input.mediaOnly ? { nativeMedia: true as const } : {}),
++  }
+   const [row] = await db
+     .insert(files)
+     .values({
+@@ -180,12 +215,56 @@ export interface AttachmentSender {
+    * a ticket, say). Everyone else may attach only files they uploaded.
+    */
+   canAttachAnyFile: boolean
++  /**
++   * Native host tickets: only the types of the native upload, and only by
++   * file id (a url-only entry is refused).
++   */
++  mediaOnly?: boolean
+ }
+ 
+-function legacyAttachment(a: ConversationAttachment): ConversationAttachment {
++function typeRefusedError(): ValidationError {
++  return new ValidationError('VALIDATION_ERROR', "Invalid attachment: this file type can't be sent")
++}
++
++/**
++ * The path a url names, as written and percent-decoded: the object a browser
++ * would fetch, whatever extension the claimed name says.
++ */
++function urlPaths(url: string): string[] {
++  const { pathname } = new URL(url, 'https://placeholder.invalid')
++  try {
++    return [pathname, decodeURIComponent(pathname)]
++  } catch {
++    return [pathname]
++  }
++}
++
++/**
++ * Whether a name or url path ends in active content once the trailing dots and spaces are
++ * dropped: Windows strips them when it saves a file, so `a.html.` and `a.html ` are `a.html`.
++ */
++function namesActiveContent(nameOrPath: string): boolean {
++  return (
++    isActiveContentExtension(nameOrPath) ||
++    isActiveContentExtension(nameOrPath.replace(/[.\s]+$/, ''))
++  )
++}
++
++function legacyAttachment(
++  a: ConversationAttachment,
++  sender: AttachmentSender
++): ConversationAttachment {
+   if (!isTrustedAttachmentUrl(a?.url)) {
+     throw new ValidationError('VALIDATION_ERROR', 'Invalid attachment')
+   }
++  // The native host attaches only what it uploaded, by id: its row is checked against the media
++  // types, which a url and a claimed type cannot show.
++  if (sender.mediaOnly) {
++    throw new ValidationError(
++      'VALIDATION_ERROR',
++      'Invalid attachment: attach this file by its fileId'
++    )
++  }
+   // A pipeline file comes by id, whose row says who may attach it.
+   if (namesPipelineFile(a.url)) {
+     throw new ValidationError(
+@@ -195,6 +274,17 @@ function legacyAttachment(a: ConversationAttachment): ConversationAttachment {
+   }
+   const name = stripInvisible(String(a.name ?? '')).slice(0, 255)
+   const contentType = String(a.contentType ?? '').slice(0, 128)
++  // A customer attaches an image the upstream media routes stored (widget and portal image
++  // upload, presigned image upload), which are by url, but never active content: the url path,
++  // the claimed name and the claimed type are each checked, since the entry is only a claim.
++  if (
++    !sender.canAttachAnyFile &&
++    (urlPaths(a.url).some(namesActiveContent) ||
++      namesActiveContent(name) ||
++      isActiveContentType(contentType))
++  ) {
++    throw typeRefusedError()
++  }
+   const size = Number(a.size)
+   const cap = maxBytesForFamily(familyFor(name, contentType))
+   if (!Number.isFinite(size) || size < 0 || size > cap) {
+@@ -222,14 +312,26 @@ export function attachmentFromFile(row: FileRecord): ConversationAttachment {
+   )
+ }
+ 
++/**
++ * Whether a stored row is one a native ticket may attach: a native type under a name that
++ * matches it, and, for plain text, CSV and zip, a row the native upload itself stored, since only
++ * that upload reads their bytes (for a page, or for entries saved as something that runs).
++ */
++function isNativeAttachRow(row: FileRecord): boolean {
++  if (!isNativeMediaRow(row.contentType, row.name)) return false
++  if (!isNativeScannedType(row.contentType)) return true
++  return (row.meta as { nativeMedia?: unknown } | null)?.nativeMedia === true
++}
++
+ /**
+  * Validate and normalize the attachments a sender put on a message.
+  *
+  * An entry with a `fileId` is rebuilt from its `files` row, so type, size and
+  * URL are the stored truth whatever the request said. An entry without one is
+  * an older client or an API caller referencing an object it stored some other
+- * way; it keeps the rules attachments always had (a URL from our own storage,
+- * a size within the cap).
++ * way (an image the media upload routes stored); it keeps the rules attachments
++ * always had (a URL from our own storage, a size within the cap), and a customer's
++ * is also refused when its url path, name or type is active content.
+  */
+ export async function resolveAttachments(
+   raw: ConversationAttachment[] | null | undefined,
+@@ -259,12 +361,24 @@ export async function resolveAttachments(
+   const byId = new Map(rows.map((r) => [r.id as string, r]))
+ 
+   return raw.map((a) => {
+-    if (typeof a?.fileId !== 'string') return legacyAttachment(a)
++    if (typeof a?.fileId !== 'string') return legacyAttachment(a, sender)
+     const row = byId.get(a.fileId)
+     if (!row) throw new ValidationError('VALIDATION_ERROR', 'Invalid attachment')
+     if (!sender.canAttachAnyFile && row.uploadedById !== (sender.principalId ?? null)) {
+       throw new ValidationError('VALIDATION_ERROR', 'Invalid attachment')
+     }
++    // Files stored before the upload policy, or by a team member, may be
++    // active content; a customer's message never carries one, and a native
++    // ticket only the native upload types.
++    if (
++      !sender.canAttachAnyFile &&
++      (isActiveContentType(row.contentType) ||
++        isActiveContentExtension(row.name) ||
++        isBlockedExtension(row.name))
++    ) {
++      throw typeRefusedError()
++    }
++    if (sender.mediaOnly && !isNativeAttachRow(row)) throw typeRefusedError()
+     // Only the sender who may attach it learns that it is gone.
+     if (row.deletedAt) throw fileExpiredError()
+     return attachmentFromFile(row)
+diff --git a/apps/web/src/lib/server/domains/files/files.upload.ts b/apps/web/src/lib/server/domains/files/files.upload.ts
+index f359bd807d87b8fa4511afe58fe95cff00570ac0..e7cf33794d7ad6c7a2d60bdac967342c0c4b18d6 100644
+--- a/apps/web/src/lib/server/domains/files/files.upload.ts
++++ b/apps/web/src/lib/server/domains/files/files.upload.ts
+@@ -20,6 +20,8 @@ export interface FileUploadSender {
+   source: FileSource
+   uploadedById: PrincipalId | null
+   unverifiedSender: boolean
++  customerSender?: boolean
++  mediaOnly?: boolean
+ }
+ 
+ const REJECTION_STATUS = { empty: 400, too_large: 413, blocked: 415 } as const
+@@ -56,6 +58,8 @@ export async function handleFileUploadRequest(
+       source: sender.source,
+       uploadedById: sender.uploadedById,
+       unverifiedSender: sender.unverifiedSender,
++      customerSender: sender.customerSender,
++      mediaOnly: sender.mediaOnly,
+     })
+     return Response.json(toUploadedFile(row), { status: 201 })
+   } catch (err) {
+diff --git a/apps/web/src/lib/server/domains/tickets/__tests__/native-ticket-attachments.test.ts b/apps/web/src/lib/server/domains/tickets/__tests__/native-ticket-attachments.test.ts
+index 15f26b4aef409fed99959a023a9af24c73efc6b9..43208d3b3fa3728d8334342c1fe385f487fa0983 100644
+--- a/apps/web/src/lib/server/domains/tickets/__tests__/native-ticket-attachments.test.ts
++++ b/apps/web/src/lib/server/domains/tickets/__tests__/native-ticket-attachments.test.ts
+@@ -100,6 +100,9 @@ const fixture = await createDbTestFixture({
+ })
+ const suffix = () => `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+ const pdf = () => new TextEncoder().encode('%PDF-1.7\n' + 'x'.repeat(200))
++const markdown = () => new TextEncoder().encode('# notes\nit crashed on save\n')
++// The native upload stores only the native types, so a native Ticket attaches only those.
++const png = () => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])
+ 
+ async function seedPrincipal(): Promise<PrincipalId> {
+   const userId = createId('user') as UserId
+@@ -133,8 +136,8 @@ async function seedDefaultStatus() {
+ }
+ async function upload(owner: PrincipalId) {
+   return storeFile({
+-    bytes: pdf(),
+-    name: 'report.pdf',
++    bytes: png(),
++    name: 'report.png',
+     source: 'visitor',
+     uploadedById: owner,
+     unverifiedSender: false,
+@@ -181,8 +184,8 @@ describe.skipIf(!fixture.available)('native Ticket attachments (real DB, rolled
+     expect(messages[0].attachments).toEqual([
+       expect.objectContaining({
+         fileId: row.id,
+-        name: 'report.pdf',
+-        contentType: 'application/pdf',
++        name: 'report.png',
++        contentType: 'image/png',
+         size: row.size,
+       }),
+     ])
+@@ -225,6 +228,66 @@ describe.skipIf(!fixture.available)('native Ticket attachments (real DB, rolled
+     expect(untouched.attachedAt).toBeNull()
+   })
+ 
++  it('refuses a stored file outside the native types before any Ticket, pair or submission mapping', async () => {
++    await seedDefaultStatus()
++    const me = await seedPrincipal()
++    const document = await storeFile({
++      bytes: markdown(),
++      name: 'notes.md',
++      source: 'visitor',
++      uploadedById: me,
++      unverifiedSender: false,
++    })
++    await expect(
++      createTicketCore(nativeInput(me, document.id), requesterActor(me))
++    ).rejects.toThrow("this file type can't be sent")
++    expect(
++      await testDb.select().from(tickets).where(eq(tickets.requesterPrincipalId, me))
++    ).toHaveLength(0)
++    const mapping = await testDb.execute(
++      sql`select 1 from ipc_native_submission where principal_id = ${me}`
++    )
++    expect(mapping).toHaveLength(0)
++    const [untouched] = await testDb.select().from(files).where(eq(files.id, document.id))
++    expect(untouched.messageId).toBeNull()
++    expect(untouched.attachedAt).toBeNull()
++  })
++
++  it('takes a text file only if the native upload stored it, since only that upload reads it for markup', async () => {
++    await seedDefaultStatus()
++    const me = await seedPrincipal()
++    const bytes = new TextEncoder().encode('it crashed on save\n')
++    // The same bytes and name, through the plain customer upload: stored, inert, but unscanned.
++    const plain = await storeFile({
++      bytes,
++      name: 'notes.txt',
++      source: 'visitor',
++      uploadedById: me,
++      unverifiedSender: false,
++      customerSender: true,
++    })
++    await expect(
++      createTicketCore(nativeInput(me, plain.id), requesterActor(me))
++    ).rejects.toThrow("this file type can't be sent")
++    expect(
++      await testDb.select().from(tickets).where(eq(tickets.requesterPrincipalId, me))
++    ).toHaveLength(0)
++    const native = await storeFile({
++      bytes,
++      name: 'notes.txt',
++      source: 'visitor',
++      uploadedById: me,
++      unverifiedSender: false,
++      customerSender: true,
++      mediaOnly: true,
++    })
++    const created = await createTicketCore(nativeInput(me, native.id), requesterActor(me))
++    const [linked] = await testDb.select().from(files).where(eq(files.id, native.id))
++    expect(created.id).toBeTruthy()
++    expect(linked.messageId).not.toBeNull()
++    expect(linked.contentType).toBe('text/plain')
++  })
++
+   it('rebuilds a {fileId}-only reference from its row and links it', async () => {
+     await seedDefaultStatus()
+     const me = await seedPrincipal()
+@@ -252,8 +315,8 @@ describe.skipIf(!fixture.available)('native Ticket attachments (real DB, rolled
+     expect(message.attachments).toEqual([
+       expect.objectContaining({
+         fileId: row.id,
+-        name: 'report.pdf',
+-        contentType: 'application/pdf',
++        name: 'report.png',
++        contentType: 'image/png',
+         size: row.size,
+         url: expect.stringContaining('/api/storage/'),
+       }),
+@@ -269,7 +332,11 @@ describe.skipIf(!fixture.available)('native Ticket attachments (real DB, rolled
+     const second = await upload(me)
+     const input = nativeInput(me, first.id)
+     const created = await createTicketCore(input, requesterActor(me))
+-    const changed = { title: input.title, description: input.description, attachments: [{ fileId: second.id }] }
++    const changed = {
++      title: input.title,
++      description: input.description,
++      attachments: [{ fileId: second.id }],
++    }
+     await expect(
+       createTicketCore(
+         {
+diff --git a/apps/web/src/lib/server/domains/tickets/__tests__/ticket-intake.native-media.test.ts b/apps/web/src/lib/server/domains/tickets/__tests__/ticket-intake.native-media.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c397a7016ae4a5bf576a0ccc91eae876788afb3
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/tickets/__tests__/ticket-intake.native-media.test.ts
+@@ -0,0 +1,88 @@
++/**
++ * Without a database: `createTicketCore` hands a native Ticket's attachments to
++ * `resolveAttachments` as media-only, and a Ticket that is not native as it was.
++ * The refusal itself is `files.customer-policy.test.ts`; this pins the wiring, so a
++ * dropped flag cannot pass while the real-DB native suite is skipped.
++ */
++import { beforeEach, describe, expect, it, vi } from 'vitest'
++import { createId, type PrincipalId } from '@quackback/ids'
++
++const resolveAttachments = vi.fn()
++vi.mock('@/lib/server/domains/files/files.service', () => ({
++  resolveAttachments: (...args: unknown[]) => resolveAttachments(...args),
++  linkFilesToMessage: vi.fn(),
++}))
++
++const defaultStatus = [{ id: 'ticket_status_x', category: 'new', publicStage: 'open' }]
++vi.mock('@/lib/server/db', async (importOriginal) => {
++  const chain: Record<string, unknown> = {
++    from: () => chain,
++    where: () => chain,
++    limit: async () => defaultStatus,
++  }
++  return {
++    ...(await importOriginal<typeof import('@/lib/server/db')>()),
++    db: { select: () => chain },
++  }
++})
++
++vi.mock('../ticket-type.service', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('../ticket-type.service')>()),
++  resolveTicketTypeForCreate: async () => ({ category: 'customer' }),
++}))
++
++import { createTicketCore } from '../ticket-intake.service'
++import type { Actor } from '@/lib/server/policy/types'
++
++const requester = createId('principal') as PrincipalId
++const actor: Actor = {
++  principalId: requester,
++  role: 'user',
++  principalType: 'user',
++  segmentIds: new Set(),
++  permissions: new Set(),
++}
++const attachments = [
++  { fileId: 'file_01h455vb4pex5vsknk084sn02q', url: '', name: '', contentType: '', size: 0 },
++]
++
++describe('createTicketCore: the attachment policy it asks for', () => {
++  beforeEach(() => {
++    resolveAttachments.mockReset()
++    resolveAttachments.mockRejectedValue(new Error('stop after resolveAttachments'))
++  })
++
++  it('asks for media only when the Ticket is a native submission', async () => {
++    await expect(
++      createTicketCore(
++        {
++          type: 'customer',
++          title: 'Broken',
++          requesterPrincipalId: requester,
++          attachments,
++          nativeSubmission: { submissionId: 'sub_1', digest: 'd' },
++        },
++        actor
++      )
++    ).rejects.toThrow('stop after resolveAttachments')
++    expect(resolveAttachments).toHaveBeenCalledTimes(1)
++    expect(resolveAttachments.mock.calls[0]![1]).toMatchObject({
++      principalId: requester,
++      canAttachAnyFile: false,
++      mediaOnly: true,
++    })
++  })
++
++  it('does not ask for media only on a Ticket that is not native', async () => {
++    await expect(
++      createTicketCore(
++        { type: 'customer', title: 'Broken', requesterPrincipalId: requester, attachments },
++        actor
++      )
++    ).rejects.toThrow('stop after resolveAttachments')
++    expect(resolveAttachments.mock.calls[0]![1]).toMatchObject({
++      canAttachAnyFile: false,
++      mediaOnly: false,
++    })
++  })
++})
+diff --git a/apps/web/src/lib/server/domains/tickets/__tests__/ticket-message.native-media.test.ts b/apps/web/src/lib/server/domains/tickets/__tests__/ticket-message.native-media.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..cef2e619f81eadc0d60c482e77a4d262b90c8759
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/tickets/__tests__/ticket-message.native-media.test.ts
+@@ -0,0 +1,68 @@
++/**
++ * Without a database: `insertTicketMessage` hands a native opening message's attachments to
++ * `resolveAttachments` under the native policy, as `createTicketCore` does, and any other
++ * message as it was.
++ */
++import { beforeEach, describe, expect, it, vi } from 'vitest'
++import { createId, type PrincipalId } from '@quackback/ids'
++
++const resolveAttachments = vi.fn()
++vi.mock('@/lib/server/domains/files/files.service', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@/lib/server/domains/files/files.service')>()),
++  resolveAttachments: (...args: unknown[]) => resolveAttachments(...args),
++}))
++
++import { insertTicketMessage } from '../ticket-message.service'
++import type { Actor } from '@/lib/server/policy/types'
++
++const requester = createId('principal') as PrincipalId
++const actor: Actor = {
++  principalId: requester,
++  role: 'user',
++  principalType: 'user',
++  segmentIds: new Set(),
++  permissions: new Set(),
++}
++const input = {
++  ticketId: 'ticket_01h455vb4pex5vsknk084sn02q',
++  content: 'Broken',
++  attachments: [
++    { fileId: 'file_01h455vb4pex5vsknk084sn02q', url: '', name: '', contentType: '', size: 0 },
++  ],
++} as never
++
++describe('insertTicketMessage: the attachment policy it asks for', () => {
++  beforeEach(() => {
++    resolveAttachments.mockReset()
++    resolveAttachments.mockRejectedValue(new Error('stop after resolveAttachments'))
++  })
++
++  it('asks for the native policy when the opening message of a native ticket says so', async () => {
++    await expect(
++      insertTicketMessage(input, requester, {
++        senderType: 'visitor',
++        isInternal: false,
++        stampFirstResponse: false,
++        actor,
++        mediaOnly: true,
++      })
++    ).rejects.toThrow('stop after resolveAttachments')
++    expect(resolveAttachments.mock.calls[0]![1]).toMatchObject({
++      principalId: requester,
++      canAttachAnyFile: false,
++      mediaOnly: true,
++    })
++  })
++
++  it('does not ask for it otherwise', async () => {
++    await expect(
++      insertTicketMessage(input, requester, {
++        senderType: 'visitor',
++        isInternal: false,
++        stampFirstResponse: false,
++        actor,
++      })
++    ).rejects.toThrow('stop after resolveAttachments')
++    expect(resolveAttachments.mock.calls[0]![1]).not.toHaveProperty('mediaOnly')
++  })
++})
+diff --git a/apps/web/src/lib/server/domains/tickets/ticket-intake.service.ts b/apps/web/src/lib/server/domains/tickets/ticket-intake.service.ts
+index be37b42016047a624e9e31f02a1fce5e941b1323..3ee0e627e17987e636c49309428a3b34bf3b380a 100644
+--- a/apps/web/src/lib/server/domains/tickets/ticket-intake.service.ts
++++ b/apps/web/src/lib/server/domains/tickets/ticket-intake.service.ts
+@@ -195,6 +195,8 @@ export async function createTicketCore(
+   const openingAttachments = await resolveAttachments(input.attachments, {
+     principalId: actor.principalId ?? null,
+     canAttachAnyFile: canActAsAgent(actor).allowed,
++    // The native host uploads only the native set (policy=media); its tickets attach only that.
++    mediaOnly: !!input.nativeSubmission,
+   })
+   const safeDescriptionJson = input.descriptionJson
+     ? sanitizeTiptapContent(input.descriptionJson, {
+@@ -398,6 +400,8 @@ export async function createTicketCore(
+             // The opening is not a reply: ticket.created's confirmation is the
+             // requester's one email about a ticket a teammate filed for them.
+             notifyCustomer: false,
++            // The opening message holds the files already checked above to the same types.
++            ...(input.nativeSubmission ? { mediaOnly: true } : {}),
+           }
+         )
+       } catch (err) {
+diff --git a/apps/web/src/lib/server/domains/tickets/ticket-message.service.ts b/apps/web/src/lib/server/domains/tickets/ticket-message.service.ts
+index 709e7081bf9b86986a639b6830627cf0bfefddc0..e84fa1cd2b92c96ae78ca48287fcf9e7020e92d3 100644
+--- a/apps/web/src/lib/server/domains/tickets/ticket-message.service.ts
++++ b/apps/web/src/lib/server/domains/tickets/ticket-message.service.ts
+@@ -235,6 +235,8 @@ interface InsertTicketMessageOpts {
+    *  ticket from its confirmation email, so the pair's conversation does not
+    *  also email them "replied to your conversation". */
+   notifyCustomer?: boolean
++  /** A native host ticket: attachments are held to the native upload types, as at intake. */
++  mediaOnly?: boolean
+ }
+ 
+ /**
+@@ -263,6 +265,7 @@ export async function insertTicketMessage(
+   const attachments = await resolveAttachments(input.attachments, {
+     principalId,
+     canAttachAnyFile: opts.senderType === 'agent',
++    ...(opts.mediaOnly ? { mediaOnly: true } : {}),
+   })
+   const safeContentJson = input.contentJson
+     ? sanitizeTiptapContent(input.contentJson, {
+diff --git a/apps/web/src/lib/server/storage/__tests__/serve-policy.test.ts b/apps/web/src/lib/server/storage/__tests__/serve-policy.test.ts
+index 280a5f496cc3ba95cc6b3338e55f85e03f52a8fa..c6596bce4956f228259ae7e75cb374ec24ca491a 100644
+--- a/apps/web/src/lib/server/storage/__tests__/serve-policy.test.ts
++++ b/apps/web/src/lib/server/storage/__tests__/serve-policy.test.ts
+@@ -6,6 +6,7 @@ import {
+   forcesProxy,
+   isInlineType,
+   redirectPolicy,
++  requestedDownloadName,
+   servedFileHeaders,
+ } from '../serve-policy'
+ 
+@@ -40,6 +41,118 @@ describe('isInlineType', () => {
+   ])('downloads %s', (type) => expect(isInlineType(type)).toBe(false))
+ })
+ 
++describe('servedFileHeaders', () => {
++  const FILE_KEY = 'files/2026/10/3f2b8c1e-1a2b-4c3d-9e8f-0123456789ab-report.pdf'
++  const CHAT_KEY = 'chat-files/2026/09/3f2b8c1e-1a2b-4c3d-9e8f-0123456789ab-report.pdf'
++
++  it('serves a pipeline-file PDF as a sandboxed download, not inline', () => {
++    for (const type of ['application/pdf', 'APPLICATION/PDF; charset=binary']) {
++      expect(servedFileHeaders(FILE_KEY, type), type).toEqual({
++        'Content-Disposition': 'attachment; filename="report.pdf"',
++        'Content-Security-Policy': "sandbox; default-src 'none'",
++      })
++    }
++  })
++
++  it('keeps a PDF under any other prefix inline, and the other inline types under files/', () => {
++    expect(servedFileHeaders(CHAT_KEY, 'application/pdf')).toEqual({})
++    for (const type of ['image/png', 'video/mp4', 'audio/mpeg']) {
++      expect(servedFileHeaders(FILE_KEY, type), type).toEqual({})
++    }
++  })
++
++  it('serves every non-inline type as a download, under files/ and elsewhere', () => {
++    for (const key of [FILE_KEY, CHAT_KEY]) {
++      for (const type of ['text/html', 'text/plain', 'application/zip', 'application/json']) {
++        expect(servedFileHeaders(key, type), `${key} ${type}`).toMatchObject({
++          'Content-Disposition': 'attachment; filename="report.pdf"',
++          'Content-Security-Policy': "sandbox; default-src 'none'",
++        })
++      }
++    }
++  })
++})
++
++describe('requestedDownloadName', () => {
++  const KEY = 'files/2026/10/3f2b8c1e-1a2b-4c3d-9e8f-0123456789ab-notes.txt'
++
++  // The link is unsigned, so the name it asks for is the customer's to write.
++  it('keeps the stored extension whatever the link asks for', () => {
++    for (const [asked, saved] of [
++      ['Invoice.hta', 'Invoice.txt'],
++      ['Invoice.HTA', 'Invoice.txt'],
++      ['Invoice.hta.', 'Invoice.txt'],
++      ['Invoice.hta .', 'Invoice.txt'],
++      ['Invoice.hta::$DATA', 'Invoice.txt'],
++      ['setup.exe', 'setup.txt'],
++      ['Invoice.pdf', 'Invoice.txt'],
++      ['Invoice', 'Invoice.txt'],
++      ['a.b.c.cmd', 'a.b.c.txt'],
++    ]) {
++      expect(requestedDownloadName(KEY, asked), asked).toBe(saved)
++    }
++  })
++
++  it('keeps the name when the extension is the stored one, in any case', () => {
++    expect(requestedDownloadName(KEY, 'Q3 Réport.txt')).toBe('Q3 Réport.txt')
++    expect(requestedDownloadName(KEY, 'Q3 Réport.TXT')).toBe('Q3 Réport.TXT')
++  })
++
++  it('falls back to the stored name, and drops the extension of an object that has none', () => {
++    expect(requestedDownloadName(KEY, null)).toBe('notes.txt')
++    expect(requestedDownloadName(KEY, '   ')).toBe('notes.txt')
++    expect(
++      requestedDownloadName('files/2026/10/3f2b8c1e-1a2b-4c3d-9e8f-0123456789ab-notes', 'a.hta')
++    ).toBe('a')
++    expect(requestedDownloadName(KEY, '.hta')).toBe('hta.txt')
++  })
++
++  it('does the same for every private prefix: a presigned customer object is no different', () => {
++    for (const key of [
++      'widget-images/2026/10/3f2b8c1e-1a2b-4c3d-9e8f-0123456789ab-shot.png',
++      'portal-images/2026/10/3f2b8c1e-1a2b-4c3d-9e8f-0123456789ab-shot.png',
++      'chat-files/2026/10/3f2b8c1e-1a2b-4c3d-9e8f-0123456789ab-shot.png',
++      'attachments/2026/10/3f2b8c1e-1a2b-4c3d-9e8f-0123456789ab-shot.png',
++    ]) {
++      expect(requestedDownloadName(key, 'Invoice.hta'), key).toBe('Invoice.png')
++      expect(requestedDownloadName(key, 'Invoice.hta.'), key).toBe('Invoice.png')
++      expect(requestedDownloadName(key, 'Invoice.PNG'), key).toBe('Invoice.PNG')
++    }
++  })
++
++  it('keeps the 255-character cap when it swaps the extension', () => {
++    const name = requestedDownloadName(
++      'files/2026/10/3f2b8c1e-1a2b-4c3d-9e8f-0123456789ab-notes.txt',
++      'n'.repeat(400) + '.hta'
++    )
++    expect(name).toHaveLength(255)
++    expect(name.endsWith('.txt')).toBe(true)
++  })
++})
++
++describe('downloadFileName', () => {
++  it('drops trailing dots, which Windows drops when it saves the file', () => {
++    expect(downloadFileName('files/2026/10/3f2b8c1e-1a2b-4c3d-9e8f-0123456789ab-page.html.')).toBe(
++      'page.html'
++    )
++    expect(downloadFileName('files/2026/10/3f2b8c1e-1a2b-4c3d-9e8f-0123456789ab-...')).toBe('file')
++  })
++})
++
++describe('redirectPolicy for a pipeline-file PDF', () => {
++  it('is a download, as it is when proxied; other prefixes keep the PDF inline', () => {
++    expect(redirectPolicy('files/2026/10/3f2b8c1e-1a2b-4c3d-9e8f-0123456789ab-report.pdf')).toEqual(
++      { downloadName: 'report.pdf' }
++    )
++    expect(redirectPolicy('files/2026/10/3f2b8c1e-1a2b-4c3d-9e8f-0123456789ab-photo.png')).toEqual({
++      inlineType: 'image/png',
++    })
++    expect(
++      redirectPolicy('chat-files/2026/10/3f2b8c1e-1a2b-4c3d-9e8f-0123456789ab-report.pdf')
++    ).toEqual({ inlineType: 'application/pdf' })
++  })
++})
++
+ describe('redirectPolicy', () => {
+   // The redirect does not see the stored type, so it goes by the key's
+   // extension and forces that extension's type: a page named .pdf still
+diff --git a/apps/web/src/lib/server/storage/serve-policy.ts b/apps/web/src/lib/server/storage/serve-policy.ts
+index 4644736af25763f0a7742d79e87f7d8b8c8f3452..5663d4a962c2a5fb1b80737f72b8d625c8fe2ddc 100644
+--- a/apps/web/src/lib/server/storage/serve-policy.ts
++++ b/apps/web/src/lib/server/storage/serve-policy.ts
+@@ -9,6 +9,7 @@
+  * <video>) are unaffected: browsers ignore Content-Disposition on embeds.
+  */
+ import { stripInvisible } from '@/lib/shared/files/file-name'
++import { fileExtension, PIPELINE_FILES_PREFIX } from '@/lib/shared/files/file-types'
+ 
+ const INLINE_TYPES = new Set([
+   'image/jpeg',
+@@ -85,10 +86,14 @@ export function isInlineType(contentType: string): boolean {
+ 
+ const STORAGE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-/i
+ 
+-/** The name a download is saved under: the file's own name, safe for a header. */
++/**
++ * The name a download is saved under: the file's own name, safe for a header.
++ * Trailing dots go, because Windows drops them when it saves the file, so a
++ * stored `page.html.` must not be saved as `page.html`.
++ */
+ export function downloadFileName(key: string): string {
+   const base = key.slice(key.lastIndexOf('/') + 1).replace(STORAGE_ID, '')
+-  return base.replace(/[^A-Za-z0-9._-]/g, '_') || 'file'
++  return base.replace(/[^A-Za-z0-9._-]/g, '_').replace(/\.+$/, '') || 'file'
+ }
+ 
+ /**
+@@ -109,6 +114,32 @@ export function cleanDownloadName(raw: string | null | undefined): string | null
+   return chars.slice(0, MAX_DOWNLOAD_NAME_CHARS - ext.length).join('') + ext.join('')
+ }
+ 
++/**
++ * The name a `?download=1&filename=` link asks for, with the stored object's own extension.
++ * Only a private key is asked for a name (a public one is never a download here). The link is
++ * unsigned, so anyone who can write the URL (a customer whose `notes.txt`, or whose presigned
++ * `widget-images/…` object, an agent opens) could otherwise make a browser save the file as
++ * `Invoice.hta`: the asked name is kept, but its extension (trailing dots and spaces
++ * dropped first, as Windows does) is replaced by the stored one.
++ */
++export function requestedDownloadName(key: string, raw: string | null | undefined): string {
++  const stored = downloadFileName(key)
++  const asked = cleanDownloadName(raw)
++  if (!asked) return stored
++  const storedExt = fileExtension(stored)
++  const askedExt = fileExtension(asked)
++  if (askedExt === storedExt) return asked
++  let stem = asked.replace(/[.\s]+$/, '')
++  if (askedExt !== '' && stem.toLowerCase().endsWith(`.${askedExt}`)) {
++    stem = stem.slice(0, stem.length - askedExt.length - 1)
++  }
++  stem = stem.replace(/^\.+|[.\s]+$/g, '') || 'file'
++  const suffix = storedExt ? `.${storedExt}` : ''
++  // The asked name was capped at 255 characters with its own extension; keep that cap.
++  const room = 255 - Array.from(suffix).length
++  return Array.from(stem).slice(0, room).join('') + suffix
++}
++
+ /** RFC 5987 percent-encoding: everything but its attr-chars. */
+ function extValue(s: string): string {
+   return encodeURIComponent(s).replace(
+@@ -135,9 +166,21 @@ export function downloadHeaders(name: string): Record<string, string> {
+   }
+ }
+ 
++/**
++ * A pipeline file (`files/…`) is what a customer sent, stored from this app and
++ * served from its origin. A PDF is an inline type elsewhere, but a PDF viewer
++ * runs script and form actions, so a customer's PDF is a sandboxed download here.
++ */
++function isPipelinePdf(key: string, contentType: string): boolean {
++  return (
++    key.startsWith(`${PIPELINE_FILES_PREFIX}/`) &&
++    contentType.split(';')[0]!.trim().toLowerCase() === 'application/pdf'
++  )
++}
++
+ /** Headers that make a proxied response a download, unless its type is safe inline. */
+ export function servedFileHeaders(key: string, contentType: string): Record<string, string> {
+-  if (isInlineType(contentType)) return {}
++  if (isInlineType(contentType) && !isPipelinePdf(key, contentType)) return {}
+   if (isInlineSvg(key, contentType)) return { 'Content-Security-Policy': DOWNLOAD_CSP }
+   return {
+     'Content-Disposition': `attachment; filename="${downloadFileName(key)}"`,
+@@ -150,5 +193,7 @@ export function redirectPolicy(key: string): { inlineType: string } | { download
+   const name = key.slice(key.lastIndexOf('/') + 1)
+   const dot = name.lastIndexOf('.')
+   const inlineType = dot > 0 ? INLINE_EXTENSIONS[name.slice(dot + 1).toLowerCase()] : undefined
+-  return inlineType ? { inlineType } : { downloadName: downloadFileName(key) }
++  // A pipeline-file PDF is a download on this path too, as in servedFileHeaders.
++  if (inlineType && !isPipelinePdf(key, inlineType)) return { inlineType }
++  return { downloadName: downloadFileName(key) }
+ }
+diff --git a/apps/web/src/lib/shared/files/__tests__/file-types-policy.test.ts b/apps/web/src/lib/shared/files/__tests__/file-types-policy.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a61d10970bd63938df5d130c460aa7f224b4edca
+--- /dev/null
++++ b/apps/web/src/lib/shared/files/__tests__/file-types-policy.test.ts
+@@ -0,0 +1,320 @@
++import { describe, it, expect } from 'vitest'
++import {
++  fileExtension,
++  isActiveContentExtension,
++  isBlockedExtension,
++  isActiveContentType,
++  isNativeMediaRow,
++  isNativeMediaType,
++  isNativeScannedType,
++  isNativeTextType,
++} from '../file-types'
++
++describe('isActiveContentType / isActiveContentExtension', () => {
++  it('names the types and extensions a browser renders as a page or runs script from', () => {
++    for (const type of [
++      'text/html',
++      'application/xhtml+xml',
++      'image/svg+xml',
++      'application/xml',
++      'text/xml',
++      'text/javascript',
++      'message/rfc822',
++      'TEXT/HTML; charset=utf-8',
++    ]) {
++      expect(isActiveContentType(type), type).toBe(true)
++    }
++    for (const name of [
++      'a.html',
++      'a.HTM',
++      'a.xhtml',
++      'a.svg',
++      'a.xml',
++      'a.xsl',
++      'a.mhtml',
++      'a.js',
++    ]) {
++      expect(isActiveContentExtension(name), name).toBe(true)
++    }
++  })
++
++  it('leaves documents, media and plain data alone', () => {
++    for (const type of [
++      'application/pdf',
++      'image/png',
++      'video/mp4',
++      'text/plain',
++      'text/csv',
++      'application/json',
++      'application/zip',
++    ]) {
++      expect(isActiveContentType(type), type).toBe(false)
++    }
++    for (const name of ['a.pdf', 'a.png', 'a.csv', 'a.json', 'a.docx', 'a.txt', 'html']) {
++      expect(isActiveContentExtension(name), name).toBe(false)
++    }
++  })
++})
++
++describe('isNativeMediaType', () => {
++  it('is exactly the sixteen native types', () => {
++    for (const type of [
++      'image/png',
++      'image/jpeg',
++      'image/webp',
++      'image/gif',
++      'video/webm',
++      'video/mp4',
++      'video/quicktime',
++      'image/avif',
++      'image/heic',
++      'image/heif',
++      'video/x-m4v',
++      'application/pdf',
++      'application/zip',
++      'application/json',
++      'text/csv',
++      'text/plain',
++      'IMAGE/PNG; q=1',
++      'Text/Plain; charset=utf-8',
++    ]) {
++      expect(isNativeMediaType(type), type).toBe(true)
++    }
++    for (const type of [
++      'image/svg+xml',
++      'image/bmp',
++      'image/tiff',
++      'audio/mp4',
++      'text/html',
++      'application/xhtml+xml',
++      'application/xml',
++      'text/xml',
++      'text/javascript',
++      'text/markdown',
++      'text/tab-separated-values',
++      'application/x-msdownload',
++      'application/x-executable',
++      'application/java-archive',
++      'application/gzip',
++      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
++      'application/octet-stream',
++      '',
++    ]) {
++      expect(isNativeMediaType(type), type).toBe(false)
++    }
++  })
++
++  it('never contains a type the active-content list names', () => {
++    for (const type of [
++      'image/png',
++      'image/avif',
++      'image/heic',
++      'image/heif',
++      'video/x-m4v',
++      'application/pdf',
++      'application/zip',
++      'application/json',
++      'text/csv',
++      'text/plain',
++    ]) {
++      expect(isNativeMediaType(type) && isActiveContentType(type), type).toBe(false)
++    }
++  })
++
++  it('knows which of them are text', () => {
++    // Plain text and CSV are read for a page; JSON is not (a HAR's strings hold HTML).
++    for (const type of ['text/csv', 'text/plain', 'TEXT/PLAIN; charset=utf-8']) {
++      expect(isNativeTextType(type), type).toBe(true)
++    }
++    for (const type of [
++      'application/json',
++      'image/png',
++      'application/pdf',
++      'application/zip',
++      'text/html',
++      '',
++    ]) {
++      expect(isNativeTextType(type), type).toBe(false)
++    }
++  })
++})
++
++describe('isNativeScannedType', () => {
++  it('names the types whose bytes only the native upload reads: plain text, CSV and zip', () => {
++    for (const type of ['text/plain', 'text/csv', 'application/zip', 'APPLICATION/ZIP; x=1']) {
++      expect(isNativeScannedType(type), type).toBe(true)
++    }
++    for (const type of [
++      'application/json',
++      'application/pdf',
++      'image/png',
++      'video/mp4',
++      'text/html',
++      '',
++    ]) {
++      expect(isNativeScannedType(type), type).toBe(false)
++    }
++  })
++})
++
++describe('isNativeMediaRow', () => {
++  it('passes a native row under the extensions of its type, or none', () => {
++    for (const [type, name] of [
++      ['image/png', 'a.png'],
++      ['image/png', 'A.PNG'],
++      ['image/jpeg', 'a.jpg'],
++      ['image/jpeg', 'a.jpeg'],
++      ['image/heic', 'a.heif'],
++      ['image/heic', 'a.heic'],
++      ['video/mp4', 'a.m4v'],
++      ['video/x-m4v', 'a.m4v'],
++      ['video/quicktime', 'a.mov'],
++      ['application/pdf', 'a.pdf'],
++      ['application/zip', 'a.zip'],
++      ['application/json', 'trace.har'],
++      ['text/plain', 'app.log'],
++      ['application/pdf', 'noext'],
++      ['image/png', 'a.png.'],
++    ] as const) {
++      expect(isNativeMediaRow(type, name), `${type} ${name}`).toBe(true)
++    }
++  })
++
++  it('passes a text row under its own name or no extension', () => {
++    for (const [type, name] of [
++      ['text/plain', 'notes.txt'],
++      ['text/plain', 'notes'],
++      ['text/csv', 'rows.csv'],
++      ['application/json', 'data.json'],
++      ['application/json', 'data'],
++    ] as const) {
++      expect(isNativeMediaRow(type, name), `${type} ${name}`).toBe(true)
++    }
++  })
++
++  it('refuses any name that claims another format than the type, text or not', () => {
++    for (const [type, name] of [
++      ['text/plain', 'shot.png'],
++      ['text/plain', 'report.pdf'],
++      ['text/plain', 'logs.zip'],
++      ['text/plain', 'rows.csv'],
++      ['text/plain', 'notes.dat'],
++      ['text/csv', 'data.json'],
++      ['application/json', 'shot.png'],
++      ['application/json', 'page.html'],
++      ['application/json', 'invoice.url'],
++      ['application/pdf', 'invoice.url'],
++      ['application/pdf', 'a.docx'],
++      ['application/zip', 'Setup.msix'],
++      ['application/zip', 'ext.vsix'],
++      ['application/zip', 'a.appx'],
++      ['application/zip', 'a.xpi'],
++      ['image/png', 'a.exe'],
++      ['image/png', 'a.png:evil.exe'],
++      ['image/png', 'a.png::$DATA'],
++      ['video/mp4', 'a.hta'],
++    ] as const) {
++      expect(isNativeMediaRow(type, name), `${type} ${name}`).toBe(false)
++    }
++  })
++
++  it('refuses every row outside the native types', () => {
++    for (const [type, name] of [
++      ['text/html', 'a.html'],
++      ['image/svg+xml', 'a.svg'],
++      ['application/x-msdownload', 'a.exe'],
++      ['text/markdown', 'a.md'],
++      ['application/octet-stream', 'a.bin'],
++      ['constructor', 'a.png'],
++      ['', ''],
++    ] as const) {
++      expect(isNativeMediaRow(type, name), `${type} ${name}`).toBe(false)
++    }
++  })
++})
++
++describe('fileExtension and the extension lists, as the system that saves the file sees them', () => {
++  it('drops trailing dots and spaces, as Windows does when it saves a file', () => {
++    for (const [name, ext] of [
++      ['page.html', 'html'],
++      ['page.html.', 'html'],
++      ['page.html..', 'html'],
++      ['page.html ', 'html'],
++      ['page.html. .', 'html'],
++      ['PAGE.HTML.', 'html'],
++      ['dir/page.html.', 'html'],
++      ['dir\\page.hta.', 'hta'],
++      ['archive.tar.gz', 'gz'],
++      ['noext', ''],
++      ['noext.', ''],
++      ['.hidden', ''],
++      ['...', ''],
++    ] as const) {
++      expect(fileExtension(name), name).toBe(ext)
++    }
++  })
++
++  it('applies the active-content and blocked lists to the saved name', () => {
++    for (const name of [
++      'page.html.',
++      'page.html ',
++      'page.HTML. .',
++      'page.html::$DATA',
++      'page.html:stream',
++      'a.svg.',
++      'a.xml..',
++    ]) {
++      expect(isActiveContentExtension(name), name).toBe(true)
++    }
++    for (const name of [
++      'update.hta.',
++      'run.bat.',
++      'run.bat ',
++      'a.exe::$DATA',
++      'a.ps1:x',
++      'a.lnk. .',
++    ]) {
++      expect(isBlockedExtension(name), name).toBe(true)
++    }
++    for (const name of ['notes.txt.', 'report.pdf', 'Report: final.pdf', 'a.png', 'data.json.']) {
++      expect(isBlockedExtension(name), name).toBe(false)
++      expect(isActiveContentExtension(name), name).toBe(false)
++    }
++  })
++
++  it('blocks the shortcut, package and settings extensions', () => {
++    for (const ext of [
++      'url',
++      'website',
++      'scf',
++      'appref-ms',
++      'application',
++      'msix',
++      'msixbundle',
++      'appx',
++      'appxbundle',
++      'vsix',
++      'xpi',
++      'inf',
++      'settingcontent-ms',
++      'library-ms',
++      'search-ms',
++      'desktop',
++      'gadget',
++      'xll',
++      'xlam',
++      'chm',
++      'msc',
++      'wsc',
++      'sct',
++      // And the ones that were blocked before.
++      'exe',
++      'hta',
++      'lnk',
++      'bat',
++    ]) {
++      expect(isBlockedExtension(`a.${ext}`), ext).toBe(true)
++      expect(isBlockedExtension(`a.${ext.toUpperCase()}.`), ext).toBe(true)
++    }
++  })
++})
+diff --git a/apps/web/src/lib/shared/files/file-types.ts b/apps/web/src/lib/shared/files/file-types.ts
+index 7b742d0df1b847d6364a83848272655878955276..46069de1e6ae048027141c04b98582c57258ad1b 100644
+--- a/apps/web/src/lib/shared/files/file-types.ts
++++ b/apps/web/src/lib/shared/files/file-types.ts
+@@ -217,16 +217,186 @@ const BLOCKED_EXTENSIONS = new Set([
+   'elf',
+   'appimage',
+   'iso',
++  // Shortcuts, settings and package files that run or fetch something when opened.
++  'url',
++  'website',
++  'scf',
++  'appref-ms',
++  'application',
++  'msix',
++  'msixbundle',
++  'appx',
++  'appxbundle',
++  'vsix',
++  'xpi',
++  'inf',
++  'settingcontent-ms',
++  'library-ms',
++  'search-ms',
++  'desktop',
++  'gadget',
++  'xll',
++  'xlam',
++  'chm',
++  'msc',
++  'wsc',
++  'sct',
+ ])
+ 
++/**
++ * The extension of a name, as the system that saves it will see it: Windows
++ * drops trailing dots and spaces, so `page.html.` is `page.html`, and an
++ * extension never contains a path separator.
++ */
+ export function fileExtension(name: string): string {
+-  const base = name.slice(name.lastIndexOf('/') + 1)
+-  const dot = base.lastIndexOf('.')
+-  return dot > 0 ? base.slice(dot + 1).toLowerCase() : ''
++  const base = name.slice(Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\')) + 1)
++  const trimmed = base.replace(/[.\s]+$/, '')
++  const dot = trimmed.lastIndexOf('.')
++  return dot > 0 ? trimmed.slice(dot + 1).toLowerCase() : ''
++}
++
++/**
++ * The extensions a name can have once saved: its own, and the one before an
++ * NTFS alternate data stream suffix (`a.html::$DATA`, `a.html:x`), which Windows
++ * saves as `a.html`.
++ */
++function savedExtensions(name: string): string[] {
++  const stripped = name.replace(/:[^/\\]*$/, '')
++  return stripped === name ? [fileExtension(name)] : [fileExtension(name), fileExtension(stripped)]
+ }
+ 
+ export function isBlockedExtension(name: string): boolean {
+-  return BLOCKED_EXTENSIONS.has(fileExtension(name))
++  return savedExtensions(name).some((ext) => BLOCKED_EXTENSIONS.has(ext))
++}
++
++/**
++ * Active content: files a browser renders as a page or runs script from
++ * (HTML, SVG, XML and XSL, MHTML, JavaScript). A customer cannot send these
++ * even when signed in, because an agent opens what a customer sends. Matched
++ * on the sniffed type and on the name, like the blocked list above.
++ */
++const ACTIVE_CONTENT_EXTENSIONS = new Set([
++  'html',
++  'htm',
++  'xhtml',
++  'xht',
++  'shtml',
++  'svg',
++  'svgz',
++  'xml',
++  'xsl',
++  'xslt',
++  'mht',
++  'mhtml',
++  'js',
++  'mjs',
++  'cjs',
++  'jse',
++  'swf',
++])
++
++const ACTIVE_CONTENT_TYPES = new Set([
++  'text/html',
++  'application/xhtml+xml',
++  'image/svg+xml',
++  'application/xml',
++  'text/xml',
++  'application/xslt+xml',
++  'text/xsl',
++  'multipart/related',
++  'message/rfc822',
++  'application/x-mimearchive',
++  'text/javascript',
++  'application/javascript',
++  'application/x-javascript',
++  'application/ecmascript',
++  'text/ecmascript',
++  'application/x-shockwave-flash',
++])
++
++export function isActiveContentExtension(name: string): boolean {
++  return savedExtensions(name).some((ext) => ACTIVE_CONTENT_EXTENSIONS.has(ext))
++}
++
++export function isActiveContentType(contentType: string): boolean {
++  return ACTIVE_CONTENT_TYPES.has(contentType.split(';')[0]!.trim().toLowerCase())
++}
++
++/**
++ * The only types the native host `upload-attachment` command stores, decided
++ * on the sniffed type: the screenshots, recordings and small documents a
++ * support form takes. None of them runs anything in a browser: the first
++ * seven are the original media set; avif, heic, heif and m4v are the other
++ * phone formats; pdf, zip, json, csv and plain text are the documents.
++ * (The sniffer reports a HEIF file as image/heic or video/mp4 and an M4V as
++ * video/mp4, so image/heif and video/x-m4v name the same files for a stored
++ * row that carries the extension's own type.)
++ *
++ * Each type lists the extensions a file of that type may be saved under. The
++ * name is the customer's, and a shortcut or package is only a text or zip file
++ * with the right name (`invoice.url` holding JSON, `Setup.msix` holding a zip),
++ * so the native upload refuses a file whose name claims anything else, and
++ * accepts one with no extension at all.
++ */
++const NATIVE_MEDIA_EXTENSIONS: Record<string, readonly string[]> = {
++  'image/png': ['png'],
++  'image/jpeg': ['jpg', 'jpeg'],
++  'image/webp': ['webp'],
++  'image/gif': ['gif'],
++  'image/avif': ['avif'],
++  'image/heic': ['heic', 'heif'],
++  'image/heif': ['heif', 'heic'],
++  'video/webm': ['webm'],
++  // A HEIF file with the `heif` brand is an ISO base media file the sniffer reports as mp4.
++  'video/mp4': ['mp4', 'm4v', 'heif'],
++  'video/x-m4v': ['m4v', 'mp4'],
++  'video/quicktime': ['mov', 'qt'],
++  'application/pdf': ['pdf'],
++  'application/zip': ['zip'],
++  'application/json': ['json', 'har'],
++  'text/csv': ['csv'],
++  'text/plain': ['txt', 'log'],
++}
++
++/**
++ * The members of the native set that are read for markup: plain text and CSV, where a page saved
++ * under a text name would be stored as data. JSON is not: a HAR's strings hold HTML by design.
++ */
++const NATIVE_TEXT_TYPES = new Set(['text/csv', 'text/plain'])
++
++/**
++ * The members of the native set whose bytes only the native upload reads: plain text and CSV for a
++ * page, and a zip for entries saved as an executable, script, shortcut or page. A row of one of
++ * these types is attachable to a native ticket only if that upload stored it.
++ */
++const NATIVE_SCANNED_TYPES = new Set(['text/csv', 'text/plain', 'application/zip'])
++
++function baseType(contentType: string): string {
++  return contentType.split(';')[0]!.trim().toLowerCase()
++}
++
++export function isNativeMediaType(contentType: string): boolean {
++  return Object.hasOwn(NATIVE_MEDIA_EXTENSIONS, baseType(contentType))
++}
++
++export function isNativeTextType(contentType: string): boolean {
++  return NATIVE_TEXT_TYPES.has(baseType(contentType))
++}
++
++export function isNativeScannedType(contentType: string): boolean {
++  return NATIVE_SCANNED_TYPES.has(baseType(contentType))
++}
++
++/**
++ * Whether a stored row, by its type and name, is one the native host may
++ * attach: a native type, under a name that does not claim another format
++ * (the extensions of its type, or none). The same check the upload makes.
++ */
++export function isNativeMediaRow(contentType: string, name: string): boolean {
++  const type = baseType(contentType)
++  if (!isNativeMediaType(type)) return false
++  const ext = fileExtension(name)
++  return ext === '' || NATIVE_MEDIA_EXTENSIONS[type]!.includes(ext)
+ }
+ 
+ /** The registry's entry for a name's extension, if it has one. */
+diff --git a/apps/web/src/routes/api/portal/__tests__/files-policy.test.ts b/apps/web/src/routes/api/portal/__tests__/files-policy.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e6254fbdfde84049da9d929cf2079f50f26aa898
+--- /dev/null
++++ b/apps/web/src/routes/api/portal/__tests__/files-policy.test.ts
+@@ -0,0 +1,85 @@
++/**
++ * POST /api/portal/files: a signed-in portal user is a customer, so active
++ * content and executables are refused for them as well. Only the session, the
++ * principal lookup, the object store and the `files` insert are stubbed.
++ */
++import { beforeEach, describe, expect, it, vi } from 'vitest'
++
++const stored: Array<Record<string, unknown>> = []
++vi.mock('@/lib/server/auth', () => ({ auth: { api: { getSession: vi.fn() } } }))
++vi.mock('@/lib/server/db', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@/lib/server/db')>()),
++  db: {
++    query: { principal: { findFirst: vi.fn() } },
++    insert: () => ({
++      values: (value: Record<string, unknown>) => ({
++        returning: async () => {
++          stored.push(value)
++          return [{ id: 'file_01kexample', ...value }]
++        },
++      }),
++    }),
++  },
++  eq: vi.fn(),
++}))
++vi.mock('@/lib/server/storage/s3', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@/lib/server/storage/s3')>()),
++  isS3Usable: () => true,
++  uploadObject: vi.fn(async (key: string) => `/api/storage/${key}`),
++  getPublicUrlOrNull: (key: string | null | undefined) => (key ? `/api/storage/${key}` : null),
++}))
++vi.mock('@/lib/server/storage/asset-url', () => ({ toUserContentUrl: (url: string) => url }))
++vi.mock('@/lib/server/jobs/job-queue', () => ({
++  enqueueJob: vi.fn(async () => ({ inserted: true, jobId: 'job_x' })),
++}))
++vi.mock('@/lib/server/utils/rate-bucket', () => ({
++  incrementBucket: vi.fn().mockResolvedValue({ count: 1 }),
++  bucketRetryAfter: vi.fn().mockResolvedValue(60),
++}))
++
++import { auth } from '@/lib/server/auth'
++import { db } from '@/lib/server/db'
++import { mockSession, mockPrincipal } from '../../__tests__/upload-fixtures'
++import { handlePortalFileUpload } from '../files'
++
++const text = (value: string) => new TextEncoder().encode(value)
++const exe = () => new Uint8Array([0x4d, 0x5a, 0x90, 0, 3, 0, 0, 0, 4])
++const pdf = () => text('%PDF-1.7\n' + 'x'.repeat(200))
++const html = () => text('<!doctype html><html><body><script>alert(1)</script></body></html>')
++
++function upload(bytes: Uint8Array<ArrayBuffer>, name: string) {
++  return handlePortalFileUpload({
++    request: new Request(`http://localhost/api/portal/files?name=${encodeURIComponent(name)}`, {
++      method: 'POST',
++      body: new Blob([bytes]),
++    }),
++  })
++}
++
++describe('POST /api/portal/files: a signed-in portal user', () => {
++  beforeEach(() => {
++    stored.length = 0
++    vi.mocked(auth.api.getSession).mockResolvedValue(mockSession())
++    vi.mocked(db.query.principal.findFirst).mockResolvedValue(mockPrincipal({ type: 'user' }))
++  })
++
++  it('cannot store an executable, HTML or SVG', async () => {
++    for (const [bytes, name] of [
++      [exe(), 'setup.exe'],
++      [html(), 'page.html'],
++      [html(), 'photo.png'],
++      [text('<svg xmlns="http://www.w3.org/2000/svg"/>'), 'logo.svg'],
++    ] as const) {
++      const res = await upload(bytes, name)
++      expect(res.status, name).toBe(415)
++      expect(await res.json()).toMatchObject({ reason: 'blocked' })
++    }
++    expect(stored).toHaveLength(0)
++  })
++
++  it('still stores a PDF', async () => {
++    const res = await upload(pdf(), 'report.pdf')
++    expect(res.status).toBe(201)
++    expect(stored[0]).toMatchObject({ contentType: 'application/pdf', source: 'portal' })
++  })
++})
+diff --git a/apps/web/src/routes/api/portal/files.ts b/apps/web/src/routes/api/portal/files.ts
+index 12e9e5411b8602ab52f0be6e7ae5f77e0dbe7a38..fcfc8f5c4475a999f83e9523226b7d5bec3f3530 100644
+--- a/apps/web/src/routes/api/portal/files.ts
++++ b/apps/web/src/routes/api/portal/files.ts
+@@ -27,6 +27,7 @@ export async function handlePortalFileUpload({ request }: { request: Request }):
+     source: 'portal',
+     uploadedById: record.id,
+     unverifiedSender: record.type !== 'user',
++    customerSender: true,
+   })
+ }
+ 
+diff --git a/apps/web/src/routes/api/storage/$.ts b/apps/web/src/routes/api/storage/$.ts
+index 374990ebe2b7fb7a147fe81db70b7a516d93034a..221945809a14090d63efc614959077b2db0659d3 100644
+--- a/apps/web/src/routes/api/storage/$.ts
++++ b/apps/web/src/routes/api/storage/$.ts
+@@ -3,11 +3,10 @@ import { readBodyWithLimit, readUploadBody } from '@/lib/server/utils/read-body'
+ import { logger } from '@/lib/server/logger'
+ import { currentWorkspaceNamespace } from '@/lib/server/workspaces/workspace-keyed'
+ import {
+-  cleanDownloadName,
+-  downloadFileName,
+   downloadHeaders,
+   forcesProxy,
+   redirectPolicy,
++  requestedDownloadName,
+   servedFileHeaders,
+   SVG_LOGO_PREFIX,
+   SVG_TYPE,
+@@ -429,7 +428,7 @@ async function serveStorageGet(request: Request): Promise<Response> {
+ 
+   const downloadName =
+     url.searchParams.get('download') === '1' && !isPublicStorageKey(key)
+-      ? (cleanDownloadName(url.searchParams.get('filename')) ?? downloadFileName(key))
++      ? requestedDownloadName(key, url.searchParams.get('filename'))
+       : null
+   const fileHeaders = (contentType: string) =>
+     downloadName ? downloadHeaders(downloadName) : servedFileHeaders(key, contentType)
+diff --git a/apps/web/src/routes/api/storage/__tests__/storage-download-name.test.ts b/apps/web/src/routes/api/storage/__tests__/storage-download-name.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e077e62947048e668d0e3577fb924df91587461a
+--- /dev/null
++++ b/apps/web/src/routes/api/storage/__tests__/storage-download-name.test.ts
+@@ -0,0 +1,121 @@
++/**
++ * `?download=1&filename=` is unsigned, so the name it asks for is the customer's to write:
++ * an agent who opens `notes.txt` must not be handed `Invoice.hta`. The stored extension is
++ * kept, and a pipeline-file PDF is served as a sandboxed download. Runs with the proxy on
++ * (the brands' S3_PROXY), where both lineages answer from this origin.
++ */
++import { beforeEach, describe, expect, it, vi } from 'vitest'
++
++const mockConfig = { s3Proxy: true }
++
++const getS3Object = vi.fn(async (_key: string, _range?: string) => ({
++  body: new Blob([new TextEncoder().encode('hello')]).stream(),
++  contentType: 'text/plain',
++  contentLength: 5,
++}))
++
++vi.mock('@/lib/server/config', () => ({ config: mockConfig }))
++vi.mock('@/lib/server/storage/s3', () => ({
++  isS3Usable: vi.fn(() => true),
++  getStorageSigningSecret: vi.fn(() => 'test-secret'),
++  isPublicStorageKey: vi.fn((key: string) => key.startsWith('logos/')),
++  hasExpiringReadToken: vi.fn((key: string) => key.startsWith('files/')),
++  verifyStorageReadToken: vi.fn(
++    (_secret: string, _key: string, sig: string | null) => sig === 'ok'
++  ),
++  isPreNamespaceObject: vi.fn(async () => false),
++  getS3Object,
++  generatePresignedGetUrl: vi.fn(async () => 'https://s3.example.com/presigned'),
++  StorageUnavailableError: class StorageUnavailableError extends Error {},
++}))
++
++const { handleStorageGet } = await import('../$')
++
++const get = (path: string) =>
++  handleStorageGet({ request: new Request(`https://app.example.com${path}`) })
++
++const FILE_KEY = 'files/2026/10/3f2b8c1e-1a2b-4c3d-9e8f-0123456789ab-notes.txt'
++const exp = () => Date.now() + 3_600_000
++const download = (key: string, filename: string | null) =>
++  get(
++    `/api/storage/${key}?read=ok&exp=${exp()}&download=1` +
++      (filename === null ? '' : `&filename=${encodeURIComponent(filename)}`)
++  )
++
++beforeEach(() => {
++  mockConfig.s3Proxy = true
++  getS3Object.mockClear()
++})
++
++describe('GET /api/storage/files/…?download=1&filename=…', () => {
++  it('saves the file under the stored extension, never the one the link asks for', async () => {
++    for (const [asked, saved] of [
++      ['Invoice.hta', 'Invoice.txt'],
++      ['Invoice.hta.', 'Invoice.txt'],
++      ['Invoice.hta::$DATA', 'Invoice.txt'],
++      ['setup.exe', 'setup.txt'],
++      ['Invoice', 'Invoice.txt'],
++    ]) {
++      const res = await download(FILE_KEY, asked!)
++      expect(res.status, asked).toBe(200)
++      const disposition = res.headers.get('Content-Disposition')!
++      expect(disposition, asked).toContain(`filename="${saved}"`)
++      expect(disposition, asked).not.toMatch(/hta|exe/i)
++      expect(res.headers.get('Content-Security-Policy'), asked).toBe("sandbox; default-src 'none'")
++      expect(res.headers.get('X-Content-Type-Options'), asked).toBe('nosniff')
++    }
++  })
++
++  it('keeps the name the viewer shows when it has the stored extension', async () => {
++    const res = await download(FILE_KEY, 'Q3 report.txt')
++    expect(res.headers.get('Content-Disposition')).toContain('filename="Q3 report.txt"')
++  })
++
++  it('uses the stored name without a filename, and holds every private prefix to its extension', async () => {
++    expect((await download(FILE_KEY, null)).headers.get('Content-Disposition')).toContain(
++      'filename="notes.txt"'
++    )
++    // widget-images/ is private and customer-written (a presigned PUT, bytes unchecked).
++    for (const key of [
++      'widget-images/2026/10/3f2b8c1e-1a2b-4c3d-9e8f-0123456789ab-shot.png',
++      'attachments/2026/10/3f2b8c1e-1a2b-4c3d-9e8f-0123456789ab-report.pdf',
++    ]) {
++      const res = await download(key, 'Invoice.hta')
++      const disposition = res.headers.get('Content-Disposition')!
++      expect(disposition, key).toMatch(/filename="Invoice\.(png|pdf)"/)
++      expect(disposition, key).not.toMatch(/hta/i)
++    }
++  })
++})
++
++describe('GET /api/storage/files/… for a PDF, through the proxy', () => {
++  it('is a sandboxed download, from the proxy and from its cache; another prefix stays inline', async () => {
++    const pdfKey = 'files/2026/10/7a1c2d3e-1a2b-4c3d-9e8f-0123456789ab-report.pdf'
++    getS3Object.mockResolvedValueOnce({
++      body: new Blob([new TextEncoder().encode('%PDF-1.7\n')]).stream(),
++      contentType: 'application/pdf',
++      contentLength: 9,
++    })
++    for (const round of ['first', 'cached']) {
++      const res = await get(`/api/storage/${pdfKey}?read=ok&exp=${exp()}`)
++      expect(res.status, round).toBe(200)
++      expect(res.headers.get('Content-Disposition'), round).toBe(
++        'attachment; filename="report.pdf"'
++      )
++      expect(res.headers.get('Content-Security-Policy'), round).toBe("sandbox; default-src 'none'")
++      expect(res.headers.get('X-Content-Type-Options'), round).toBe('nosniff')
++    }
++    expect(getS3Object).toHaveBeenCalledTimes(1)
++
++    getS3Object.mockResolvedValueOnce({
++      body: new Blob([new TextEncoder().encode('%PDF-1.7\n')]).stream(),
++      contentType: 'application/pdf',
++      contentLength: 9,
++    })
++    const elsewhere = await get(
++      '/api/storage/chat-files/2026/10/7a1c2d3e-1a2b-4c3d-9e8f-0123456789ab-other.pdf?read=ok'
++    )
++    expect(elsewhere.status).toBe(200)
++    expect(elsewhere.headers.get('Content-Disposition')).toBeNull()
++  })
++})
+diff --git a/apps/web/src/routes/api/storage/__tests__/storage-download.test.ts b/apps/web/src/routes/api/storage/__tests__/storage-download.test.ts
+index efa51926d28ea1270cf02e00db8246006d37c1fd..11703b4ef8e5f263d520a7354d24f6e22346ddf4 100644
+--- a/apps/web/src/routes/api/storage/__tests__/storage-download.test.ts
++++ b/apps/web/src/routes/api/storage/__tests__/storage-download.test.ts
+@@ -68,17 +68,17 @@ describe('download mode on the proxy path', () => {
+   })
+ 
+   it('drops path separators, bidirectional and invisible characters, and caps the length', async () => {
+-    const spoof = encodeURIComponent('..\\docs/Invoice‮xcod​.docm')
++    const spoof = encodeURIComponent('..\\docs/Invoice‮xcod​.pdf')
+     const res = await get(`/api/storage/${KEY}?read=ok&proxy=1&download=1&filename=${spoof}`)
+     expect(res.headers.get('content-disposition')).toBe(
+-      `attachment; filename="..docsInvoicexcod.docm"; filename*=UTF-8''..docsInvoicexcod.docm`
++      `attachment; filename="..docsInvoicexcod.pdf"; filename*=UTF-8''..docsInvoicexcod.pdf`
+     )
+ 
+-    const long = encodeURIComponent('n'.repeat(400) + '.xlsx')
++    const long = encodeURIComponent('n'.repeat(400) + '.pdf')
+     const capped = await get(`/api/storage/${KEY}?read=ok&proxy=1&download=1&filename=${long}`)
+     const ascii = /filename="([^"]*)"/.exec(capped.headers.get('content-disposition')!)![1]!
+     expect(ascii).toHaveLength(255)
+-    expect(ascii.endsWith('.xlsx')).toBe(true)
++    expect(ascii.endsWith('.pdf')).toBe(true)
+   })
+ 
+   it('falls back to the key name when the name asked for has nothing left', async () => {
+diff --git a/apps/web/src/routes/api/upload/__tests__/file-policy.test.ts b/apps/web/src/routes/api/upload/__tests__/file-policy.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d0ab57a4512a69fb8906cc5f6ad5dfb75724045f
+--- /dev/null
++++ b/apps/web/src/routes/api/upload/__tests__/file-policy.test.ts
+@@ -0,0 +1,72 @@
++/**
++ * POST /api/upload/file: the team path is unrestricted. A team member still
++ * stores HTML and an executable, because the customer upload policy is chosen
++ * by the customer-facing routes and not by the file type alone.
++ */
++import { beforeEach, describe, expect, it, vi } from 'vitest'
++
++const stored: Array<Record<string, unknown>> = []
++vi.mock('@/lib/server/auth', () => ({ auth: { api: { getSession: vi.fn() } } }))
++vi.mock('@/lib/server/db', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@/lib/server/db')>()),
++  db: {
++    query: { principal: { findFirst: vi.fn() } },
++    insert: () => ({
++      values: (value: Record<string, unknown>) => ({
++        returning: async () => {
++          stored.push(value)
++          return [{ id: 'file_01kexample', ...value }]
++        },
++      }),
++    }),
++  },
++  eq: vi.fn(),
++}))
++vi.mock('@/lib/server/storage/s3', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@/lib/server/storage/s3')>()),
++  isS3Usable: () => true,
++  uploadObject: vi.fn(async (key: string) => `/api/storage/${key}`),
++  getPublicUrlOrNull: (key: string | null | undefined) => (key ? `/api/storage/${key}` : null),
++}))
++vi.mock('@/lib/server/storage/asset-url', () => ({ toUserContentUrl: (url: string) => url }))
++vi.mock('@/lib/server/jobs/job-queue', () => ({
++  enqueueJob: vi.fn(async () => ({ inserted: true, jobId: 'job_x' })),
++}))
++
++import { auth } from '@/lib/server/auth'
++import { db } from '@/lib/server/db'
++import { mockSession, mockPrincipal } from '../../__tests__/upload-fixtures'
++import { handleAgentFileUpload } from '../file'
++
++const text = (value: string) => new TextEncoder().encode(value)
++const exe = () => new Uint8Array([0x4d, 0x5a, 0x90, 0, 3, 0, 0, 0, 4])
++const html = () => text('<!doctype html><html><body>hello</body></html>')
++
++function upload(bytes: Uint8Array<ArrayBuffer>, name: string) {
++  return handleAgentFileUpload({
++    request: new Request(`http://localhost/api/upload/file?name=${encodeURIComponent(name)}`, {
++      method: 'POST',
++      body: new Blob([bytes]),
++    }),
++  })
++}
++
++describe('POST /api/upload/file: a team member', () => {
++  beforeEach(() => {
++    stored.length = 0
++    vi.mocked(auth.api.getSession).mockResolvedValue({
++      ...mockSession(),
++      session: { ...mockSession().session, scope: 'dashboard' },
++    } as never)
++    vi.mocked(db.query.principal.findFirst).mockResolvedValue(mockPrincipal({ role: 'admin' }))
++  })
++
++  it('still stores HTML and an executable', async () => {
++    expect((await upload(html(), 'page.html')).status).toBe(201)
++    expect((await upload(exe(), 'tool.exe')).status).toBe(201)
++    expect(stored.map((row) => [row.contentType, row.source])).toEqual([
++      ['text/html', 'agent'],
++      ['application/x-msdownload', 'agent'],
++    ])
++  })
++})
+diff --git a/apps/web/src/routes/api/widget/__tests__/files-policy.test.ts b/apps/web/src/routes/api/widget/__tests__/files-policy.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..fafe65c84719a5ba61ded656f5e0297fafbbac09
+--- /dev/null
++++ b/apps/web/src/routes/api/widget/__tests__/files-policy.test.ts
+@@ -0,0 +1,230 @@
++/**
++ * POST /api/widget/files through the real upload helper and `storeFile`: an
++ * identified (SSO) visitor is a `user` principal, and still cannot store
++ * active content or an executable. `?policy=media` is the native host's
++ * stricter opt-in (the sixteen native types). Only the session, the quota, the object store and the
++ * `files` insert are stubbed.
++ */
++import { beforeEach, describe, expect, it, vi } from 'vitest'
++import { strToU8, zipSync } from 'fflate'
++
++const stored: Array<Record<string, unknown>> = []
++vi.mock('@/lib/server/db', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@/lib/server/db')>()),
++  db: {
++    insert: () => ({
++      values: (value: Record<string, unknown>) => ({
++        returning: async () => {
++          stored.push(value)
++          return [{ id: 'file_01kexample', ...value }]
++        },
++      }),
++    }),
++  },
++}))
++vi.mock('@/lib/server/storage/s3', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@/lib/server/storage/s3')>()),
++  isS3Usable: () => true,
++  uploadObject: vi.fn(async (key: string) => `/api/storage/${key}`),
++  getPublicUrlOrNull: (key: string | null | undefined) => (key ? `/api/storage/${key}` : null),
++}))
++vi.mock('@/lib/server/storage/asset-url', () => ({ toUserContentUrl: (url: string) => url }))
++vi.mock('@/lib/server/jobs/job-queue', () => ({
++  enqueueJob: vi.fn(async () => ({ inserted: true, jobId: 'job_x' })),
++}))
++
++const getWidgetSession = vi.fn()
++vi.mock('@/lib/server/functions/widget-auth', () => ({
++  getWidgetSession: (...args: unknown[]) => getWidgetSession(...args),
++}))
++vi.mock('@/lib/server/functions/workspace', () => ({
++  getSettings: vi.fn(async () => ({ id: 'settings_1' })),
++}))
++vi.mock('@/lib/server/widget/public-endpoint', () => ({
++  enforceWidgetQuota: vi.fn(async () => null),
++  widgetJsonError: (status: number, code: string, message: string) =>
++    Response.json({ error: { code, message } }, { status }),
++}))
++
++import { handleWidgetFileUpload } from '../files'
++
++const text = (value: string) => new TextEncoder().encode(value)
++const exe = () => new Uint8Array([0x4d, 0x5a, 0x90, 0, 3, 0, 0, 0, 4])
++const png = () => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])
++const webm = () => new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0])
++const pdf = () => text('%PDF-1.7\n' + 'x'.repeat(200))
++const html = () => text('<!doctype html><html><body><script>alert(1)</script></body></html>')
++
++function upload(bytes: Uint8Array<ArrayBuffer>, name: string, policy?: 'media') {
++  const url = new URL('http://localhost/api/widget/files')
++  url.searchParams.set('name', name)
++  if (policy) url.searchParams.set('policy', policy)
++  return handleWidgetFileUpload({
++    request: new Request(url, {
++      method: 'POST',
++      body: new Blob([bytes]),
++      headers: { 'Content-Type': 'application/octet-stream' },
++    }),
++  })
++}
++
++const identified = { principal: { id: 'principal_user1', type: 'user' } }
++const anonymous = { principal: { id: 'principal_anon1', type: 'anonymous' } }
++
++describe('POST /api/widget/files: an identified visitor', () => {
++  beforeEach(() => {
++    stored.length = 0
++    getWidgetSession.mockResolvedValue(identified)
++  })
++
++  it('cannot store an executable', async () => {
++    for (const name of ['setup.exe', 'invoice.pdf']) {
++      const res = await upload(exe(), name)
++      expect(res.status, name).toBe(415)
++      expect(await res.json()).toMatchObject({ reason: 'blocked' })
++    }
++    expect(stored).toHaveLength(0)
++  })
++
++  it('cannot store text/html or SVG', async () => {
++    for (const [bytes, name] of [
++      [html(), 'page.html'],
++      [html(), 'screenshot.png'],
++      [text('<svg xmlns="http://www.w3.org/2000/svg"/>'), 'logo.svg'],
++      [text('<?xml version="1.0"?><a/>'), 'data.xml'],
++    ] as const) {
++      const res = await upload(bytes, name)
++      expect(res.status, name).toBe(415)
++      expect(await res.json()).toMatchObject({ reason: 'blocked' })
++    }
++    expect(stored).toHaveLength(0)
++  })
++
++  it('still stores a PDF and an image without the media policy', async () => {
++    expect((await upload(pdf(), 'report.pdf')).status).toBe(201)
++    expect((await upload(png(), 'shot.png')).status).toBe(201)
++    expect(stored.map((row) => row.contentType)).toEqual(['application/pdf', 'image/png'])
++    expect(stored.every((row) => row.source === 'visitor')).toBe(true)
++  })
++
++  it('refuses HTML bytes named .png under the media policy, and stores real media', async () => {
++    const refused = await upload(html(), 'screenshot.png', 'media')
++    expect(refused.status).toBe(415)
++    expect(await refused.json()).toMatchObject({ reason: 'blocked' })
++    expect(stored).toHaveLength(0)
++
++    expect((await upload(png(), 'screenshot.png', 'media')).status).toBe(201)
++    expect((await upload(webm(), 'recording.webm', 'media')).status).toBe(201)
++    expect(stored.map((row) => row.contentType)).toEqual(['image/png', 'video/webm'])
++  })
++
++  it('stores each of the nine widened types under the media policy', async () => {
++    const ftyp = (brand: string) =>
++      new Uint8Array([0, 0, 0, 24, ...text(`ftyp${brand}`), 0, 0, 0, 0])
++    const widened: Array<[Uint8Array<ArrayBuffer>, string, string]> = [
++      [ftyp('avif'), 'a.avif', 'image/avif'],
++      [ftyp('heic'), 'a.heic', 'image/heic'],
++      [ftyp('mif1'), 'a.heif', 'image/heic'],
++      [ftyp('M4V '), 'a.m4v', 'video/mp4'],
++      [pdf(), 'report.pdf', 'application/pdf'],
++      [zipSync({ 'log.txt': strToU8('it crashed') }), 'logs.zip', 'application/zip'],
++      [text('{"a":1}'), 'data.json', 'application/json'],
++      [text('a,b\n1,2\n'), 'rows.csv', 'text/csv'],
++      [text('it crashed on save\n'), 'notes.txt', 'text/plain'],
++    ]
++    for (const [bytes, name] of widened) {
++      expect((await upload(bytes, name, 'media')).status, name).toBe(201)
++    }
++    expect(stored.map((row) => row.contentType)).toEqual(widened.map(([, , type]) => type))
++  })
++
++  it('still refuses an executable, HTML and SVG under every widened name, on the media policy', async () => {
++    const svg = text('<svg xmlns="http://www.w3.org/2000/svg"><script>1</script></svg>')
++    for (const name of ['a.txt', 'a.csv', 'a.zip', 'a.pdf', 'a.avif', 'a.m4v']) {
++      for (const bytes of [exe(), html(), svg, text('<script>1</script>')]) {
++        const res = await upload(bytes, name, 'media')
++        expect(res.status, name).toBe(415)
++        expect(await res.json()).toMatchObject({ reason: 'blocked' })
++      }
++    }
++    // JSON is data whatever its strings hold; an executable named .json is still refused.
++    expect((await upload(exe(), 'a.json', 'media')).status).toBe(415)
++    // Text under a format name that is not its own is refused as a disguise.
++    expect((await upload(text('hello'), 'shot.png', 'media')).status).toBe(415)
++    expect(stored).toHaveLength(0)
++  })
++
++  it('refuses the critic payloads under the media policy: trailing dots, shortcuts, packages, late markup', async () => {
++    const archive = zipSync({ 'a.txt': strToU8('x') })
++    const payloads: Array<[Uint8Array<ArrayBuffer>, string]> = [
++      [text('x<details open ontoggle=alert(1)>'), 'page.html.'],
++      [text('x<marquee onstart=alert(1)>'), 'update.hta.'],
++      [text('calc.exe\r\n'), 'run.bat.'],
++      [text('<!doctype html><script>alert(1)</script>%PDF-1.4'), 'r.html.'],
++      [text('[InternetShortcut]\r\nURL=file://x\r\n'), 'invoice.url'],
++      [text('[InternetShortcut]\r\nURL=file://x\r\n%PDF-1.7\r\n'), 'invoice.url'],
++      [text('[Shell]\r\nCommand=2\r\n'), 'x.scf'],
++      [text('[Desktop Entry]\nExec=sh -c id\n'), 'a.desktop'],
++      [archive, 'Setup.msix'],
++      [archive, 'ext.vsix'],
++      [zipSync({ 'run.bat': strToU8('x') }), 'logs.zip'],
++      [text('a'.repeat(70_000) + '<script>1</script>'), 'notes.txt'],
++    ]
++    for (const [bytes, name] of payloads) {
++      const res = await upload(bytes, name, 'media')
++      expect(res.status, name).toBe(415)
++      expect(await res.json()).toMatchObject({ reason: 'blocked' })
++    }
++    // The plain customer upload refuses the names too (not the late markup, which stays inert text).
++    for (const [bytes, name] of payloads.slice(0, 10)) {
++      expect((await upload(bytes, name)).status, `plain ${name}`).toBe(415)
++    }
++    expect(stored).toHaveLength(0)
++  })
++
++  it('stores a HAR with HTML in a response body, and a log with angle brackets', async () => {
++    const body = new TextEncoder().encode(
++      JSON.stringify({
++        log: { entries: [{ response: { content: { text: new TextDecoder().decode(html()) } } }] },
++      })
++    )
++    expect((await upload(body, 'trace.har', 'media')).status).toBe(201)
++    expect((await upload(body, 'trace.json', 'media')).status).toBe(201)
++    const log = text('ERROR ClassCastException: List<String> cannot be cast\nif a<b then retry\n')
++    expect((await upload(log, 'app.log', 'media')).status).toBe(201)
++    expect(stored.map((row) => row.contentType)).toEqual([
++      'application/json',
++      'application/json',
++      'text/plain',
++    ])
++    // x.txt that opens with a tag, or has a script after 70 KB, and x.csv with an iframe, are pages.
++    for (const [bytes, name] of [
++      [text('<html>\nhello\n'), 'x.txt'],
++      [text('a'.repeat(70_000) + '<script>1</script>'), 'x.txt'],
++      [text('a,b\n<iframe src="x">,c\n'), 'x.csv'],
++    ] as const) {
++      expect((await upload(bytes, name, 'media')).status, name).toBe(415)
++    }
++  })
++
++  it('refuses a type outside the native set under the media policy', async () => {
++    for (const [bytes, name] of [
++      [text('# notes\n'), 'notes.md'],
++      [new Uint8Array([0x1f, 0x8b, 8, 0, 0, 0, 0, 0]), 'logs.gz'],
++    ] as const) {
++      const res = await upload(bytes, name, 'media')
++      expect(res.status, name).toBe(415)
++      expect(await res.json()).toMatchObject({ reason: 'blocked' })
++    }
++    expect(stored).toHaveLength(0)
++  })
++})
++
++describe('POST /api/widget/files: an anonymous visitor', () => {
++  it('keeps the same refusals', async () => {
++    getWidgetSession.mockResolvedValue(anonymous)
++    expect((await upload(exe(), 'setup.exe')).status).toBe(415)
++    expect((await upload(html(), 'page.html')).status).toBe(415)
++    expect((await upload(pdf(), 'report.pdf')).status).toBe(201)
++  })
++})
+diff --git a/apps/web/src/routes/api/widget/files.ts b/apps/web/src/routes/api/widget/files.ts
+index 18a77e963225e32c3e6fb64f975593ff7f803222..24d881f7bf7d33a3e47d573ce46096231e1b150c 100644
+--- a/apps/web/src/routes/api/widget/files.ts
++++ b/apps/web/src/routes/api/widget/files.ts
+@@ -7,8 +7,12 @@ import { handleFileUploadRequest } from '@/lib/server/domains/files/files.upload
+ /**
+  * POST /api/widget/files?name=<file name> — a widget visitor attaching a file.
+  *
+- * Any widget session may upload, identified or anonymous. An anonymous
+- * visitor's identity is unverified, so executables and scripts are refused.
++ * Any widget session may upload, identified or anonymous. A customer upload
++ * never stores executables, scripts or active content (HTML, SVG, XML), even
++ * for an identified visitor. `?policy=media` is the native host's stricter
++ * opt-in: only png, jpeg, webp, gif, avif, heic, heif, webm, mp4, quicktime,
++ * m4v, pdf, zip, json, csv and plain text are stored, and text that reads as
++ * markup or wears another format's name is refused.
+  */
+ export async function handleWidgetFileUpload({ request }: { request: Request }): Promise<Response> {
+   const session = await getWidgetSession()
+@@ -29,6 +33,8 @@ export async function handleWidgetFileUpload({ request }: { request: Request }):
+     source: 'visitor',
+     uploadedById: session.principal.id,
+     unverifiedSender: session.principal.type !== 'user',
++    customerSender: true,
++    mediaOnly: new URL(request.url).searchParams.get('policy') === 'media',
+   })
+ }
+ 

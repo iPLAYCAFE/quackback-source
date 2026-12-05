@@ -1,0 +1,141 @@
+diff --git a/apps/web/src/lib/server/domains/settings/cloud/__tests__/powered-by.test.ts b/apps/web/src/lib/server/domains/settings/cloud/__tests__/powered-by.test.ts
+index 03c6e8e42d0d6bab9ff7e92d2ee8f5bdf0a596d0..06f82a8e00fc310e223a70e31e67debc15f393a1 100644
+--- a/apps/web/src/lib/server/domains/settings/cloud/__tests__/powered-by.test.ts
++++ b/apps/web/src/lib/server/domains/settings/cloud/__tests__/powered-by.test.ts
+@@ -1,7 +1,7 @@
+-import { describe, expect, it } from 'vitest'
++import { afterEach, describe, expect, it, vi } from 'vitest'
+ import { DISABLED_CLOUD_CONFIG, type CloudConfig } from '../cloud.types'
+ import { isEntitled } from '../entitlements'
+-import { shouldShowPoweredBy } from '../powered-by'
++import { isBrandingHiddenByEnv, shouldShowPoweredBy } from '../powered-by'
+ 
+ function cloudOn(overrides: Partial<CloudConfig> = {}): CloudConfig {
+   return {
+@@ -13,6 +13,10 @@ function cloudOn(overrides: Partial<CloudConfig> = {}): CloudConfig {
+ }
+ 
+ describe('shouldShowPoweredBy', () => {
++  afterEach(() => {
++    vi.unstubAllEnvs()
++  })
++
+   it('always shows on a self-hosted install, even though isEntitled(hideBranding) is true', () => {
+     expect(isEntitled(DISABLED_CLOUD_CONFIG, 'hideBranding')).toBe(true)
+     expect(shouldShowPoweredBy(DISABLED_CLOUD_CONFIG)).toBe(true)
+@@ -31,4 +35,22 @@ describe('shouldShowPoweredBy', () => {
+   it('hides on cloud only when the overlay is purchased', () => {
+     expect(shouldShowPoweredBy(cloudOn({ entitlements: { hideBranding: true } }))).toBe(false)
+   })
++
++  it('hides when QUACKBACK_HIDE_BRANDING=true even with DISABLED_CLOUD_CONFIG, and restores when unset', () => {
++    expect(isBrandingHiddenByEnv()).toBe(false)
++    expect(shouldShowPoweredBy(DISABLED_CLOUD_CONFIG)).toBe(true)
++
++    vi.stubEnv('QUACKBACK_HIDE_BRANDING', 'true')
++    expect(isBrandingHiddenByEnv()).toBe(true)
++    expect(shouldShowPoweredBy(DISABLED_CLOUD_CONFIG)).toBe(false)
++    expect(shouldShowPoweredBy(cloudOn({ entitlements: {} }))).toBe(false)
++
++    vi.stubEnv('QUACKBACK_HIDE_BRANDING', 'false')
++    expect(isBrandingHiddenByEnv()).toBe(false)
++    expect(shouldShowPoweredBy(DISABLED_CLOUD_CONFIG)).toBe(true)
++
++    vi.unstubAllEnvs()
++    expect(isBrandingHiddenByEnv()).toBe(false)
++    expect(shouldShowPoweredBy(DISABLED_CLOUD_CONFIG)).toBe(true)
++  })
+ })
+diff --git a/apps/web/src/lib/server/domains/settings/cloud/powered-by.ts b/apps/web/src/lib/server/domains/settings/cloud/powered-by.ts
+index 637cd6cf427de8e9511fa76ab40048bab3c1f0ed..77c5078df9ce1fd250bd898cdcb756d41bdf5ff6 100644
+--- a/apps/web/src/lib/server/domains/settings/cloud/powered-by.ts
++++ b/apps/web/src/lib/server/domains/settings/cloud/powered-by.ts
+@@ -1,14 +1,24 @@
+ import type { CloudConfig } from './cloud.types'
+ 
++/**
++ * Whether Quackback branding is disabled via environment configuration
++ * (`QUACKBACK_HIDE_BRANDING=true`).
++ */
++export function isBrandingHiddenByEnv(): boolean {
++  return process.env.QUACKBACK_HIDE_BRANDING === 'true'
++}
++
+ /**
+  * Whether the "Powered by Quackback" badge should render on the portal,
+  * widget, and branded emails.
+  *
+- * Self-hosted (cloud disabled) always shows it. `isEntitled('hideBranding')` is
+- * the wrong check: that function is true when cloud is off, which would hide
+- * the badge on every OSS install.
++ * Self-hosted (cloud disabled) always shows it unless overridden by
++ * `QUACKBACK_HIDE_BRANDING=true`. `isEntitled('hideBranding')` is the wrong
++ * check: that function is true when cloud is off, which would hide the badge on
++ * every OSS install.
+  */
+ export function shouldShowPoweredBy(config: CloudConfig): boolean {
++  if (isBrandingHiddenByEnv()) return false
+   if (!config.enabled) return true
+   return config.entitlements.hideBranding !== true
+ }
+diff --git a/apps/web/src/lib/server/workspaces/__tests__/unavailable-page.test.ts b/apps/web/src/lib/server/workspaces/__tests__/unavailable-page.test.ts
+index 8145a69a97e98cbf42679effba300ab7250003b2..3fffd493e05b40d48fa3b8caf1a52c7a80e88eb0 100644
+--- a/apps/web/src/lib/server/workspaces/__tests__/unavailable-page.test.ts
++++ b/apps/web/src/lib/server/workspaces/__tests__/unavailable-page.test.ts
+@@ -115,4 +115,25 @@ describe('unavailableResponse', () => {
+     )
+     expect(res.headers.get('x-content-type-options')).toBe('nosniff')
+   })
++
++  it('omits the Powered by Quackback footer link when QUACKBACK_HIDE_BRANDING=true and restores when unset', async () => {
++    const defaultHtml = await (
++      await unavailableResponse(browser(), 'paused', { status: 503, host: 't1.example.com' })
++    ).text()
++    expect(defaultHtml).toContain('href="https://quackback.io"')
++    expect(defaultHtml).toContain('Powered by Quackback')
++
++    vi.stubEnv('QUACKBACK_HIDE_BRANDING', 'true')
++    const hiddenHtml = await (
++      await unavailableResponse(browser(), 'paused', { status: 503, host: 't1.example.com' })
++    ).text()
++    expect(hiddenHtml).not.toContain('href="https://quackback.io"')
++    expect(hiddenHtml).not.toContain('Powered by Quackback')
++
++    vi.unstubAllEnvs()
++    const restoredHtml = await (
++      await unavailableResponse(browser(), 'paused', { status: 503, host: 't1.example.com' })
++    ).text()
++    expect(restoredHtml).toContain('href="https://quackback.io"')
++  })
+ })
+diff --git a/apps/web/src/lib/server/workspaces/unavailable-page.ts b/apps/web/src/lib/server/workspaces/unavailable-page.ts
+index bd028238d117f028685f5c5873f5ea22c4f58513..4c148c04e9dc4181bf509856611feb36fb1d8bdc 100644
+--- a/apps/web/src/lib/server/workspaces/unavailable-page.ts
++++ b/apps/web/src/lib/server/workspaces/unavailable-page.ts
+@@ -16,6 +16,7 @@
+  * gets JSON. Anything else gets one line of text, as every refusal did before.
+  */
+ import { createIntl } from 'react-intl'
++import { isBrandingHiddenByEnv } from '@/lib/server/domains/settings/cloud/powered-by'
+ import { htmlLangDir } from '@/lib/shared/document-locale'
+ import { loadMessages, resolveLocale } from '@/lib/shared/i18n'
+ import { QUACKBACK_DUCK_SVG } from './quackback-duck'
+@@ -129,6 +130,9 @@ async function renderPage(
+     ? `<p class="owner">${text(copy.owner)}</p>
+       <a class="btn" href="${escapeHtml(signIn)}">${text(SIGN_IN)}</a>`
+     : ''
++  const poweredBy = isBrandingHiddenByEnv()
++    ? ''
++    : `<a class="by" href="https://quackback.io">${QUACKBACK_DUCK_SVG}${text(POWERED_BY, { brand: 'Quackback' })}</a>`
+   return `<!doctype html>
+ <html lang="${escapeHtml(lang)}" dir="${dir}">
+ <head>
+@@ -156,7 +160,7 @@ p{margin:0;color:var(--muted);overflow-wrap:anywhere}
+   <h1>${text(copy.title)}</h1>
+   <p>${text(copy.body, { host: host || '…' })}</p>
+   ${owner}
+-  <a class="by" href="https://quackback.io">${QUACKBACK_DUCK_SVG}${text(POWERED_BY, { brand: 'Quackback' })}</a>
++  ${poweredBy}
+ </main>
+ </body>
+ </html>`
