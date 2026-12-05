@@ -1,0 +1,155 @@
+diff --git a/apps/web/Dockerfile b/apps/web/Dockerfile
+index 43ccda2d3325175af648afe7cb63120e150cae94..93dc633f2e636063e3475204708ca734da1351bb 100644
+--- a/apps/web/Dockerfile
++++ b/apps/web/Dockerfile
+@@ -126,8 +126,9 @@ COPY --from=builder --chown=quackback:nodejs /tmp/fleet-migrator.mjs ./fleet-mig
+ COPY --from=builder --chown=quackback:nodejs /tmp/support-erase.mjs ./support-erase.mjs
+ COPY --from=builder --chown=quackback:nodejs /app/packages/db/drizzle ./drizzle
+ 
+-# Copy entrypoint script
++# Copy entrypoint script and UpCloud CA PEM reconstructor
+ COPY --chown=quackback:nodejs apps/web/docker-entrypoint.sh ./docker-entrypoint.sh
++COPY --chown=quackback:nodejs apps/web/upcloud-ca.mjs ./upcloud-ca.mjs
+ RUN chmod +x ./docker-entrypoint.sh
+ 
+ # Create writable directories for Bun runtime
+diff --git a/apps/web/docker-entrypoint.sh b/apps/web/docker-entrypoint.sh
+index 59011d8150bf5f1d9fbbf6f9cf66784e57c68d59..4ce9ff432bf8f873b96cccfada797bcdf75e2dc4 100644
+--- a/apps/web/docker-entrypoint.sh
++++ b/apps/web/docker-entrypoint.sh
+@@ -1,6 +1,12 @@
+ #!/bin/sh
+ set -e
+ 
++SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
++if [ -n "$(printf '%s' "${UPCLOUD_CA_PEM:-}" | tr -d '[:space:]')" ]; then
++  bun "$SCRIPT_DIR/upcloud-ca.mjs" /tmp/upcloud-ca.pem
++  export NODE_EXTRA_CA_CERTS=/tmp/upcloud-ca.pem
++fi
++
+ echo "========================================"
+ echo "  Quackback starting..."
+ echo "========================================"
+diff --git a/apps/web/src/lib/server/__tests__/upcloud-ca-entrypoint.test.ts b/apps/web/src/lib/server/__tests__/upcloud-ca-entrypoint.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..94cc5550f30eeaf198417f8d4f26c0f66282676b
+--- /dev/null
++++ b/apps/web/src/lib/server/__tests__/upcloud-ca-entrypoint.test.ts
+@@ -0,0 +1,64 @@
++import { afterEach, describe, expect, it } from 'vitest'
++import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { reconstructPemBlocks, writeUpcloudCaFile } from '../../../../upcloud-ca.mjs'
++
++const SAMPLE_BODY =
++  'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1234567890ABCDEFGHIJ' +
++  'KLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=='
++
++const tempDirs: string[] = []
++
++afterEach(() => {
++  while (tempDirs.length > 0) {
++    rmSync(tempDirs.pop()!, { recursive: true, force: true })
++  }
++})
++
++describe('upcloud-ca entrypoint PEM reconstruction', () => {
++  it('reconstructs 64-column PEM blocks when Bunny MC flattened newlines into spaces', () => {
++    const flattened = `-----BEGIN CERTIFICATE----- ${SAMPLE_BODY.slice(0, 64)} ${SAMPLE_BODY.slice(64)} -----END CERTIFICATE-----`
++    const pem = reconstructPemBlocks(flattened)
++    const lines = pem.trimEnd().split('\n')
++    expect(lines[0]).toBe('-----BEGIN CERTIFICATE-----')
++    expect(lines[lines.length - 1]).toBe('-----END CERTIFICATE-----')
++    expect(lines.slice(1, -1)).toEqual([SAMPLE_BODY.slice(0, 64), SAMPLE_BODY.slice(64)])
++  })
++
++  it('reconstructs multiple concatenated blocks and literal \\n escapes', () => {
++    const raw =
++      `-----BEGIN CERTIFICATE-----\\n${SAMPLE_BODY}\\n-----END CERTIFICATE----- ` +
++      `-----BEGIN CERTIFICATE----- ${SAMPLE_BODY} -----END CERTIFICATE-----`
++    const pem = reconstructPemBlocks(raw)
++    expect(pem.match(/-----BEGIN CERTIFICATE-----/g)).toHaveLength(2)
++    expect(pem.match(/-----END CERTIFICATE-----/g)).toHaveLength(2)
++  })
++
++  it('returns empty for unset or whitespace-only input and does not write a file', () => {
++    const dir = mkdtempSync(join(tmpdir(), 'qb-upcloud-ca-'))
++    tempDirs.push(dir)
++    const target = join(dir, 'upcloud-ca.pem')
++    expect(writeUpcloudCaFile('   \n\t  ', target)).toBe(false)
++    expect(() => readFileSync(target, 'utf8')).toThrow()
++  })
++
++  it('writes reconstructed PEM file when valid', () => {
++    const dir = mkdtempSync(join(tmpdir(), 'qb-upcloud-ca-'))
++    tempDirs.push(dir)
++    const target = join(dir, 'upcloud-ca.pem')
++    const flattened = `-----BEGIN CERTIFICATE----- ${SAMPLE_BODY} -----END CERTIFICATE-----`
++    expect(writeUpcloudCaFile(flattened, target)).toBe(true)
++    const written = readFileSync(target, 'utf8')
++    expect(written).toBe(
++      `-----BEGIN CERTIFICATE-----\n${SAMPLE_BODY.slice(0, 64)}\n${SAMPLE_BODY.slice(64)}\n-----END CERTIFICATE-----\n`
++    )
++  })
++
++  it('rejects non-empty invalid PEM without echoing input value', () => {
++    const secretLike = 'not-a-valid-pem-payload-xyz'
++    expect(() => reconstructPemBlocks(secretLike)).toThrow(
++      'UPCLOUD_CA_PEM is non-empty but contains no valid PEM certificate blocks'
++    )
++  })
++})
+diff --git a/apps/web/upcloud-ca.mjs b/apps/web/upcloud-ca.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e227f3e21a587120fd9e57c2c7a40583f99342d1
+--- /dev/null
++++ b/apps/web/upcloud-ca.mjs
+@@ -0,0 +1,47 @@
++import { writeFileSync } from 'node:fs'
++
++const PEM_BLOCK_RE = /-----BEGIN ([A-Z0-9 ]+)-----([\s\S]*?)-----END \1-----/g
++
++/**
++ * Reconstruct standard 64-column PEM blocks from raw env values.
++ * Handles multiline PEMs, literal `\n` escapes, and space-flattened PEMs
++ * produced when container orchestrators strip newlines into spaces.
++ */
++export function reconstructPemBlocks(raw) {
++  if (typeof raw !== 'string') return ''
++  const normalized = raw.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n').trim()
++  if (!normalized) return ''
++
++  const blocks = []
++  PEM_BLOCK_RE.lastIndex = 0
++  let match
++  while ((match = PEM_BLOCK_RE.exec(normalized)) !== null) {
++    const label = match[1].trim()
++    const body = match[2].replace(/\s+/g, '')
++    if (!body || !/^[A-Za-z0-9+/=]+$/.test(body)) {
++      throw new Error(`Invalid PEM block body for ${label}`)
++    }
++    const lines = body.match(/.{1,64}/g) ?? []
++    blocks.push(`-----BEGIN ${label}-----\n${lines.join('\n')}\n-----END ${label}-----`)
++  }
++
++  if (blocks.length === 0) {
++    throw new Error('UPCLOUD_CA_PEM is non-empty but contains no valid PEM certificate blocks')
++  }
++  return `${blocks.join('\n')}\n`
++}
++
++export function writeUpcloudCaFile(raw, outputPath = '/tmp/upcloud-ca.pem') {
++  const pem = reconstructPemBlocks(raw)
++  if (!pem) return false
++  writeFileSync(outputPath, pem, { encoding: 'utf8', mode: 0o644 })
++  return true
++}
++
++if (import.meta.main) {
++  const outputPath = process.argv[2] || '/tmp/upcloud-ca.pem'
++  const raw = process.env.UPCLOUD_CA_PEM
++  if (raw && raw.trim().length > 0) {
++    writeUpcloudCaFile(raw, outputPath)
++  }
++}
