@@ -18,8 +18,8 @@
   "overlayProfile": "unified36-bunny-native",
   "schemaDigest": "4a41306668b1fe62ec4e3ce567e993b56499d557967d46b504484c13a780978b",
   "ledgerLength": 339,
-  "servedImageDigest": null,
-  "servedAt": "pending rollout (quackback-image-publish.yml)",
+  "servedImageDigest": "sha256:fa197bd33e56cb5049f925d10e81440588a41dc35e06b964b44f6e2501102989",
+  "servedAt": "all six iPLAYCAFE and brand feedback portals on 2026-12-05 (complete by 18:55Z UTC / 2026-12-06 01:55+07): feedback.iplaycafe.dev, fb-gsc.iplaycafe.dev, feedback.rerolla.store, feedback.qcaddy.app, feedback.paikaan.app, feedback.iplaycafe.app",
   "patches": [
     {
       "order": 1,
