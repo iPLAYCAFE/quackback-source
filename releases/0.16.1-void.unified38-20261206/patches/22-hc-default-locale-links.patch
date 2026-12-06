@@ -1,0 +1,236 @@
+diff --git a/apps/web/src/components/help-center/__tests__/help-center-category-grid.test.tsx b/apps/web/src/components/help-center/__tests__/help-center-category-grid.test.tsx
+index 7b4a2d88f..2c0f9bd9e 100644
+--- a/apps/web/src/components/help-center/__tests__/help-center-category-grid.test.tsx
++++ b/apps/web/src/components/help-center/__tests__/help-center-category-grid.test.tsx
+@@ -77,3 +77,12 @@ it('gives text in a known language that language and its direction, whatever the
+   expect(contentLangProps('pt-br')).toEqual({ lang: 'pt-BR', dir: 'ltr' })
+   expect(contentLangProps(undefined)).toEqual({})
+ })
++
++it('uses the configured default locale in collection links instead of hardcoding en', () => {
++  render(
++    <IntlProvider locale="th">
++      <HelpCenterCategoryGrid categories={[category(2)]} locale="th" />
++    </IntlProvider>
++  )
++  expect(screen.getByRole('link')).toHaveAttribute('href', '/hc/th/collections/1-general')
++})
+diff --git a/apps/web/src/components/help-center/__tests__/help-center-popular-articles.test.tsx b/apps/web/src/components/help-center/__tests__/help-center-popular-articles.test.tsx
+new file mode 100644
+index 000000000..b5756b629
+--- /dev/null
++++ b/apps/web/src/components/help-center/__tests__/help-center-popular-articles.test.tsx
+@@ -0,0 +1,48 @@
++// @vitest-environment happy-dom
++import { afterEach, expect, it, vi } from 'vitest'
++import { cleanup, render, screen } from '@testing-library/react'
++import { IntlProvider } from 'react-intl'
++
++vi.mock('@tanstack/react-router', () => ({
++  Link: ({ to, children }: { to: string; children: React.ReactNode }) => (
++    <a href={to}>{children}</a>
++  ),
++  useRouter: () => undefined,
++}))
++
++import { HelpCenterPopularArticles } from '../help-center-popular-articles'
++
++afterEach(cleanup)
++
++const article = {
++  id: 'kb_article_1',
++  urlId: 1,
++  slug: 'about-goodspeed-computer',
++  title: 'เกี่ยวกับ Goodspeed Computer',
++  categorySlug: 'goodspeed-support-guides',
++  categoryName: 'คู่มือการใช้งานและข้อมูลบริการ',
++}
++
++it('uses the configured locale in popular article links instead of hardcoding en', () => {
++  render(
++    <IntlProvider locale="th">
++      <HelpCenterPopularArticles articles={[article]} locale="th" />
++    </IntlProvider>
++  )
++  expect(screen.getByRole('link')).toHaveAttribute(
++    'href',
++    '/hc/th/articles/1-about-goodspeed-computer'
++  )
++})
++
++it('falls back to the default en locale when locale is omitted', () => {
++  render(
++    <IntlProvider locale="en">
++      <HelpCenterPopularArticles articles={[article]} />
++    </IntlProvider>
++  )
++  expect(screen.getByRole('link')).toHaveAttribute(
++    'href',
++    '/hc/en/articles/1-about-goodspeed-computer'
++  )
++})
+diff --git a/apps/web/src/components/help-center/ask-ai.tsx b/apps/web/src/components/help-center/ask-ai.tsx
+index 44a4a2dd1..aeebfb107 100644
+--- a/apps/web/src/components/help-center/ask-ai.tsx
++++ b/apps/web/src/components/help-center/ask-ai.tsx
+@@ -405,6 +405,8 @@ interface AskAiAnswerPanelProps {
+   state: AskAiState
+   onDismiss: () => void
+   onSourceClick: (source: AskAiSourceMeta) => void
++  /** Content locale for inline article citations; omitted = main language. */
++  locale?: string
+ }
+ 
+ /**
+@@ -412,8 +414,9 @@ interface AskAiAnswerPanelProps {
+  * question header with spinner while streaming, dismiss control, the streamed
+  * answer with the shared assistant citation dots, and the source/related list.
+  */
+-export function AskAiAnswerPanel({ state, onDismiss, onSourceClick }: AskAiAnswerPanelProps) {
++export function AskAiAnswerPanel({ state, onDismiss, onSourceClick, locale }: AskAiAnswerPanelProps) {
+   const mainLanguage = useHelpCenterMainLanguage()
++  const citationLocale = locale ?? mainLanguage
+   const intl = useIntl()
+   if (state.status === 'idle') return null
+   const busy = state.status === 'loading' || state.status === 'streaming'
+@@ -456,7 +459,7 @@ export function AskAiAnswerPanel({ state, onDismiss, onSourceClick }: AskAiAnswe
+       {(state.status === 'streaming' || state.status === 'done') && (
+         <AssistantAnswer
+           text={state.answer}
+-          citations={toCitations(state.citedSources, mainLanguage)}
++          citations={toCitations(state.citedSources, citationLocale)}
+           caret={state.status === 'streaming'}
+           onCitationOpen={openCitation}
+         />
+diff --git a/apps/web/src/components/help-center/help-center-popular-articles.tsx b/apps/web/src/components/help-center/help-center-popular-articles.tsx
+index a42e58194..974ec7996 100644
+--- a/apps/web/src/components/help-center/help-center-popular-articles.tsx
++++ b/apps/web/src/components/help-center/help-center-popular-articles.tsx
+@@ -16,12 +16,14 @@ export interface PopularArticle {
+ 
+ interface HelpCenterPopularArticlesProps {
+   articles: PopularArticle[]
++  locale?: string
+ }
+ 
+-export function HelpCenterPopularArticles({ articles }: HelpCenterPopularArticlesProps) {
++export function HelpCenterPopularArticles({ articles, locale }: HelpCenterPopularArticlesProps) {
+   const mainLanguage = useHelpCenterMainLanguage()
+   // The articles are in the main language; the list around them is in the visitor's.
+   const textLang = contentLangProps(mainLanguage)
++  const pageLocale = locale ?? mainLanguage
+   if (articles.length === 0) return null
+ 
+   return (
+@@ -35,7 +37,7 @@ export function HelpCenterPopularArticles({ articles }: HelpCenterPopularArticle
+             key={article.id}
+             to={
+               hcArticlePath({
+-                locale: mainLanguage,
++                locale: pageLocale,
+                 urlId: article.urlId,
+                 slug: article.slug,
+               }) as '/hc'
+diff --git a/apps/web/src/components/help-center/help-center-search.tsx b/apps/web/src/components/help-center/help-center-search.tsx
+index 1d2125a1f..87272be63 100644
+--- a/apps/web/src/components/help-center/help-center-search.tsx
++++ b/apps/web/src/components/help-center/help-center-search.tsx
+@@ -206,6 +206,7 @@ export function HelpCenterHeroSearch({ askAiEnabled = false, locale }: HelpCente
+             state={askAiState}
+             onDismiss={dismissAnswer}
+             onSourceClick={handleSourceClick}
++            locale={locale}
+           />
+         </div>
+       )}
+diff --git a/apps/web/src/components/widget/widget-help.tsx b/apps/web/src/components/widget/widget-help.tsx
+index a95af8e4f..ef574246b 100644
+--- a/apps/web/src/components/widget/widget-help.tsx
++++ b/apps/web/src/components/widget/widget-help.tsx
+@@ -254,6 +254,7 @@ export function WidgetHelp({
+                 state={askAiState}
+                 onDismiss={dismissAnswer}
+                 onSourceClick={(source) => onArticleSelect?.(source.slug)}
++                locale={intl.locale}
+               />
+             </div>
+           )}
+diff --git a/apps/web/src/lib/shared/__tests__/help-center-url.test.ts b/apps/web/src/lib/shared/__tests__/help-center-url.test.ts
+index 6626884a4..274949238 100644
+--- a/apps/web/src/lib/shared/__tests__/help-center-url.test.ts
++++ b/apps/web/src/lib/shared/__tests__/help-center-url.test.ts
+@@ -80,6 +80,14 @@ describe('localizedHcPath', () => {
+   it('prefixes an article path', () => {
+     expect(localizedHcPath('fr', '/hc/articles/id-slug')).toBe('/hc/fr/articles/id-slug')
+   })
++
++  it('uses an explicit non-English defaultLocale to keep its homepage unprefixed', () => {
++    expect(localizedHcPath('th', '/hc', 'th')).toBe('/hc')
++    expect(localizedHcPath('en', '/hc', 'th')).toBe('/hc/en')
++    expect(localizedHcPath('th', '/hc/collections/guides', 'th')).toBe(
++      '/hc/th/collections/guides'
++    )
++  })
+ })
+ 
+ describe('parseHcLocalePath', () => {
+@@ -123,6 +131,17 @@ describe('parseHcLocalePath', () => {
+       canonicalPath: '/hc/zz/categories/billing',
+     })
+   })
++
++  it('honors an explicit non-English defaultLocale on bare /hc and unprefixed paths', () => {
++    expect(parseHcLocalePath('/hc', ['th', 'en'], 'th')).toEqual({
++      locale: 'th',
++      canonicalPath: '/hc',
++    })
++    expect(parseHcLocalePath('/hc/categories/billing', ['th'], 'th')).toEqual({
++      locale: 'th',
++      canonicalPath: '/hc/categories/billing',
++    })
++  })
+ })
+ 
+ describe('closestOfferedLocale', () => {
+diff --git a/apps/web/src/routes/_portal/hc/index.tsx b/apps/web/src/routes/_portal/hc/index.tsx
+index f69f92f82..a379f3356 100644
+--- a/apps/web/src/routes/_portal/hc/index.tsx
++++ b/apps/web/src/routes/_portal/hc/index.tsx
+@@ -16,6 +16,7 @@ import {
+   listPopularPublicArticlesFn,
+ } from '@/lib/server/functions/help-center'
+ import { HC_LOCALE_COOKIE, resolveHcLandingLocale } from '@/lib/shared/help-center-url'
++import { DEFAULT_LOCALE } from '@/lib/shared/i18n'
+ import type { HelpCenterConfig } from '@/lib/shared/types/settings'
+ import { landingCopy } from '@/components/help-center/help-center-landing-copy'
+ import { useHelpCenterLandingCopy } from '@/components/help-center/use-help-center-landing-copy'
+@@ -121,6 +122,7 @@ function HelpCenterLandingPage() {
+   const { categories, popularArticles, helpCenterConfig } = Route.useLoaderData()
+   const settings = useWorkspaceSettings()
+   const askAiEnabled = !!settings?.featureFlags?.helpCenter
++  const defaultLocale = helpCenterConfig?.locales?.default ?? DEFAULT_LOCALE
+ 
+   const { title, description } = useHelpCenterLandingCopy(helpCenterConfig)
+   const collectionCount = getTopLevelCategories(categories).length
+@@ -128,7 +130,7 @@ function HelpCenterLandingPage() {
+   return (
+     <>
+       <HelpCenterHero variant="home" title={title} description={description}>
+-        <HelpCenterHeroSearch askAiEnabled={askAiEnabled} />
++        <HelpCenterHeroSearch askAiEnabled={askAiEnabled} locale={defaultLocale} />
+       </HelpCenterHero>
+ 
+       <section
+@@ -150,10 +152,10 @@ function HelpCenterLandingPage() {
+             </span>
+           )}
+         </div>
+-        <HelpCenterCategoryGrid categories={categories} />
++        <HelpCenterCategoryGrid categories={categories} locale={defaultLocale} />
+       </section>
+ 
+-      <HelpCenterPopularArticles articles={popularArticles} />
++      <HelpCenterPopularArticles articles={popularArticles} locale={defaultLocale} />
+     </>
+   )
+ }
