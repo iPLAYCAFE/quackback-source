@@ -1,0 +1,247 @@
+diff --git a/apps/web/src/lib/server/policy/authz-matrix/MATRIX.md b/apps/web/src/lib/server/policy/authz-matrix/MATRIX.md
+index 4b8553532..501bb742d 100644
+--- a/apps/web/src/lib/server/policy/authz-matrix/MATRIX.md
++++ b/apps/web/src/lib/server/policy/authz-matrix/MATRIX.md
+@@ -1244,7 +1244,7 @@ Key scopes are enforced: an API key holds exactly its stored scopes (owner permi
+ 
+ ## 4. Entry points without a requireAuth/key gate
+ 
+-279 of 1264 entry points hold no `requireAuth` / `withApiKeyAuth` / `requireTeamAuth` gate.
++280 of 1265 entry points hold no `requireAuth` / `withApiKeyAuth` / `requireTeamAuth` gate.
+ Each is expected to be intentionally public, a pre-auth flow, a signature-verified webhook, or a handler that delegates auth (e.g. the MCP route).
+ **Adding a row here is an access-control change** — confirm the new entry point is meant to be reachable without a gate.
+ 
+@@ -1510,6 +1510,7 @@ Each is expected to be intentionally public, a pre-auth flow, a signature-verifi
+ | `routes/changelog/rss[.]xml.ts`::GET | route |
+ | `routes/e2e.widget.ts`::GET | route |
+ | `routes/hc/sitemap[.]xml.ts`::GET | route |
++| `routes/[_]_ipc-jobs.health.ts`::GET | route |
+ | `routes/oauth/$integration/callback.ts`::GET | route |
+ | `routes/oauth/$integration/callback.ts`::POST | route |
+ | `routes/oauth/$integration/connect.ts`::GET | route |
+diff --git a/apps/web/src/routes/[_]_ipc-jobs.health.ts b/apps/web/src/routes/[_]_ipc-jobs.health.ts
+new file mode 100644
+index 000000000..d4be231ba
+--- /dev/null
++++ b/apps/web/src/routes/[_]_ipc-jobs.health.ts
+@@ -0,0 +1,113 @@
++import { createFileRoute } from '@tanstack/react-router'
++import { db, sql } from '@/lib/server/db'
++
++export const JOB_HEALTH_CACHE_SECONDS = 300
++export const JOB_HEALTH_LOOKBACK_DAYS = 8
++const JOB_HEALTH_CACHE_TTL_MS = JOB_HEALTH_CACHE_SECONDS * 1_000
++
++/** Queues whose last two finished runs in the lookback window both failed. */
++export const JOB_HEALTH_SQL = `
++WITH recent AS (
++  SELECT queue, status,
++         row_number() OVER (PARTITION BY queue ORDER BY finished_at DESC) AS rn
++    FROM job_queue
++   WHERE status IN ('succeeded', 'failed')
++     AND finished_at IS NOT NULL
++     AND finished_at > now() - interval '8 days'
++)
++SELECT queue
++  FROM recent
++ WHERE rn <= 2
++ GROUP BY queue
++HAVING count(*) = 2 AND bool_and(status = 'failed')
++`
++
++export interface JobHealthSummary {
++  ok: boolean
++  failing: number
++  checkedAt: string
++}
++
++interface CacheEntry {
++  summary: JobHealthSummary
++  expiresAt: number
++}
++
++let cachedJobHealth: CacheEntry | null = null
++
++export function resetJobsHealthCache(): void {
++  cachedJobHealth = null
++}
++
++function extractRows(result: unknown): unknown[] {
++  if (Array.isArray(result)) return result
++  if (
++    result &&
++    typeof result === 'object' &&
++    Array.isArray((result as { rows?: unknown[] }).rows)
++  ) {
++    return (result as { rows: unknown[] }).rows
++  }
++  return []
++}
++
++export async function handleJobsHealth(options?: {
++  nowMs?: number
++  queryRows?: () => Promise<unknown>
++}): Promise<Response> {
++  const nowMs = options?.nowMs ?? Date.now()
++  if (cachedJobHealth && nowMs < cachedJobHealth.expiresAt) {
++    return Response.json(cachedJobHealth.summary, {
++      status: 200,
++      headers: { 'Cache-Control': `public, max-age=${JOB_HEALTH_CACHE_SECONDS}` },
++    })
++  }
++
++  try {
++    const raw = options?.queryRows
++      ? await options.queryRows()
++      : await db.execute(sql`
++WITH recent AS (
++  SELECT queue, status,
++         row_number() OVER (PARTITION BY queue ORDER BY finished_at DESC) AS rn
++    FROM job_queue
++   WHERE status IN ('succeeded', 'failed')
++     AND finished_at IS NOT NULL
++     AND finished_at > now() - interval '8 days'
++)
++SELECT queue
++  FROM recent
++ WHERE rn <= 2
++ GROUP BY queue
++HAVING count(*) = 2 AND bool_and(status = 'failed')
++`)
++    const rows = extractRows(raw)
++    const failing = rows.length
++    const summary: JobHealthSummary = {
++      ok: failing === 0,
++      failing,
++      checkedAt: new Date(nowMs).toISOString(),
++    }
++    cachedJobHealth = {
++      summary,
++      expiresAt: nowMs + JOB_HEALTH_CACHE_TTL_MS,
++    }
++    return Response.json(summary, {
++      status: 200,
++      headers: { 'Cache-Control': `public, max-age=${JOB_HEALTH_CACHE_SECONDS}` },
++    })
++  } catch {
++    return Response.json(
++      { ok: null, error: 'job_health_query_failed' },
++      { status: 503, headers: { 'Cache-Control': 'no-store' } }
++    )
++  }
++}
++
++export const Route = createFileRoute('/__ipc-jobs/health')({
++  server: {
++    handlers: {
++      GET: () => handleJobsHealth(),
++    },
++  },
++})
+diff --git a/apps/web/src/routes/__tests__/ipc-jobs-health.test.ts b/apps/web/src/routes/__tests__/ipc-jobs-health.test.ts
+new file mode 100644
+index 000000000..31a491fb4
+--- /dev/null
++++ b/apps/web/src/routes/__tests__/ipc-jobs-health.test.ts
+@@ -0,0 +1,101 @@
++import { beforeEach, describe, expect, it, vi } from 'vitest'
++
++const execute = vi.fn()
++vi.mock('@/lib/server/db', () => ({
++  db: { execute: (...args: unknown[]) => execute(...args) },
++  sql: (strings: TemplateStringsArray) => strings.join(''),
++}))
++
++import {
++  JOB_HEALTH_CACHE_SECONDS,
++  JOB_HEALTH_SQL,
++  handleJobsHealth,
++  resetJobsHealthCache,
++} from '../[_]_ipc-jobs.health'
++
++beforeEach(() => {
++  vi.clearAllMocks()
++  resetJobsHealthCache()
++})
++
++describe('GET /__ipc-jobs/health', () => {
++  it('queries job_queue with the 8-day last-2-failed read-only SQL and omits queue names', async () => {
++    expect(JOB_HEALTH_SQL).toMatch(
++      /row_number\(\) OVER \(PARTITION BY queue ORDER BY finished_at DESC\)/
++    )
++    expect(JOB_HEALTH_SQL).toMatch(/HAVING count\(\*\) = 2 AND bool_and\(status = 'failed'\)/)
++    expect(JOB_HEALTH_SQL).toMatch(/interval '8 days'/)
++    expect(JOB_HEALTH_SQL).not.toMatch(/last_error|payload/)
++
++    execute.mockResolvedValueOnce([{ queue: 'page-view-partitions' }])
++    const nowMs = Date.parse('2026-12-05T00:00:00.000Z')
++    const res = await handleJobsHealth({ nowMs })
++
++    expect(res.status).toBe(200)
++    expect(res.headers.get('cache-control')).toBe(`public, max-age=${JOB_HEALTH_CACHE_SECONDS}`)
++    const text = await res.text()
++    expect(text).not.toContain('page-view-partitions')
++    expect(JSON.parse(text)).toEqual({
++      ok: false,
++      failing: 1,
++      checkedAt: '2026-12-05T00:00:00.000Z',
++    })
++  })
++
++  it('returns ok=true, failing=0 when no queue has 2 consecutive failures', async () => {
++    execute.mockResolvedValueOnce([])
++    const nowMs = Date.parse('2026-12-05T00:00:00.000Z')
++    const res = await handleJobsHealth({ nowMs })
++
++    expect(res.status).toBe(200)
++    await expect(res.json()).resolves.toEqual({
++      ok: true,
++      failing: 0,
++      checkedAt: '2026-12-05T00:00:00.000Z',
++    })
++  })
++
++  it('caches the summary in-process for 300 seconds and refreshes after TTL expires', async () => {
++    execute.mockResolvedValueOnce([]).mockResolvedValueOnce([{ queue: 'q1' }])
++    const t0 = Date.parse('2026-12-05T00:00:00.000Z')
++
++    const first = await handleJobsHealth({ nowMs: t0 })
++    expect(first.status).toBe(200)
++    expect(execute).toHaveBeenCalledTimes(1)
++
++    const second = await handleJobsHealth({ nowMs: t0 + 299_000 })
++    expect(second.status).toBe(200)
++    await expect(second.json()).resolves.toEqual({
++      ok: true,
++      failing: 0,
++      checkedAt: '2026-12-05T00:00:00.000Z',
++    })
++    expect(execute).toHaveBeenCalledTimes(1)
++
++    const third = await handleJobsHealth({ nowMs: t0 + 300_000 })
++    expect(third.status).toBe(200)
++    await expect(third.json()).resolves.toEqual({
++      ok: false,
++      failing: 1,
++      checkedAt: '2026-12-05T00:05:00.000Z',
++    })
++    expect(execute).toHaveBeenCalledTimes(2)
++  })
++
++  it('returns 503 job_health_query_failed without leaking DB/SQL error strings and does not cache failures', async () => {
++    execute.mockRejectedValueOnce(new Error('connect ECONNREFUSED postgres://secret@upcloud:5432'))
++
++    const res = await handleJobsHealth({ nowMs: Date.parse('2026-12-05T00:00:00.000Z') })
++    expect(res.status).toBe(503)
++    expect(res.headers.get('cache-control')).toBe('no-store')
++    const raw = await res.text()
++    expect(raw).not.toContain('postgres://')
++    expect(raw).not.toContain('upcloud')
++    expect(JSON.parse(raw)).toEqual({ ok: null, error: 'job_health_query_failed' })
++
++    execute.mockResolvedValueOnce([])
++    const retry = await handleJobsHealth({ nowMs: Date.parse('2026-12-05T00:00:05.000Z') })
++    expect(retry.status).toBe(200)
++    expect(execute).toHaveBeenCalledTimes(2)
++  })
++})

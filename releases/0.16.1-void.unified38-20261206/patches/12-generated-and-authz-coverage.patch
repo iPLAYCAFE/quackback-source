@@ -1,0 +1,412 @@
+diff --git a/apps/web/src/lib/server/policy/authz-matrix/MATRIX.md b/apps/web/src/lib/server/policy/authz-matrix/MATRIX.md
+index 9f2911ff8..4b8553532 100644
+--- a/apps/web/src/lib/server/policy/authz-matrix/MATRIX.md
++++ b/apps/web/src/lib/server/policy/authz-matrix/MATRIX.md
+@@ -105,7 +105,7 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ 
+ ## 2. Surfaces and their enforced authorization
+ 
+-### Server functions (`requireAuth`) — 846 surfaces
++### Server functions (`requireAuth`) — 847 surfaces
+ 
+ | Surface | Enforces |
+ | --- | --- |
+@@ -386,12 +386,6 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ | `lib/server/functions/conversation-tags.ts`::hardDeleteConversationTagFn | conversation.manage_tags |
+ | `lib/server/functions/conversation-tags.ts`::addConversationTagFn | conversation.set_tags |
+ | `lib/server/functions/conversation-tags.ts`::removeConversationTagFn | conversation.set_tags |
+-| `lib/server/functions/conversation-views.ts`::listConversationViewsFn | conversation.view |
+-| `lib/server/functions/conversation-views.ts`::createConversationViewFn | conversation.manage_views |
+-| `lib/server/functions/conversation-views.ts`::updateConversationViewFn | conversation.manage_views |
+-| `lib/server/functions/conversation-views.ts`::deleteConversationViewFn | conversation.manage_views |
+-| `lib/server/functions/conversation-views.ts`::pinConversationViewFn | conversation.view |
+-| `lib/server/functions/conversation-views.ts`::unpinConversationViewFn | conversation.view |
+ | `lib/server/functions/conversation.ts`::sendConversationMessageFn | END_USER (any authenticated) |
+ | `lib/server/functions/conversation.ts`::listConversationMessagesFn | END_USER (any authenticated) |
+ | `lib/server/functions/conversation.ts`::exportConversationTranscriptFn | conversation.view |
+@@ -434,6 +428,12 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ | `lib/server/functions/conversation.ts`::translateConversationMessagesFn | conversation.view |
+ | `lib/server/functions/conversation.ts`::setInboxTranslationEnabledFn | conversation.manage |
+ | `lib/server/functions/conversation.ts`::dismissInboxTranslationSuggestionFn | conversation.manage |
++| `lib/server/functions/conversation-views.ts`::listConversationViewsFn | conversation.view |
++| `lib/server/functions/conversation-views.ts`::createConversationViewFn | conversation.manage_views |
++| `lib/server/functions/conversation-views.ts`::updateConversationViewFn | conversation.manage_views |
++| `lib/server/functions/conversation-views.ts`::deleteConversationViewFn | conversation.manage_views |
++| `lib/server/functions/conversation-views.ts`::pinConversationViewFn | conversation.view |
++| `lib/server/functions/conversation-views.ts`::unpinConversationViewFn | conversation.view |
+ | `lib/server/functions/customer-context.ts`::fetchCustomerContextFn | integration.view |
+ | `lib/server/functions/data-runs.ts`::listExportRunsFn | settings.manage |
+ | `lib/server/functions/data-runs.ts`::listImportRunsFn | settings.manage |
+@@ -510,15 +510,15 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ | `lib/server/functions/inbox.ts`::fetchInboxCountsFn | DYNAMIC (conversation.view | conversation.view_all | ticket.view | ticket.view_all) |
+ | `lib/server/functions/inbox.ts`::getConversationTicketLinkFn | conversation.view |
+ | `lib/server/functions/integration-destinations.ts`::fetchIntegrationDestinationsFn | integration.manage |
+-| `lib/server/functions/integration-sync.ts`::listIntegrationSyncHistoryFn | integration.view |
+-| `lib/server/functions/integration-sync.ts`::inspectIntegrationSyncFn | integration.view |
+-| `lib/server/functions/integration-sync.ts`::recoverIntegrationSyncFn | integration.manage |
+-| `lib/server/functions/integration-sync.ts`::verifyIntegrationSyncReferenceFn | integration.manage |
+ | `lib/server/functions/integrations.ts`::updateIntegrationFn | integration.manage |
+ | `lib/server/functions/integrations.ts`::deleteIntegrationFn | integration.manage |
+ | `lib/server/functions/integrations.ts`::addNotificationChannelFn | integration.manage |
+ | `lib/server/functions/integrations.ts`::updateNotificationChannelFn | integration.manage |
+ | `lib/server/functions/integrations.ts`::removeNotificationChannelFn | integration.manage |
++| `lib/server/functions/integration-sync.ts`::listIntegrationSyncHistoryFn | integration.view |
++| `lib/server/functions/integration-sync.ts`::inspectIntegrationSyncFn | integration.view |
++| `lib/server/functions/integration-sync.ts`::recoverIntegrationSyncFn | integration.manage |
++| `lib/server/functions/integration-sync.ts`::verifyIntegrationSyncReferenceFn | integration.manage |
+ | `lib/server/functions/language-settings.ts`::getLanguageSettingsFn | settings.manage |
+ | `lib/server/functions/language-settings.ts`::updateLanguageSettingsFn | settings.manage |
+ | `lib/server/functions/language-settings.ts`::previewMainLanguageChangeFn | settings.manage |
+@@ -557,13 +557,11 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ | `lib/server/functions/onboarding.ts`::saveWorkspaceAndGoalFn | ADMIN-ONLY |
+ | `lib/server/functions/onboarding.ts`::ensureOnboardingHomeReadyFn | ADMIN-ONLY |
+ | `lib/server/functions/onboarding.ts`::getInstallChecksFn | settings.manage |
+-| `lib/server/functions/owner-workspaces.ts`::listOwnerWorkspacesFn | settings.manage |
+-| `lib/server/functions/owner-workspaces.ts`::openOwnerWorkspaceFn | settings.manage |
+ | `lib/server/functions/ownership.ts`::getCloudOwnerEmailFn | END_USER (any authenticated) |
+ | `lib/server/functions/ownership.ts`::transferWorkspaceOwnershipFn | END_USER (any authenticated) |
+ | `lib/server/functions/ownership.ts`::leaveCloudWorkspaceFn | END_USER (any authenticated) |
+-| `lib/server/functions/person-language.ts`::getMyLanguageFn | END_USER (any authenticated) |
+-| `lib/server/functions/person-language.ts`::setMyLanguageFn | END_USER (any authenticated) |
++| `lib/server/functions/owner-workspaces.ts`::listOwnerWorkspacesFn | settings.manage |
++| `lib/server/functions/owner-workspaces.ts`::openOwnerWorkspaceFn | settings.manage |
+ | `lib/server/functions/personal-api-keys.ts`::fetchMyApiKeysFn | END_USER (any authenticated) |
+ | `lib/server/functions/personal-api-keys.ts`::fetchMyApiKeysFn | TEAM-ONLY |
+ | `lib/server/functions/personal-api-keys.ts`::createMyApiKeyFn | END_USER (any authenticated) |
+@@ -575,6 +573,8 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ | `lib/server/functions/personal-api-keys.ts`::revokeMyApiKeyFn | END_USER (any authenticated) |
+ | `lib/server/functions/personal-api-keys.ts`::revokeMyApiKeyFn | TEAM-ONLY |
+ | `lib/server/functions/personal-key-policy.ts`::setPersonalKeyPolicyFn | api_key.manage |
++| `lib/server/functions/person-language.ts`::getMyLanguageFn | END_USER (any authenticated) |
++| `lib/server/functions/person-language.ts`::setMyLanguageFn | END_USER (any authenticated) |
+ | `lib/server/functions/plan-limits.ts`::getPlanLimitsFn | member.view |
+ | `lib/server/functions/plan-limits.ts`::setKeptBoardFn | DYNAMIC (billing.manage | settings.manage) |
+ | `lib/server/functions/plan-limits.ts`::setSeatHoldersFn | DYNAMIC (billing.manage | member.manage) |
+@@ -609,16 +609,6 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ | `lib/server/functions/post-status-bulk.ts`::bulkChangePostStatusFn | post.set_status |
+ | `lib/server/functions/post-status-hold.ts`::cancelHeldStatusNoticeFn | post.set_status |
+ | `lib/server/functions/post-status-hold.ts`::pauseHeldStatusNoticeFn | post.set_status |
+-| `lib/server/functions/post-tags.ts`::fetchTags | tag.view |
+-| `lib/server/functions/post-tags.ts`::fetchTag | tag.view |
+-| `lib/server/functions/post-tags.ts`::createPostTagFn | tag.manage |
+-| `lib/server/functions/post-tags.ts`::updatePostTagFn | tag.manage |
+-| `lib/server/functions/post-tags.ts`::deletePostTagFn | tag.manage |
+-| `lib/server/functions/post-tags.ts`::backfillAiTagsFn | tag.manage |
+-| `lib/server/functions/post-views.ts`::listPostViewsFn | post.view_private |
+-| `lib/server/functions/post-views.ts`::createPostViewFn | post.edit |
+-| `lib/server/functions/post-views.ts`::deletePostViewFn | post.edit |
+-| `lib/server/functions/post-voters-context.ts`::listPostVotersForVoteManagerFn | post.vote_on_behalf |
+ | `lib/server/functions/posts.ts`::fetchInboxPostsForAdmin | post.view_private |
+ | `lib/server/functions/posts.ts`::fetchInboxFilterCounts | post.view_private |
+ | `lib/server/functions/posts.ts`::fetchPostWithDetails | post.view_private |
+@@ -638,6 +628,16 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ | `lib/server/functions/posts.ts`::proxyVoteFn | post.vote_on_behalf |
+ | `lib/server/functions/posts.ts`::removeVoteFn | post.vote_on_behalf |
+ | `lib/server/functions/posts.ts`::toggleCommentsLockFn | post.edit |
++| `lib/server/functions/post-tags.ts`::fetchTags | tag.view |
++| `lib/server/functions/post-tags.ts`::fetchTag | tag.view |
++| `lib/server/functions/post-tags.ts`::createPostTagFn | tag.manage |
++| `lib/server/functions/post-tags.ts`::updatePostTagFn | tag.manage |
++| `lib/server/functions/post-tags.ts`::deletePostTagFn | tag.manage |
++| `lib/server/functions/post-tags.ts`::backfillAiTagsFn | tag.manage |
++| `lib/server/functions/post-views.ts`::listPostViewsFn | post.view_private |
++| `lib/server/functions/post-views.ts`::createPostViewFn | post.edit |
++| `lib/server/functions/post-views.ts`::deletePostViewFn | post.edit |
++| `lib/server/functions/post-voters-context.ts`::listPostVotersForVoteManagerFn | post.vote_on_behalf |
+ | `lib/server/functions/public-posts.ts`::userEditPostFn | END_USER (any authenticated) |
+ | `lib/server/functions/public-posts.ts`::userDeletePostFn | END_USER (any authenticated) |
+ | `lib/server/functions/public-posts.ts`::toggleVoteFn | END_USER (any authenticated) |
+@@ -740,6 +740,12 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ | `lib/server/functions/status-conversation-links.ts`::setLinkedReplyFn | status_page.publish |
+ | `lib/server/functions/status-conversation-links.ts`::listIncidentLinksFn | status_page.publish |
+ | `lib/server/functions/status-conversation-links.ts`::retryLinkedRepliesFn | status_page.publish |
++| `lib/server/functions/statuses.ts`::fetchStatusesFn | status.view |
++| `lib/server/functions/statuses.ts`::fetchStatusFn | status.view |
++| `lib/server/functions/statuses.ts`::createStatusFn | status.manage |
++| `lib/server/functions/statuses.ts`::updateStatusFn | status.manage |
++| `lib/server/functions/statuses.ts`::deleteStatusFn | status.manage |
++| `lib/server/functions/statuses.ts`::reorderStatusesFn | status.manage |
+ | `lib/server/functions/status-incidents.ts`::listStatusNotPostedFn | status_page.publish |
+ | `lib/server/functions/status-incidents.ts`::countStatusIncidentsBadgeFn | status_page.publish |
+ | `lib/server/functions/status-incidents.ts`::listStatusIncidentHistoryFn | status_page.publish |
+@@ -808,12 +814,6 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ | `lib/server/functions/status.ts`::exportStatusSubscribersAdminFn | status_page.manage |
+ | `lib/server/functions/status.ts`::getStatusSettingsFn | status_page.manage |
+ | `lib/server/functions/status.ts`::updateStatusSettingsFn | status_page.manage |
+-| `lib/server/functions/statuses.ts`::fetchStatusesFn | status.view |
+-| `lib/server/functions/statuses.ts`::fetchStatusFn | status.view |
+-| `lib/server/functions/statuses.ts`::createStatusFn | status.manage |
+-| `lib/server/functions/statuses.ts`::updateStatusFn | status.manage |
+-| `lib/server/functions/statuses.ts`::deleteStatusFn | status.manage |
+-| `lib/server/functions/statuses.ts`::reorderStatusesFn | status.manage |
+ | `lib/server/functions/subscriptions.ts`::fetchSubscriptionStatus | END_USER (any authenticated) |
+ | `lib/server/functions/subscriptions.ts`::subscribeToPostFn | END_USER (any authenticated) |
+ | `lib/server/functions/subscriptions.ts`::unsubscribeFromPostFn | END_USER (any authenticated) |
+@@ -821,12 +821,12 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ | `lib/server/functions/subscriptions.ts`::adminUpdateVoterSubscriptionFn | post.vote_on_behalf |
+ | `lib/server/functions/support-reporting.ts`::supportReportingFn | analytics.view |
+ | `lib/server/functions/support-reporting.ts`::attributeBreakdownFn | analytics.view |
++| `lib/server/functions/teammate-preferences.ts`::getMyLanguagePreferenceFn | END_USER (any authenticated) |
++| `lib/server/functions/teammate-preferences.ts`::setMyLanguagePreferenceFn | END_USER (any authenticated) |
+ | `lib/server/functions/team-people.ts`::searchPeopleToAddFn | member.manage |
+ | `lib/server/functions/team-people.ts`::addTeamMembersFn | member.manage |
+ | `lib/server/functions/team-people.ts`::getTeamSeatsFn | member.view |
+ | `lib/server/functions/team-people.ts`::changeTeamRoleFn | member.manage |
+-| `lib/server/functions/teammate-preferences.ts`::getMyLanguagePreferenceFn | END_USER (any authenticated) |
+-| `lib/server/functions/teammate-preferences.ts`::setMyLanguagePreferenceFn | END_USER (any authenticated) |
+ | `lib/server/functions/teams.ts`::listTeamsFn | member.view |
+ | `lib/server/functions/teams.ts`::listTeamsAdminFn | team.manage |
+ | `lib/server/functions/teams.ts`::listTeamMembersFn | team.manage |
+@@ -837,12 +837,6 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ | `lib/server/functions/teams.ts`::setTeamMembersFn | team.manage |
+ | `lib/server/functions/teams.ts`::assignConversationTeamFn | conversation.assign |
+ | `lib/server/functions/test-customer.ts`::deleteTestConversationsFn | conversation.manage |
+-| `lib/server/functions/ticket-types.ts`::listTicketTypesFn | ticket.manage_types |
+-| `lib/server/functions/ticket-types.ts`::listTicketTypesFn | ticket.view |
+-| `lib/server/functions/ticket-types.ts`::createTicketTypeFn | ticket.manage_types |
+-| `lib/server/functions/ticket-types.ts`::updateTicketTypeFn | ticket.manage_types |
+-| `lib/server/functions/ticket-types.ts`::archiveTicketTypeFn | ticket.manage_types |
+-| `lib/server/functions/ticket-types.ts`::restoreTicketTypeFn | ticket.manage_types |
+ | `lib/server/functions/tickets.ts`::listTicketsFn | ticket.view |
+ | `lib/server/functions/tickets.ts`::getTicketFn | ticket.view |
+ | `lib/server/functions/tickets.ts`::fetchTicketActivityFn | ticket.view |
+@@ -892,6 +886,12 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ | `lib/server/functions/tickets.ts`::createMyTicketFn | END_USER (any authenticated) |
+ | `lib/server/functions/tickets.ts`::watchMyTicketFn | END_USER (any authenticated) |
+ | `lib/server/functions/tickets.ts`::unwatchMyTicketFn | END_USER (any authenticated) |
++| `lib/server/functions/ticket-types.ts`::listTicketTypesFn | ticket.manage_types |
++| `lib/server/functions/ticket-types.ts`::listTicketTypesFn | ticket.view |
++| `lib/server/functions/ticket-types.ts`::createTicketTypeFn | ticket.manage_types |
++| `lib/server/functions/ticket-types.ts`::updateTicketTypeFn | ticket.manage_types |
++| `lib/server/functions/ticket-types.ts`::archiveTicketTypeFn | ticket.manage_types |
++| `lib/server/functions/ticket-types.ts`::restoreTicketTypeFn | ticket.manage_types |
+ | `lib/server/functions/uploads.ts`::getPresignedUploadUrlFn | post.create |
+ | `lib/server/functions/uploads.ts`::getChangelogImageUploadUrlFn | changelog.manage |
+ | `lib/server/functions/uploads.ts`::getPostImageUploadUrlFn | post.create |
+@@ -925,6 +925,7 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ | `lib/server/functions/widget/conversation.ts`::widgetSendConversationTypingFn | END_USER (any authenticated) |
+ | `lib/server/functions/widget/conversation.ts`::widgetSubmitCsatFn | END_USER (any authenticated) |
+ | `lib/server/functions/widget/conversation.ts`::widgetMintConversationStreamTokenFn | END_USER (any authenticated) |
++| `lib/server/functions/widget/native-host.ts`::nativeHostActionFn | END_USER (any authenticated) |
+ | `lib/server/functions/widget/posts.ts`::widgetCreatePublicPostFn | END_USER (any authenticated) |
+ | `lib/server/functions/widget/posts.ts`::widgetToggleVoteFn | END_USER (any authenticated) |
+ | `lib/server/functions/widget/tickets.ts`::widgetGetMyTicketsFn | END_USER (any authenticated) |
+@@ -978,8 +979,8 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ | `routes/api/v1/ai/snippets/index.ts`::GET | SCOPED READ (read:feedback; ai.customer.manage | ai.teammate.manage) |
+ | `routes/api/v1/ai/snippets/index.ts`::POST | DYNAMIC (ai.customer.manage | ai.teammate.manage) |
+ | `routes/api/v1/apps/boards.ts`::GET | post.view_private |
+-| `routes/api/v1/apps/link.ts`::POST | post.vote_on_behalf |
+ | `routes/api/v1/apps/linked.ts`::GET | integration.view |
++| `routes/api/v1/apps/link.ts`::POST | post.vote_on_behalf |
+ | `routes/api/v1/apps/posts.ts`::POST | post.create |
+ | `routes/api/v1/apps/search.ts`::GET | post.view_private |
+ | `routes/api/v1/apps/suggest.ts`::GET | post.view_private |
+@@ -1050,8 +1051,8 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ | `routes/api/v1/posts/$postId.ts`::DELETE | post.delete |
+ | `routes/api/v1/posts/$postId.vote.proxy.ts`::POST | post.vote_on_behalf |
+ | `routes/api/v1/posts/$postId.vote.proxy.ts`::DELETE | post.vote_on_behalf |
+-| `routes/api/v1/posts/$postId.vote.ts`::POST | post.vote_on_behalf |
+ | `routes/api/v1/posts/$postId.voters.ts`::GET | post.view_private |
++| `routes/api/v1/posts/$postId.vote.ts`::POST | post.vote_on_behalf |
+ | `routes/api/v1/posts/bulk-status.ts`::POST | post.set_status |
+ | `routes/api/v1/posts/index.ts`::GET | post.view_private |
+ | `routes/api/v1/posts/index.ts`::POST | post.create |
+@@ -1081,6 +1082,15 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ | `routes/api/v1/settings/receipts.$receiptId.undo.ts`::POST | DYNAMIC (settings.manage | settings.branding | office_hours.manage | changelog.manage) |
+ | `routes/api/v1/status/-downtime-handlers.ts`::listDowntimesHandler | status_page.publish |
+ | `routes/api/v1/status/-downtime-handlers.ts`::downtimeActionHandler | status_page.publish |
++| `routes/api/v1/statuses/$statusId.ts`::GET | status.view |
++| `routes/api/v1/statuses/$statusId.ts`::PATCH | status.manage |
++| `routes/api/v1/statuses/$statusId.ts`::DELETE | status.manage |
++| `routes/api/v1/statuses/index.ts`::GET | status.view |
++| `routes/api/v1/statuses/index.ts`::POST | status.manage |
++| `routes/api/v1/status/incidents/$incidentId.ts`::GET | SCOPED READ (read:feedback; status_page.publish | status_page.manage) |
++| `routes/api/v1/status/incidents/$incidentId.updates.ts`::POST | status_page.publish |
++| `routes/api/v1/status/incidents/index.ts`::GET | SCOPED READ (read:feedback; status_page.publish | status_page.manage) |
++| `routes/api/v1/status/incidents/index.ts`::POST | status_page.publish |
+ | `routes/api/v1/status/-maintenance-window-handlers.ts`::listMaintenanceWindowsHandler | status_page.publish |
+ | `routes/api/v1/status/-maintenance-window-handlers.ts`::createMaintenanceWindowHandler | status_page.publish |
+ | `routes/api/v1/status/-maintenance-window-handlers.ts`::getMaintenanceWindowHandler | status_page.publish |
+@@ -1094,16 +1104,7 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ | `routes/api/v1/status/-service-handlers.ts`::rotateWebhookUrlHandler | status_page.manage |
+ | `routes/api/v1/status/-service-handlers.ts`::importMonitorsHandler | status_page.manage |
+ | `routes/api/v1/status/-service-handlers.ts`::deleteStatusComponentHandler | status_page.manage |
+-| `routes/api/v1/status/incidents/$incidentId.ts`::GET | SCOPED READ (read:feedback; status_page.publish | status_page.manage) |
+-| `routes/api/v1/status/incidents/$incidentId.updates.ts`::POST | status_page.publish |
+-| `routes/api/v1/status/incidents/index.ts`::GET | SCOPED READ (read:feedback; status_page.publish | status_page.manage) |
+-| `routes/api/v1/status/incidents/index.ts`::POST | status_page.publish |
+ | `routes/api/v1/status/summary.ts`::GET | SCOPED READ (read:feedback) |
+-| `routes/api/v1/statuses/$statusId.ts`::GET | status.view |
+-| `routes/api/v1/statuses/$statusId.ts`::PATCH | status.manage |
+-| `routes/api/v1/statuses/$statusId.ts`::DELETE | status.manage |
+-| `routes/api/v1/statuses/index.ts`::GET | status.view |
+-| `routes/api/v1/statuses/index.ts`::POST | status.manage |
+ | `routes/api/v1/suggestions/$suggestionId.accept.ts`::POST | suggestion.manage |
+ | `routes/api/v1/suggestions/$suggestionId.dismiss.ts`::POST | suggestion.manage |
+ | `routes/api/v1/suggestions/$suggestionId.restore.ts`::POST | suggestion.manage |
+@@ -1113,7 +1114,6 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ | `routes/api/v1/tags/$tagId.ts`::DELETE | tag.manage |
+ | `routes/api/v1/tags/index.ts`::GET | tag.view |
+ | `routes/api/v1/tags/index.ts`::POST | tag.manage |
+-| `routes/api/v1/ticket-statuses/index.ts`::GET | ticket.view |
+ | `routes/api/v1/tickets/$ticketId.assign.ts`::POST | ticket.assign |
+ | `routes/api/v1/tickets/$ticketId.messages.ts`::GET | ticket.view |
+ | `routes/api/v1/tickets/$ticketId.note.ts`::POST | ticket.note |
+@@ -1123,6 +1123,7 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ | `routes/api/v1/tickets/$ticketId.ts`::GET | ticket.view |
+ | `routes/api/v1/tickets/index.ts`::GET | ticket.view |
+ | `routes/api/v1/tickets/index.ts`::POST | ticket.create |
++| `routes/api/v1/ticket-statuses/index.ts`::GET | ticket.view |
+ | `routes/api/v1/users/$principalId.ts`::GET | people.view |
+ | `routes/api/v1/users/$principalId.ts`::PATCH | people.manage |
+ | `routes/api/v1/users/$principalId.ts`::DELETE | people.manage |
+@@ -1243,7 +1244,7 @@ Key scopes are enforced: an API key holds exactly its stored scopes (owner permi
+ 
+ ## 4. Entry points without a requireAuth/key gate
+ 
+-278 of 1262 entry points hold no `requireAuth` / `withApiKeyAuth` / `requireTeamAuth` gate.
++279 of 1264 entry points hold no `requireAuth` / `withApiKeyAuth` / `requireTeamAuth` gate.
+ Each is expected to be intentionally public, a pre-auth flow, a signature-verified webhook, or a handler that delegates auth (e.g. the MCP route).
+ **Adding a row here is an access-control change** — confirm the new entry point is meant to be reachable without a gate.
+ 
+@@ -1337,13 +1338,13 @@ Each is expected to be intentionally public, a pre-auth flow, a signature-verifi
+ | `lib/server/functions/public-profile.ts`::getPublicUserProfileFn | server-fn |
+ | `lib/server/functions/read-batch.ts`::readTogetherFn | server-fn |
+ | `lib/server/functions/recovery-codes-consume.ts`::consumeRecoveryCodeFn | server-fn |
+-| `lib/server/functions/settings-utils.ts`::fetchSettingsHeaderLogoData | server-fn |
+-| `lib/server/functions/settings-utils.ts`::fetchSettingsLogoData | server-fn |
+ | `lib/server/functions/settings.ts`::fetchBrandingConfig | server-fn |
+ | `lib/server/functions/settings.ts`::fetchCustomCssFn | server-fn |
+ | `lib/server/functions/settings.ts`::fetchPublicAuthConfig | server-fn |
+ | `lib/server/functions/settings.ts`::fetchPublicPortalConfig | server-fn |
+ | `lib/server/functions/settings.ts`::fetchUserProfile | server-fn |
++| `lib/server/functions/settings-utils.ts`::fetchSettingsHeaderLogoData | server-fn |
++| `lib/server/functions/settings-utils.ts`::fetchSettingsLogoData | server-fn |
+ | `lib/server/functions/status-subscriptions.ts`::confirmStatusSubscriptionFn | server-fn |
+ | `lib/server/functions/status-subscriptions.ts`::previewStatusSubscriptionConfirmFn | server-fn |
+ | `lib/server/functions/status-subscriptions.ts`::requestStatusEmailSubscriptionFn | server-fn |
+@@ -1388,13 +1389,6 @@ Each is expected to be intentionally public, a pre-auth flow, a signature-verifi
+ | `lib/server/functions/widget/posts.ts`::widgetListPublicPostsFn | server-fn |
+ | `lib/server/functions/widget/status.ts`::widgetGetStatusBannerFn | server-fn |
+ | `lib/server/functions/workspace-utils.ts`::requireWorkspaceRole | server-fn |
+-| `routes/_portal.tsx`::setPortalFrameHeaders | server-fn |
+-| `routes/[.]well-known.oauth-authorization-server.api.auth.ts`::GET | route |
+-| `routes/[.]well-known.oauth-authorization-server.ts`::GET | route |
+-| `routes/[.]well-known.oauth-protected-resource.api.mcp.ts`::GET | route |
+-| `routes/[.]well-known.oauth-protected-resource.ts`::GET | route |
+-| `routes/[.]well-known.openid-configuration.api.auth.ts`::GET | route |
+-| `routes/[.]well-known.openid-configuration.ts`::GET | route |
+ | `routes/api/admin/assistant/copilot.ts`::POST | route |
+ | `routes/api/admin/assistant/transform.ts`::POST | route |
+ | `routes/api/auth/$.ts`::GET | route |
+@@ -1448,8 +1442,8 @@ Each is expected to be intentionally public, a pre-auth flow, a signature-verifi
+ | `routes/api/user/profile.ts`::PATCH | route |
+ | `routes/api/v1/admin/usage.ts`::GET | route |
+ | `routes/api/v1/apps/boards.ts`::OPTIONS | route |
+-| `routes/api/v1/apps/link.ts`::OPTIONS | route |
+ | `routes/api/v1/apps/linked.ts`::OPTIONS | route |
++| `routes/api/v1/apps/link.ts`::OPTIONS | route |
+ | `routes/api/v1/apps/posts.ts`::OPTIONS | route |
+ | `routes/api/v1/apps/search.ts`::OPTIONS | route |
+ | `routes/api/v1/apps/suggest.ts`::OPTIONS | route |
+@@ -1493,7 +1487,6 @@ Each is expected to be intentionally public, a pre-auth flow, a signature-verifi
+ | `routes/api/v1/status/services/index.ts`::POST | route |
+ | `routes/api/v1/status/summary[.]json.ts`::GET | route |
+ | `routes/api/v1/users/$principalId.card.ts`::GET | route |
+-| `routes/api/widget-sso.ts`::GET | route |
+ | `routes/api/widget/config[.]json.ts`::GET | route |
+ | `routes/api/widget/device.ts`::POST | route |
+ | `routes/api/widget/files.ts`::POST | route |
+@@ -1505,6 +1498,7 @@ Each is expected to be intentionally public, a pre-auth flow, a signature-verifi
+ | `routes/api/widget/sdk[.]js.ts`::GET | route |
+ | `routes/api/widget/search.ts`::GET | route |
+ | `routes/api/widget/session.ts`::GET | route |
++| `routes/api/widget-sso.ts`::GET | route |
+ | `routes/api/widget/upload.ts`::POST | route |
+ | `routes/apps.tsx`::setIframeHeaders | server-fn |
+ | `routes/auth.provider-link.ts`::GET | route |
+@@ -1521,9 +1515,16 @@ Each is expected to be intentionally public, a pre-auth flow, a signature-verifi
+ | `routes/oauth/$integration/connect.ts`::GET | route |
+ | `routes/oauth/connector.callback.ts`::GET | route |
+ | `routes/oauth/consent_.start.ts`::GET | route |
++| `routes/_portal.tsx`::setPortalFrameHeaders | server-fn |
+ | `routes/robots[.]txt.ts`::GET | route |
+ | `routes/sitemap[.]xml.ts`::GET | route |
+ | `routes/status/feed.ts`::GET | route |
+ | `routes/unsubscribe.tsx`::POST | route |
++| `routes/[.]well-known.oauth-authorization-server.api.auth.ts`::GET | route |
++| `routes/[.]well-known.oauth-authorization-server.ts`::GET | route |
++| `routes/[.]well-known.oauth-protected-resource.api.mcp.ts`::GET | route |
++| `routes/[.]well-known.oauth-protected-resource.ts`::GET | route |
++| `routes/[.]well-known.openid-configuration.api.auth.ts`::GET | route |
++| `routes/[.]well-known.openid-configuration.ts`::GET | route |
+ | `routes/widget.tsx`::getPortalSessionToken | server-fn |
+ | `routes/widget.tsx`::setIframeHeaders | server-fn |
+diff --git a/apps/web/src/lib/server/policy/authz-matrix/__tests__/scan.test.ts b/apps/web/src/lib/server/policy/authz-matrix/__tests__/scan.test.ts
+index dc34dab0a..f5545f426 100644
+--- a/apps/web/src/lib/server/policy/authz-matrix/__tests__/scan.test.ts
++++ b/apps/web/src/lib/server/policy/authz-matrix/__tests__/scan.test.ts
+@@ -302,9 +302,10 @@ describe('scanMcpTools — tool authorization extraction', () => {
+ })
+ 
+ describe('scanAllMcpTools — live tool modules', () => {
+-  it('finds all 69 tools across the tool modules, each with at least one scope', () => {
++  // 70 with the iPLAYCAFE list_suggestions tool (patch 06).
++  it('finds all 70 tools across the tool modules, each with at least one scope', () => {
+     const tools = scanAllMcpTools(SRC_ROOT)
+-    expect(tools).toHaveLength(69)
++    expect(tools).toHaveLength(70)
+     expect(tools.filter((t) => t.scopes.length === 0)).toEqual([])
+   })
+ })
+diff --git a/apps/web/src/lib/server/policy/authz-matrix/__tests__/visibility-guard.test.ts b/apps/web/src/lib/server/policy/authz-matrix/__tests__/visibility-guard.test.ts
+index 7e2533e47..e81c36c1d 100644
+--- a/apps/web/src/lib/server/policy/authz-matrix/__tests__/visibility-guard.test.ts
++++ b/apps/web/src/lib/server/policy/authz-matrix/__tests__/visibility-guard.test.ts
+@@ -93,6 +93,11 @@ const BY_ID_CONVERSATION_READS: Record<string, string> = {
+  * Each says why.
+  */
+ const ALLOWLIST: Record<string, string> = {
++  // iPLAYCAFE overlay: the by-id lookup filters on requesterPrincipalId = the
++  // verified widget principal, customer ticket type and not deleted, before
++  // any thread read or reply, so it is ownership scoped.
++  'lib/server/functions/widget/native-host.ts::nativeHostActionFn::unscopedTicketRead':
++    'native host own-ticket lookup: requester + customer-type + not-deleted scoped',
+   // The loaders themselves.
+   'lib/server/domains/tickets/ticket.service.ts::getTicket::loadTicketOr404':
+     'the unfiltered DTO read for system callers',
+diff --git a/apps/web/src/lib/server/policy/authz-matrix/classifications.ts b/apps/web/src/lib/server/policy/authz-matrix/classifications.ts
+index 87ff59c75..9fac4951a 100644
+--- a/apps/web/src/lib/server/policy/authz-matrix/classifications.ts
++++ b/apps/web/src/lib/server/policy/authz-matrix/classifications.ts
+@@ -611,6 +611,13 @@ export const BARE_GATE_CLASSIFICATIONS: Record<string, Classification> = {
+   'lib/server/functions/tickets.ts::getMyTicketStageLabelsFn': END_USER(
+     'requester reads the workspace stage labels shown on their own tickets (B19 StageTracker)'
+   ),
++  // iPLAYCAFE overlay: the native launcher host's single entry point. It needs a
++  // widget bearer bound to a native host session and a verified user identity,
++  // and every ticket read/reply first resolves the ticket by id AND
++  // requesterPrincipalId = the caller AND customer type (own tickets only).
++  'lib/server/functions/widget/native-host.ts::nativeHostActionFn': END_USER(
++    'native launcher host creates, lists, reads and replies to the verified requester\'s own customer tickets (bound native session; ownership scoped)'
++  ),
+   'lib/server/functions/tickets.ts::getMyTicketsFn': END_USER(
+     'requester lists their own tickets with their public stage (flag-gated; ownership scoped)'
+   ),
+diff --git a/apps/web/src/lib/shared/platform-schema.generated.json b/apps/web/src/lib/shared/platform-schema.generated.json
+index 36f5899b8..ee0815895 100644
+--- a/apps/web/src/lib/shared/platform-schema.generated.json
++++ b/apps/web/src/lib/shared/platform-schema.generated.json
+@@ -175,6 +175,12 @@
+         "kind": "tristate",
+         "group": "advanced",
+         "sensitive": false
++      },
++      {
++        "key": "AI_STRUCTURED_OUTPUT_STREAM",
++        "kind": "tristate",
++        "group": "advanced",
++        "sensitive": false
+       }
+     ]
+   },

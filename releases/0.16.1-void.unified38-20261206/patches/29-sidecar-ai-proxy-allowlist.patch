@@ -1,0 +1,258 @@
+diff --git a/apps/web/src/lib/server/config.ts b/apps/web/src/lib/server/config.ts
+index a8d4f5eed..bd14539b7 100644
+--- a/apps/web/src/lib/server/config.ts
++++ b/apps/web/src/lib/server/config.ts
+@@ -307,6 +307,7 @@ const configSchema = z
+     aiCustomerAgentDefaultHeaders: z.string().optional(),
+     aiCustomerAgentModel: z.string().optional(),
+     aiCustomerAgentReasoningEffort: z.string().optional(),
++    aiTrustedProxyOrigins: z.string().optional(),
+     aiChatModel: z.string().optional(),
+     aiEmbeddingModel: z.string().optional(),
+     aiSummaryModel: z.string().optional(),
+@@ -513,6 +514,7 @@ function buildConfigFromEnv(): unknown {
+     aiCustomerAgentDefaultHeaders: env('AI_CUSTOMER_AGENT_DEFAULT_HEADERS'),
+     aiCustomerAgentModel: env('AI_CUSTOMER_AGENT_MODEL'),
+     aiCustomerAgentReasoningEffort: env('AI_CUSTOMER_AGENT_REASONING_EFFORT'),
++    aiTrustedProxyOrigins: env('AI_TRUSTED_PROXY_ORIGINS'),
+     aiChatModel: env('AI_CHAT_MODEL'),
+     aiEmbeddingModel: env('AI_EMBEDDING_MODEL'),
+     aiSummaryModel: env('AI_SUMMARY_MODEL'),
+@@ -820,6 +822,9 @@ export const config = {
+   get aiCustomerAgentReasoningEffort() {
+     return loadConfig().aiCustomerAgentReasoningEffort
+   },
++  get aiTrustedProxyOrigins() {
++    return loadConfig().aiTrustedProxyOrigins
++  },
+   get aiChatModel() {
+     return loadConfig().aiChatModel
+   },
+diff --git a/apps/web/src/lib/server/domains/ai/__tests__/customer-agent-route.regression.node.ts b/apps/web/src/lib/server/domains/ai/__tests__/customer-agent-route.regression.node.ts
+index bf54d6870..e29ee7529 100644
+--- a/apps/web/src/lib/server/domains/ai/__tests__/customer-agent-route.regression.node.ts
++++ b/apps/web/src/lib/server/domains/ai/__tests__/customer-agent-route.regression.node.ts
+@@ -181,3 +181,90 @@ test('same-origin /__ipc-ai/v1 proxy resolves with empty headers and enforces st
+   assert.equal(seen.length, 1)
+   assert.equal(seen[0].redirect, 'error')
+ })
++
++test('AI_TRUSTED_PROXY_ORIGINS admits explicit https sidecar origins matching /__ipc-ai/v1 and rejects unsafe origins', async () => {
++  const sidecar = {
++    baseUrl: 'https://feedback.iplaycafe.app',
++    aiCustomerAgentBaseUrl: 'https://fb-sidecar.iplaycafe.dev/__ipc-ai/v1',
++    aiCustomerAgentApiKey: 'synthetic-sidecar-hmac',
++    aiCustomerAgentDefaultHeaders: '{}',
++    aiCustomerAgentModel: '@cf/deepseek-ai/deepseek-v4.1-flash-1017',
++    aiCustomerAgentReasoningEffort: 'low',
++    aiTrustedProxyOrigins:
++      'https://fb-sidecar.iplaycafe.dev, https://fb-pkn-sidecar.paikaan.app/',
++  }
++
++  const route = routeModule.resolveCustomerAgentRoute(sidecar)
++  assert.equal(route?.openaiBaseUrl, 'https://fb-sidecar.iplaycafe.dev/__ipc-ai/v1')
++  assert.equal(route?.openaiApiKey, sidecar.aiCustomerAgentApiKey)
++
++  const secondOrigin = routeModule.resolveCustomerAgentRoute({
++    ...sidecar,
++    baseUrl: undefined,
++    aiCustomerAgentBaseUrl: 'https://fb-pkn-sidecar.paikaan.app/__ipc-ai/v1/',
++  })
++  assert.equal(secondOrigin?.openaiBaseUrl, 'https://fb-pkn-sidecar.paikaan.app/__ipc-ai/v1')
++
++  for (const invalid of [
++    { ...sidecar, aiTrustedProxyOrigins: undefined },
++    { ...sidecar, aiTrustedProxyOrigins: '' },
++    { ...sidecar, aiTrustedProxyOrigins: 'https://other-sidecar.iplaycafe.dev' },
++    { ...sidecar, aiTrustedProxyOrigins: 'http://fb-sidecar.iplaycafe.dev' },
++    { ...sidecar, aiTrustedProxyOrigins: 'https://user:pass@fb-sidecar.iplaycafe.dev' },
++    { ...sidecar, aiTrustedProxyOrigins: 'https://fb-sidecar.iplaycafe.dev/subpath' },
++    {
++      ...sidecar,
++      aiTrustedProxyOrigins: 'https://127.0.0.1',
++      aiCustomerAgentBaseUrl: 'https://127.0.0.1/__ipc-ai/v1',
++    },
++    {
++      ...sidecar,
++      aiTrustedProxyOrigins: 'https://[::1]',
++      aiCustomerAgentBaseUrl: 'https://[::1]/__ipc-ai/v1',
++    },
++    {
++      ...sidecar,
++      baseUrl: 'https://127.0.0.1',
++      aiTrustedProxyOrigins: undefined,
++      aiCustomerAgentBaseUrl: 'https://127.0.0.1/__ipc-ai/v1',
++    },
++    {
++      ...sidecar,
++      aiCustomerAgentBaseUrl: 'https://user:pass@fb-sidecar.iplaycafe.dev/__ipc-ai/v1',
++    },
++    {
++      ...sidecar,
++      aiCustomerAgentBaseUrl: 'http://fb-sidecar.iplaycafe.dev/__ipc-ai/v1',
++    },
++    {
++      ...sidecar,
++      aiCustomerAgentBaseUrl: 'https://fb-sidecar.iplaycafe.dev/__ipc-ai/v2',
++    },
++    {
++      ...sidecar,
++      aiCustomerAgentDefaultHeaders: '{"Authorization":"Bearer bad"}',
++    },
++  ]) {
++    assert.equal(routeModule.resolveCustomerAgentRoute(invalid), null)
++  }
++
++  const seen: Request[] = []
++  const transport = routeModule.customerAgentFetch(route!, async (request: Request) => {
++    seen.push(request)
++    return Response.json({ synthetic: true })
++  })
++  await assert.rejects(
++    () =>
++      transport('https://evil.example/__ipc-ai/v1/chat/completions', {
++        method: 'POST',
++        body: JSON.stringify({ model: sidecar.aiCustomerAgentModel }),
++      }),
++    { message: 'Customer agent transport refused' }
++  )
++  await transport(route!.openaiBaseUrl + '/chat/completions', {
++    method: 'POST',
++    body: JSON.stringify({ model: sidecar.aiCustomerAgentModel }),
++  })
++  assert.equal(seen.length, 1)
++  assert.equal(seen[0].redirect, 'error')
++})
+diff --git a/apps/web/src/lib/server/domains/ai/customer-agent-route.ts b/apps/web/src/lib/server/domains/ai/customer-agent-route.ts
+index 8fcdf7706..aeef34fcf 100644
+--- a/apps/web/src/lib/server/domains/ai/customer-agent-route.ts
++++ b/apps/web/src/lib/server/domains/ai/customer-agent-route.ts
+@@ -6,6 +6,7 @@ export interface CustomerAgentConfig {
+   aiCustomerAgentDefaultHeaders?: string
+   aiCustomerAgentModel?: string
+   aiCustomerAgentReasoningEffort?: string
++  aiTrustedProxyOrigins?: string
+ }
+ 
+ export interface CustomerAgentRoute {
+@@ -16,24 +17,57 @@ export interface CustomerAgentRoute {
+   reasoningEffort: 'low' | 'high' | 'max'
+ }
+ 
+-function isSameOriginAiProxyUrl(url: URL, appBaseUrl?: string): boolean {
+-  const trimmed = appBaseUrl?.trim()
+-  if (!trimmed || !/^\/__ipc-ai\/v1\/?$/.test(url.pathname)) return false
+-  try {
+-    const expected = new URL(trimmed)
+-    if (
+-      expected.protocol !== 'https:' ||
+-      expected.username ||
+-      expected.password ||
+-      expected.search ||
+-      expected.hash
+-    ) {
+-      return false
++function isIpLiteralHostname(hostname: string): boolean {
++  const h = hostname.trim()
++  return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(h) || h.startsWith('[') || h.includes(':')
++}
++
++function isValidHttpsOriginUrl(url: URL): boolean {
++  return (
++    url.protocol === 'https:' &&
++    !url.username &&
++    !url.password &&
++    !url.search &&
++    !url.hash &&
++    !isIpLiteralHostname(url.hostname)
++  )
++}
++
++function parseTrustedProxyOrigins(raw?: string): Set<string> {
++  const origins = new Set<string>()
++  if (!raw) return origins
++  for (const part of raw.split(',')) {
++    const trimmed = part.trim()
++    if (!trimmed) continue
++    try {
++      const parsed = new URL(trimmed)
++      if (!isValidHttpsOriginUrl(parsed) || (parsed.pathname !== '/' && parsed.pathname !== '')) {
++        continue
++      }
++      origins.add(parsed.origin)
++    } catch {
++      continue
+     }
+-    return url.origin === expected.origin
+-  } catch {
+-    return false
+   }
++  return origins
++}
++
++function isTrustedAiProxyUrl(url: URL, config: CustomerAgentConfig): boolean {
++  if (!/^\/__ipc-ai\/v1\/?$/.test(url.pathname) || !isValidHttpsOriginUrl(url)) return false
++
++  const trimmedBaseUrl = config.baseUrl?.trim()
++  if (trimmedBaseUrl) {
++    try {
++      const expected = new URL(trimmedBaseUrl)
++      if (isValidHttpsOriginUrl(expected) && url.origin === expected.origin) {
++        return true
++      }
++    } catch {
++      // Ignore malformed BASE_URL and check AI_TRUSTED_PROXY_ORIGINS below.
++    }
++  }
++
++  return parseTrustedProxyOrigins(config.aiTrustedProxyOrigins).has(url.origin)
+ }
+ 
+ export function resolveCustomerAgentRoute(config: CustomerAgentConfig): CustomerAgentRoute | null {
+@@ -49,9 +83,9 @@ export function resolveCustomerAgentRoute(config: CustomerAgentConfig): Customer
+     const url = new URL(baseURL)
+     if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash)
+       return null
+-    const isSameOriginProxy = isSameOriginAiProxyUrl(url, config.baseUrl)
++    const isTrustedProxy = isTrustedAiProxyUrl(url, config)
+     if (!(
+-      isSameOriginProxy ||
++      isTrustedProxy ||
+       (url.origin === 'https://gateway.ai.cloudflare.com' &&
+         /^\/v1\/[a-f0-9]{32}\/[A-Za-z0-9_-]+\/workers-ai\/v1\/?$/.test(url.pathname)) ||
+       (url.origin === 'https://api.cloudflare.com' &&
+@@ -63,7 +97,7 @@ export function resolveCustomerAgentRoute(config: CustomerAgentConfig): Customer
+     const headers: unknown = JSON.parse(rawHeaders)
+     if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return null
+     const seen = new Set<string>()
+-    const allowedHeaders = isSameOriginProxy
++    const allowedHeaders = isTrustedProxy
+       ? ['x-stainless-lang']
+       : ['cf-aig-authorization', 'cf-aig-gateway-id', 'x-stainless-lang']
+     let gatewayId: unknown
+@@ -76,7 +110,7 @@ export function resolveCustomerAgentRoute(config: CustomerAgentConfig): Customer
+       if (key === 'cf-aig-gateway-id') gatewayId = value
+       seen.add(key)
+     }
+-    if (!isSameOriginProxy) {
++    if (!isTrustedProxy) {
+       if (url.origin === 'https://api.cloudflare.com') {
+         if (typeof gatewayId !== 'string' || !/^[A-Za-z0-9_-]+$/.test(gatewayId)) return null
+       } else if (gatewayId !== undefined && gatewayId !== url.pathname.split('/')[3]) return null
+diff --git a/apps/web/src/lib/shared/platform-schema.generated.json b/apps/web/src/lib/shared/platform-schema.generated.json
+index ee0815895..3b65185e9 100644
+--- a/apps/web/src/lib/shared/platform-schema.generated.json
++++ b/apps/web/src/lib/shared/platform-schema.generated.json
+@@ -50,6 +50,12 @@
+         "group": "connection",
+         "sensitive": false
+       },
++      {
++        "key": "AI_TRUSTED_PROXY_ORIGINS",
++        "kind": "text",
++        "group": "connection",
++        "sensitive": false
++      },
+       {
+         "key": "AI_CHAT_MODEL",
+         "kind": "model",
