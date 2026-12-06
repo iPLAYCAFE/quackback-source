@@ -18,8 +18,8 @@
   "overlayProfile": "unified37-bunny-native",
   "schemaDigest": "57dce72ef6731c5eae6eba6a3582e0f6d2f29736f7c96338bc721d3531ffe7a9",
   "ledgerLength": 341,
-  "servedImageDigest": null,
-  "servedAt": null,
+  "servedImageDigest": "sha256:35b87968a08620dd8d9a374ad234e20a6cabe4b8535d6436d69d44347c468303",
+  "servedAt": "fb-dev canary feedback.iplaycafe.dev on 2026-12-06 (05:25Z UTC / 12:25+07)",
   "patches": [
     {
       "order": 1,
