@@ -1,0 +1,30 @@
+diff --git a/apps/web/src/lib/server/policy/authz-matrix/MATRIX.md b/apps/web/src/lib/server/policy/authz-matrix/MATRIX.md
+index 14b304400..23cfe2c34 100644
+--- a/apps/web/src/lib/server/policy/authz-matrix/MATRIX.md
++++ b/apps/web/src/lib/server/policy/authz-matrix/MATRIX.md
+@@ -105,7 +105,7 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ 
+ ## 2. Surfaces and their enforced authorization
+ 
+-### Server functions (`requireAuth`) — 850 surfaces
++### Server functions (`requireAuth`) — 851 surfaces
+ 
+ | Surface | Enforces |
+ | --- | --- |
+@@ -929,6 +929,7 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ | `lib/server/functions/widget/conversation.ts`::widgetSendConversationTypingFn | END_USER (any authenticated) |
+ | `lib/server/functions/widget/conversation.ts`::widgetSubmitCsatFn | END_USER (any authenticated) |
+ | `lib/server/functions/widget/conversation.ts`::widgetMintConversationStreamTokenFn | END_USER (any authenticated) |
++| `lib/server/functions/widget/native-host.ts`::nativeHostActionFn | END_USER (any authenticated) |
+ | `lib/server/functions/widget/posts.ts`::widgetCreatePublicPostFn | END_USER (any authenticated) |
+ | `lib/server/functions/widget/posts.ts`::widgetToggleVoteFn | END_USER (any authenticated) |
+ | `lib/server/functions/widget/tickets.ts`::widgetGetMyTicketsFn | END_USER (any authenticated) |
+@@ -1247,7 +1248,7 @@ Key scopes are enforced: an API key holds exactly its stored scopes (owner permi
+ 
+ ## 4. Entry points without a requireAuth/key gate
+ 
+-278 of 1266 entry points hold no `requireAuth` / `withApiKeyAuth` / `requireTeamAuth` gate.
++279 of 1268 entry points hold no `requireAuth` / `withApiKeyAuth` / `requireTeamAuth` gate.
+ Each is expected to be intentionally public, a pre-auth flow, a signature-verified webhook, or a handler that delegates auth (e.g. the MCP route).
+ **Adding a row here is an access-control change** — confirm the new entry point is meant to be reachable without a gate.
+ 

@@ -1,0 +1,699 @@
+diff --git a/packages/widget/__tests__/capture-hook.test.ts b/packages/widget/__tests__/capture-hook.test.ts
+new file mode 100644
+index 000000000..c286234af
+--- /dev/null
++++ b/packages/widget/__tests__/capture-hook.test.ts
+@@ -0,0 +1,376 @@
++// @vitest-environment jsdom
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { createSDK, type SDK } from '../src/core/sdk'
++import type { CaptureConfig, NativeCaptureRequestEvent } from '../src/types'
++
++const ORIGIN = 'https://feedback.acme.com'
++const activeSdks: SDK[] = []
++
++function makeSDK(): SDK {
++  const sdk = createSDK()
++  activeSdks.push(sdk)
++  return sdk
++}
++
++function panelWindow(): Window | null {
++  const iframe = document.querySelector(
++    'iframe.quackback-widget-iframe'
++  ) as HTMLIFrameElement | null
++  return iframe?.contentWindow ?? null
++}
++
++function stubIframe() {
++  const postMessage = vi.fn()
++  const spy = vi
++    .spyOn(HTMLIFrameElement.prototype, 'contentWindow', 'get')
++    .mockReturnValue({ postMessage } as unknown as Window)
++  return { postMessage, spy }
++}
++
++function fireCaptureRequest(payload: Record<string, unknown> = { contract: 'iplaycafe.feedback/native-2', audience: ORIGIN, hostOrigin: window.location.origin }) {
++  window.dispatchEvent(
++    new MessageEvent('message', {
++      source: panelWindow(),
++      origin: ORIGIN,
++      data: {
++        type: 'quackback:event',
++        name: 'native-capture-request',
++        payload,
++      },
++    })
++  )
++}
++
++function injectedCaptureScripts(): HTMLScriptElement[] {
++  return Array.from(document.querySelectorAll('script')).filter(
++    (s) => !s.src.includes('/api/widget/sdk.js')
++  )
++}
++
++async function flushMicrotasks(): Promise<void> {
++  await Promise.resolve()
++  await Promise.resolve()
++}
++
++describe('widget capture hook', () => {
++  beforeEach(() => {
++    document.body.innerHTML = ''
++    document.head.innerHTML = ''
++    delete (window as { __QUACKBACK_CONFIG__?: unknown }).__QUACKBACK_CONFIG__
++    delete (window as { __QUACKBACK_CAPTURE_MANIFEST__?: unknown }).__QUACKBACK_CAPTURE_MANIFEST__
++    delete (window as { __QUACKBACK_CAPTURE__?: unknown }).__QUACKBACK_CAPTURE__
++    delete (window as { __QUACKBACK_URL__?: unknown }).__QUACKBACK_URL__
++    delete (window as { Quackback?: unknown }).Quackback
++
++    vi.stubGlobal(
++      'matchMedia',
++      vi.fn(() => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
++    )
++    vi.stubGlobal(
++      'fetch',
++      vi.fn(async () => ({ ok: true, json: async () => ({ theme: { lightPrimary: '#112233' } }) }))
++    )
++    vi.stubGlobal(
++      'requestIdleCallback',
++      vi.fn((cb: () => void) => {
++        cb()
++        return 1
++      })
++    )
++    vi.stubGlobal('cancelIdleCallback', vi.fn())
++  })
++
++  afterEach(() => {
++    while (activeSdks.length > 0) {
++      activeSdks.pop()?.dispatch('destroy')
++    }
++    vi.restoreAllMocks()
++    vi.unstubAllGlobals()
++  })
++
++  it('emits native-capture-request with payload and skips script injection when preventDefault() is called', async () => {
++    stubIframe()
++    const sdk = makeSDK()
++    sdk.dispatch('init', { instanceUrl: ORIGIN })
++
++    const events: NativeCaptureRequestEvent[] = []
++    sdk.dispatch('on', 'native-capture-request', (ev: NativeCaptureRequestEvent) => {
++      events.push(ev)
++      expect(ev.defaultPrevented).toBe(false)
++      ev.preventDefault()
++      expect(ev.defaultPrevented).toBe(true)
++    })
++
++    const request = {
++      contract: 'iplaycafe.feedback/native-2',
++      audience: ORIGIN,
++      hostOrigin: window.location.origin,
++    }
++    fireCaptureRequest(request)
++    await flushMicrotasks()
++
++    expect(events).toHaveLength(1)
++    expect(events[0]?.contract).toBe('iplaycafe.feedback/native-2')
++    expect(events[0]?.audience).toBe(ORIGIN)
++    expect(injectedCaptureScripts()).toHaveLength(0)
++
++    sdk.dispatch('destroy')
++  })
++
++  it('emits native-capture-request and skips capture script injection when captureConfig.mode is custom', async () => {
++    stubIframe()
++    const sdk = makeSDK()
++    sdk.dispatch('captureConfig', { mode: 'custom', locale: 'th' } satisfies CaptureConfig)
++    sdk.dispatch('init', { instanceUrl: ORIGIN })
++
++    const listener = vi.fn()
++    sdk.dispatch('on', 'native-capture-request', listener)
++
++    fireCaptureRequest()
++    await flushMicrotasks()
++
++    expect(listener).toHaveBeenCalledTimes(1)
++    expect(injectedCaptureScripts()).toHaveLength(0)
++
++    sdk.dispatch('destroy')
++  })
++
++  it('skips capture script injection when captureConfig.enabled is false', async () => {
++    stubIframe()
++    const sdk = makeSDK()
++    sdk.dispatch('captureConfig', { enabled: false } satisfies CaptureConfig)
++    sdk.dispatch('init', { instanceUrl: ORIGIN })
++
++    fireCaptureRequest()
++    await flushMicrotasks()
++
++    expect(injectedCaptureScripts()).toHaveLength(0)
++    sdk.dispatch('destroy')
++  })
++
++  it('injects fallback capture.js with async, crossOrigin, and nonce from sdk.js script tag, then opens capture', async () => {
++    stubIframe()
++    const sdkScript = document.createElement('script')
++    sdkScript.src = `${ORIGIN}/api/widget/sdk.js`
++    sdkScript.setAttribute('nonce', 'nonce-sdk-123')
++    sdkScript.nonce = 'nonce-sdk-123'
++    document.head.appendChild(sdkScript)
++
++    const bakedServerConfig = { theme: { lightPrimary: '#0ea5e9' } }
++    ;(window as { __QUACKBACK_CONFIG__?: unknown }).__QUACKBACK_CONFIG__ = bakedServerConfig
++
++    const sdk = makeSDK()
++    const captureCfg: CaptureConfig = {
++      mode: 'edge',
++      locale: 'th',
++      themeMode: 'dark',
++      maxRecordSeconds: 90,
++      diagnosticsV3: true,
++    }
++    sdk.dispatch('captureConfig', captureCfg)
++    sdk.dispatch('init', { instanceUrl: ORIGIN })
++
++    const request = {
++      contract: 'iplaycafe.feedback/native-2',
++      audience: ORIGIN,
++      hostOrigin: window.location.origin,
++    }
++    fireCaptureRequest(request)
++
++    const scripts = injectedCaptureScripts()
++    expect(scripts).toHaveLength(1)
++    const injected = scripts[0]!
++    expect(injected.async).toBe(true)
++    expect(injected.crossOrigin).toBe('anonymous')
++    expect(injected.src).toBe(`${ORIGIN}/api/widget/capture.js`)
++    expect(injected.nonce || injected.getAttribute('nonce')).toBe('nonce-sdk-123')
++
++    const openSpy = vi.fn()
++    ;(window as { __QUACKBACK_CAPTURE__?: unknown }).__QUACKBACK_CAPTURE__ = { open: openSpy }
++    injected.dispatchEvent(new Event('load'))
++    await flushMicrotasks()
++
++    expect(openSpy).toHaveBeenCalledTimes(1)
++    expect(openSpy).toHaveBeenCalledWith({
++      sdk,
++      config: { instanceUrl: ORIGIN },
++      serverConfig: bakedServerConfig,
++      captureConfig: captureCfg,
++      request,
++    })
++
++    sdk.dispatch('destroy')
++  })
++
++  it('propagates nonce from document.currentScript when sdk.js tag is absent', async () => {
++    stubIframe()
++    const currentScriptEl = document.createElement('script')
++    currentScriptEl.nonce = 'nonce-current-456'
++    const currentScriptSpy = vi
++      .spyOn(document, 'currentScript', 'get')
++      .mockReturnValue(currentScriptEl)
++
++    const sdk = makeSDK()
++    currentScriptSpy.mockReturnValue(null)
++    sdk.dispatch('init', { instanceUrl: ORIGIN })
++
++    fireCaptureRequest()
++    const scripts = injectedCaptureScripts()
++    expect(scripts).toHaveLength(1)
++    expect(scripts[0]!.nonce || scripts[0]!.getAttribute('nonce')).toBe('nonce-current-456')
++
++    sdk.dispatch('destroy')
++  })
++
++  it('uses __QUACKBACK_CAPTURE_MANIFEST__ url and integrity when provided', async () => {
++    stubIframe()
++    ;(window as { __QUACKBACK_CAPTURE_MANIFEST__?: unknown }).__QUACKBACK_CAPTURE_MANIFEST__ = {
++      url: 'https://cdn.example.com/quackback/capture.v1.js',
++      integrity: 'sha384-abc123',
++    }
++
++    const sdk = makeSDK()
++    sdk.dispatch('init', { instanceUrl: ORIGIN })
++
++    fireCaptureRequest()
++    const scripts = injectedCaptureScripts()
++    expect(scripts).toHaveLength(1)
++    expect(scripts[0]!.src).toBe('https://cdn.example.com/quackback/capture.v1.js')
++    expect(scripts[0]!.integrity).toBe('sha384-abc123')
++    expect(scripts[0]!.crossOrigin).toBe('anonymous')
++
++    sdk.dispatch('destroy')
++  })
++
++  it('invokes __QUACKBACK_CAPTURE__.open directly when already loaded without injecting another script', async () => {
++    stubIframe()
++    const openSpy = vi.fn()
++    ;(window as { __QUACKBACK_CAPTURE__?: unknown }).__QUACKBACK_CAPTURE__ = { open: openSpy }
++
++    const sdk = makeSDK()
++    sdk.dispatch('init', { instanceUrl: ORIGIN })
++
++    fireCaptureRequest({ contract: 'iplaycafe.feedback/native-2' })
++    await flushMicrotasks()
++
++    expect(injectedCaptureScripts()).toHaveLength(0)
++    expect(openSpy).toHaveBeenCalledTimes(1)
++
++    sdk.dispatch('destroy')
++  })
++
++  it('captureSuspend and captureClose forward to __QUACKBACK_CAPTURE__ and cancel pending load tokens', async () => {
++    stubIframe()
++    const sdk = makeSDK()
++    sdk.dispatch('init', { instanceUrl: ORIGIN })
++
++    fireCaptureRequest()
++    const scripts = injectedCaptureScripts()
++    expect(scripts).toHaveLength(1)
++
++    const openSpy = vi.fn()
++    const suspendSpy = vi.fn()
++    const closeSpy = vi.fn()
++
++    // Cancel before the script finishes loading
++    sdk.dispatch('captureSuspend')
++    ;(window as { __QUACKBACK_CAPTURE__?: unknown }).__QUACKBACK_CAPTURE__ = {
++      open: openSpy,
++      suspend: suspendSpy,
++      close: closeSpy,
++    }
++
++    scripts[0]!.dispatchEvent(new Event('load'))
++    await flushMicrotasks()
++    expect(openSpy).not.toHaveBeenCalled()
++
++    // Second request opens now that __QUACKBACK_CAPTURE__ is loaded
++    fireCaptureRequest()
++    await flushMicrotasks()
++    expect(openSpy).toHaveBeenCalledTimes(1)
++
++    sdk.dispatch('captureSuspend')
++    expect(suspendSpy).toHaveBeenCalledTimes(1)
++
++    sdk.dispatch('captureClose')
++    expect(closeSpy).toHaveBeenCalledTimes(1)
++
++    sdk.dispatch('destroy')
++  })
++
++  it('captureClose cancels an in-flight load token before script load completes', async () => {
++    stubIframe()
++    const sdk = makeSDK()
++    sdk.dispatch('init', { instanceUrl: ORIGIN })
++
++    fireCaptureRequest()
++    const scripts = injectedCaptureScripts()
++    expect(scripts).toHaveLength(1)
++
++    const openSpy = vi.fn()
++    sdk.dispatch('captureClose')
++    ;(window as { __QUACKBACK_CAPTURE__?: unknown }).__QUACKBACK_CAPTURE__ = {
++      open: openSpy,
++    }
++
++    scripts[0]!.dispatchEvent(new Event('load'))
++    await flushMicrotasks()
++    expect(openSpy).not.toHaveBeenCalled()
++
++    sdk.dispatch('destroy')
++  })
++
++  it('retries script injection after an error on a previous load attempt', async () => {
++    stubIframe()
++    const sdk = makeSDK()
++    sdk.dispatch('init', { instanceUrl: ORIGIN })
++
++    fireCaptureRequest()
++    const firstScripts = injectedCaptureScripts()
++    expect(firstScripts).toHaveLength(1)
++    firstScripts[0]!.dispatchEvent(new Event('error'))
++    await flushMicrotasks()
++
++    fireCaptureRequest()
++    const secondScripts = injectedCaptureScripts()
++    expect(secondScripts).toHaveLength(1)
++
++    sdk.dispatch('destroy')
++  })
++
++  it('replays queued captureConfig from pre-load browser-queue before init', async () => {
++    vi.resetModules()
++    const dispatched: unknown[][] = []
++    vi.doMock('../src/core/sdk', () => ({
++      createSDK: () => ({
++        dispatch: (...args: unknown[]) => {
++          dispatched.push(args)
++        },
++        isOpen: () => false,
++        getUser: () => null,
++        isIdentified: () => false,
++      }),
++    }))
++
++    const q: IArguments[] = []
++    const queueFn = function (this: void) {
++      // oxlint-disable-next-line prefer-rest-params
++      q.push(arguments)
++    } as ((...args: unknown[]) => unknown) & { q: IArguments[] }
++    queueFn.q = q
++    ;(window as { Quackback?: unknown }).Quackback = queueFn
++    ;(window as { __QUACKBACK_URL__?: string }).__QUACKBACK_URL__ = ORIGIN
++
++    queueFn('captureConfig', { mode: 'edge', locale: 'th', diagnosticsV3: true })
++    queueFn('init', { launcher: false })
++
++    await import('../src/browser-queue')
++
++    expect(dispatched[0]).toEqual([
++      'captureConfig',
++      { mode: 'edge', locale: 'th', diagnosticsV3: true },
++      undefined,
++    ])
++    expect(dispatched[1]).toEqual(['init', { launcher: false, instanceUrl: ORIGIN }, undefined])
++  })
++})
+diff --git a/packages/widget/src/core/sdk.ts b/packages/widget/src/core/sdk.ts
+index 20d9b247a..de372934e 100644
+--- a/packages/widget/src/core/sdk.ts
++++ b/packages/widget/src/core/sdk.ts
+@@ -6,6 +6,8 @@ import type {
+   EventName,
+   EventHandler,
+   EventMap,
++  CaptureConfig,
++  NativeCaptureRequestEvent,
+ } from '../types'
+ import { createEmitter } from './events'
+ import { createBridge, type Bridge } from './postmessage'
+@@ -46,6 +48,31 @@ type Command =
+   | 'on'
+   | 'off'
+   | 'native'
++  | 'captureConfig'
++  | 'captureSuspend'
++  | 'captureClose'
++
++interface CaptureManifest {
++  url?: string
++  integrity?: string
++}
++
++interface CaptureGlobal {
++  open?: (ctx: {
++    sdk: SDK
++    config: InitOptions
++    serverConfig: ServerConfig | null
++    captureConfig: CaptureConfig | null
++    request: unknown
++  }) => void
++  suspend?: () => void
++  close?: () => void
++}
++
++type CaptureWindow = Window & {
++  __QUACKBACK_CAPTURE_MANIFEST__?: CaptureManifest | string
++  __QUACKBACK_CAPTURE__?: CaptureGlobal
++}
+ 
+ export interface SDK {
+   dispatch(command: Command, arg1?: unknown, arg2?: unknown): unknown
+@@ -123,8 +150,111 @@ export function createSDK(): SDK {
+   let hostTracking = true
+   let analyticsConfig: { instanceUrl: string; deviceTracking: boolean } | null = null
+   let pendingDevice: string | null = null
++  let captureConfig: CaptureConfig | null = null
++  let captureLoadToken = 0
++  let captureScriptPromise: Promise<void> | null = null
++  let captureScriptUrl: string | null = null
++  const initialCurrentScript =
++    typeof document !== 'undefined' ? (document.currentScript as HTMLScriptElement | null) : null
++  const initialScriptNonce =
++    initialCurrentScript?.nonce || initialCurrentScript?.getAttribute?.('nonce') || ''
+   const emitter = createEmitter()
+ 
++  function getCaptureGlobal(): CaptureGlobal | undefined {
++    return (window as unknown as CaptureWindow).__QUACKBACK_CAPTURE__
++  }
++
++  function resolveCaptureScriptNonce(): string {
++    const sdkScript = document.querySelector<HTMLScriptElement>(
++      'script[src*="/api/widget/sdk.js"][nonce]'
++    )
++    const fromDom = sdkScript?.nonce || sdkScript?.getAttribute('nonce')
++    if (fromDom) return fromDom
++    const current = document.currentScript as HTMLScriptElement | null
++    return current?.nonce || current?.getAttribute?.('nonce') || initialScriptNonce
++  }
++
++  function resolveCaptureAsset(instanceUrl: string): { url: string; integrity?: string } {
++    const fallbackUrl = `${instanceUrl}/api/widget/capture.js`
++    const rawManifest = (window as unknown as CaptureWindow).__QUACKBACK_CAPTURE_MANIFEST__
++    if (typeof rawManifest === 'string') {
++      return { url: isSafeHttpUrl(rawManifest) ? rawManifest : fallbackUrl }
++    }
++    if (rawManifest && typeof rawManifest === 'object') {
++      const candidateUrl = typeof rawManifest.url === 'string' ? rawManifest.url : fallbackUrl
++      const integrity =
++        typeof rawManifest.integrity === 'string' && rawManifest.integrity
++          ? rawManifest.integrity
++          : undefined
++      return {
++        url: isSafeHttpUrl(candidateUrl) ? candidateUrl : fallbackUrl,
++        integrity,
++      }
++    }
++    return { url: fallbackUrl }
++  }
++
++  function loadCaptureScript(url: string, integrity?: string): Promise<void> {
++    if (captureScriptPromise && captureScriptUrl === url) return captureScriptPromise
++    captureScriptUrl = url
++    const script = document.createElement('script')
++    script.async = true
++    script.crossOrigin = 'anonymous'
++    if (integrity) script.integrity = integrity
++    const nonce = resolveCaptureScriptNonce()
++    if (nonce) script.nonce = nonce
++    script.src = url
++    let resolveLoad!: () => void
++    let rejectLoad!: (err: Error) => void
++    const pending = new Promise<void>((resolve, reject) => {
++      resolveLoad = resolve
++      rejectLoad = reject
++    })
++    captureScriptPromise = pending
++    script.onload = () => resolveLoad()
++    script.onerror = () => {
++      if (captureScriptPromise === pending) {
++        captureScriptPromise = null
++        captureScriptUrl = null
++      }
++      script.remove()
++      rejectLoad(new Error(`Quackback: failed to load capture script ${url}`))
++    }
++    ;(document.head || document.documentElement || document.body).appendChild(script)
++    return pending
++  }
++
++  async function launchEdgeCapture(requestPayload: unknown): Promise<void> {
++    const token = ++captureLoadToken
++    const activeConfig = config
++    if (!activeConfig) return
++    const openExisting = getCaptureGlobal()?.open
++    if (openExisting) {
++      openExisting({
++        sdk: sdkApi,
++        config: activeConfig,
++        serverConfig,
++        captureConfig,
++        request: requestPayload,
++      })
++      return
++    }
++    const { url, integrity } = resolveCaptureAsset(activeConfig.instanceUrl)
++    try {
++      await loadCaptureScript(url, integrity)
++    } catch {
++      return
++    }
++    if (token !== captureLoadToken || config !== activeConfig) return
++    getCaptureGlobal()?.open?.({
++      sdk: sdkApi,
++      config: activeConfig,
++      serverConfig,
++      captureConfig,
++      request: requestPayload,
++    })
++  }
++
+   function sendMobileState(): void {
+     if (ready && bridge) bridge.send('quackback:mobile', !!mobileMql?.matches)
+     sendSafeArea()
+@@ -434,6 +564,32 @@ export function createSDK(): SDK {
+       }
+       case 'quackback:event': {
+         const m = msg as { name?: string; payload?: unknown }
++        if (m.name === 'native-capture-request') {
++          let defaultPrevented = false
++          const basePayload =
++            m.payload && typeof m.payload === 'object'
++              ? (m.payload as Record<string, unknown>)
++              : {}
++          const eventPayload: NativeCaptureRequestEvent = {
++            ...basePayload,
++            get defaultPrevented() {
++              return defaultPrevented
++            },
++            preventDefault() {
++              defaultPrevented = true
++            },
++          }
++          emitter.emit('native-capture-request', eventPayload)
++          if (
++            !defaultPrevented &&
++            captureConfig?.mode !== 'custom' &&
++            captureConfig?.enabled !== false &&
++            config
++          ) {
++            void launchEdgeCapture(m.payload)
++          }
++          break
++        }
+         if (m.name) emitter.emit(m.name as EventName, (m.payload ?? {}) as never)
+         break
+       }
+@@ -892,7 +1048,25 @@ export function createSDK(): SDK {
+         if (typeof a === 'boolean') hostWhatsNew = a
+         applyWhatsNew()
+         return
++      case 'captureConfig':
++        captureConfig =
++          a && typeof a === 'object'
++            ? { ...(captureConfig ?? {}), ...(a as CaptureConfig) }
++            : null
++        return
++      case 'captureSuspend':
++        captureLoadToken++
++        getCaptureGlobal()?.suspend?.()
++        return
++      case 'captureClose':
++        captureLoadToken++
++        getCaptureGlobal()?.close?.()
++        return
+       case 'destroy':
++        captureLoadToken++
++        captureScriptPromise = null
++        captureScriptUrl = null
++        getCaptureGlobal()?.close?.()
+         cancelPanelPreload()
+         releaseViewport(true)
+         returnFocus = null
+@@ -943,10 +1117,12 @@ export function createSDK(): SDK {
+     }
+   }
+ 
+-  return {
++  const sdkApi: SDK = {
+     dispatch,
+     isOpen: () => panelOpen,
+     getUser: () => currentUser,
+     isIdentified: () => currentUser !== null,
+   }
++
++  return sdkApi
+ }
+diff --git a/packages/widget/src/index.ts b/packages/widget/src/index.ts
+index 8bddd1aac..22fc452a5 100644
+--- a/packages/widget/src/index.ts
++++ b/packages/widget/src/index.ts
+@@ -8,6 +8,8 @@ import type {
+   EventMap,
+   EventHandler,
+   Unsubscribe,
++  CaptureConfig,
++  NativeCaptureRequestEvent,
+ } from './types'
+ 
+ import { SDK_VERSION } from './version'
+@@ -22,6 +24,8 @@ export type {
+   EventMap,
+   EventHandler,
+   Unsubscribe,
++  CaptureConfig,
++  NativeCaptureRequestEvent,
+ }
+ 
+ const sdk = createSDK()
+@@ -85,6 +89,15 @@ export const Quackback = {
+   tracking(enabled: boolean): void {
+     sdk.dispatch('tracking', enabled)
+   },
++  captureConfig(options: CaptureConfig): void {
++    sdk.dispatch('captureConfig', options)
++  },
++  captureSuspend(): void {
++    sdk.dispatch('captureSuspend')
++  },
++  captureClose(): void {
++    sdk.dispatch('captureClose')
++  },
+   destroy(): void {
+     sdk.dispatch('destroy')
+   },
+diff --git a/packages/widget/src/react/index.ts b/packages/widget/src/react/index.ts
+index 52fbb117a..fb185ad06 100644
+--- a/packages/widget/src/react/index.ts
++++ b/packages/widget/src/react/index.ts
+@@ -14,4 +14,6 @@ export type {
+   EventMap,
+   EventHandler,
+   Unsubscribe,
++  CaptureConfig,
++  NativeCaptureRequestEvent,
+ } from '../types'
+diff --git a/packages/widget/src/types.ts b/packages/widget/src/types.ts
+index cde7e0674..1298d65a3 100644
+--- a/packages/widget/src/types.ts
++++ b/packages/widget/src/types.ts
+@@ -228,6 +228,33 @@ export interface EventMap {
+    *  anonymous access off, e.g. starting a conversation). Hosts that own the
+    *  visitor's sign-in can open it; the widget shows a sign-in prompt either way. */
+   'auth-required': { reason: 'conversation' }
++  /** The widget iframe asked the host page to open native evidence capture. */
++  'native-capture-request': NativeCaptureRequestEvent
++}
++
++export interface CaptureConfig {
++  enabled?: boolean
++  mode?: 'edge' | 'custom'
++  locale?: string
++  themeMode?: 'light' | 'dark' | 'system' | 'user'
++  consentHook?: unknown
++  transportHook?: unknown
++  diagnosticsCollector?: unknown
++  captureScreenHook?: unknown
++  onBeforeCapture?: unknown
++  onAfterClose?: unknown
++  maxRecordSeconds?: number
++  diagnosticsV3?: boolean
++  microphoneAllowed?: unknown
++}
++
++export interface NativeCaptureRequestEvent {
++  contract?: string
++  audience?: string
++  hostOrigin?: string
++  readonly defaultPrevented: boolean
++  preventDefault(): void
++  [key: string]: unknown
+ }
+ 
+ export type EventName = keyof EventMap
