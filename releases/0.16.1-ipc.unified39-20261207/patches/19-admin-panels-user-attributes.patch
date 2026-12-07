@@ -1,0 +1,627 @@
+diff --git a/apps/web/src/components/admin/feedback/__tests__/customer-context-panel.test.tsx b/apps/web/src/components/admin/feedback/__tests__/customer-context-panel.test.tsx
+new file mode 100644
+index 000000000..977c7c9cf
+--- /dev/null
++++ b/apps/web/src/components/admin/feedback/__tests__/customer-context-panel.test.tsx
+@@ -0,0 +1,116 @@
++// @vitest-environment happy-dom
++/**
++ * <CustomerContextPanel> in the admin post view: the author's custom
++ * attributes (values from user.metadata) show above the CRM enrichment cards
++ * with people.view; user_attribute.view adds the Settings → People labels.
++ */
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { cleanup, render, screen } from '@testing-library/react'
++import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
++
++afterEach(cleanup)
++
++vi.mock('@/lib/server/functions/admin', () => ({
++  getPortalUserFn: vi.fn().mockResolvedValue(null),
++  listUserAttributesFn: vi.fn().mockResolvedValue([]),
++}))
++vi.mock('@/lib/server/functions/customer-context', () => ({
++  getCustomerContextFn: vi.fn().mockResolvedValue([]),
++}))
++vi.mock('@/lib/client/queries/customer-context', () => ({
++  customerContextQuery: (email: string) => ({
++    queryKey: ['customer-context', email],
++    queryFn: async () => [],
++  }),
++}))
++
++const routeContextState: { principal: undefined; permissions: string[] | undefined } = {
++  principal: undefined,
++  permissions: undefined,
++}
++vi.mock('@tanstack/react-router', () => ({
++  useRouteContext: (opts?: { select?: (context: typeof routeContextState) => unknown }) =>
++    opts?.select ? opts.select(routeContextState) : routeContextState,
++}))
++
++import { getPortalUserFn, listUserAttributesFn } from '@/lib/server/functions/admin'
++import { CustomerContextPanel } from '../customer-context-panel'
++
++function renderPanel(props: { email?: string | null; principalId?: string | null }) {
++  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
++  return render(
++    <QueryClientProvider client={client}>
++      <CustomerContextPanel email={props.email ?? null} principalId={props.principalId} />
++    </QueryClientProvider>
++  )
++}
++
++describe('<CustomerContextPanel> custom attributes', () => {
++  beforeEach(() => {
++    vi.mocked(getPortalUserFn)
++      .mockClear()
++      .mockResolvedValue({
++        name: 'Ada Lovelace',
++        metadata: JSON.stringify({ ipc_cafe_name: 'Branch One', ipc_station: 'PC-07' }),
++      } as never)
++    vi.mocked(listUserAttributesFn)
++      .mockClear()
++      .mockResolvedValue([
++        { id: 'user_attr_1', key: 'ipc_cafe_name', label: 'Branch', type: 'string' },
++        { id: 'user_attr_2', key: 'ipc_station', label: 'PC', type: 'string' },
++      ] as never)
++  })
++  afterEach(() => {
++    routeContextState.permissions = undefined
++  })
++
++  it("shows the author's attributes without any CRM card", async () => {
++    routeContextState.permissions = ['people.view', 'user_attribute.view']
++
++    renderPanel({ email: null, principalId: 'principal_author' })
++
++    expect(await screen.findByText('Customer context')).toBeInTheDocument()
++    expect(screen.getByText('Branch One')).toBeInTheDocument()
++    expect(screen.getByText('PC-07')).toBeInTheDocument()
++    expect(getPortalUserFn).toHaveBeenCalledWith({ data: { principalId: 'principal_author' } })
++  })
++
++  it('renders nothing when the author has no attribute set', async () => {
++    routeContextState.permissions = ['people.view', 'user_attribute.view']
++    vi.mocked(getPortalUserFn).mockResolvedValue({ metadata: '{"_externalUserId":"x"}' } as never)
++
++    const { container } = renderPanel({ email: null, principalId: 'principal_author' })
++
++    await vi.waitFor(() => expect(getPortalUserFn).toHaveBeenCalled())
++    await new Promise((r) => setTimeout(r, 0))
++    expect(container).toBeEmptyDOMElement()
++  })
++
++  it('shows the raw keys with people.view alone', async () => {
++    routeContextState.permissions = ['people.view']
++
++    renderPanel({ email: null, principalId: 'principal_author' })
++
++    expect(await screen.findByText('ipc_station')).toBeInTheDocument()
++    expect(screen.getByText('PC-07')).toBeInTheDocument()
++    expect(listUserAttributesFn).not.toHaveBeenCalled()
++  })
++
++  it('asks for nothing without people.view', () => {
++    routeContextState.permissions = ['user_attribute.view']
++
++    const { container } = renderPanel({ email: null, principalId: 'principal_author' })
++
++    expect(container).toBeEmptyDOMElement()
++    expect(getPortalUserFn).not.toHaveBeenCalled()
++  })
++
++  it('renders nothing for a post with no author principal', () => {
++    routeContextState.permissions = ['people.view', 'user_attribute.view']
++
++    const { container } = renderPanel({ email: null, principalId: null })
++
++    expect(container).toBeEmptyDOMElement()
++    expect(getPortalUserFn).not.toHaveBeenCalled()
++  })
++})
+diff --git a/apps/web/src/components/admin/feedback/customer-context-panel.tsx b/apps/web/src/components/admin/feedback/customer-context-panel.tsx
+index f6026349b..a3f4d3dc4 100644
+--- a/apps/web/src/components/admin/feedback/customer-context-panel.tsx
++++ b/apps/web/src/components/admin/feedback/customer-context-panel.tsx
+@@ -5,6 +5,9 @@
+  * enabled) — never eagerly per post row. Renders nothing when there's no
+  * email or no connected provider returns a match. When no connected provider
+  * could answer, the post detail request already says so and seeds the query.
++ *
++ * Above the CRM cards it shows the author's own custom attributes (Settings →
++ * People, values from user.metadata) when the author is a portal user.
+  */
+ import { FormattedMessage, useIntl } from 'react-intl'
+ import { useQuery } from '@tanstack/react-query'
+@@ -12,19 +15,36 @@ import type { EnrichmentCard } from '@/lib/server/functions/customer-context'
+ import { customerContextQuery } from '@/lib/client/queries/customer-context'
+ import { getIntegrationIcon } from '@/components/admin/settings/integrations/integration-ui'
+ import { ArrowTopRightOnSquareIcon } from '@heroicons/react/16/solid'
++import type { PrincipalId } from '@quackback/ids'
++import { conversationPanelQueries } from '@/lib/client/queries/conversation-panels'
++import { usePermission } from '@/lib/client/hooks/use-permission'
++import { PERMISSIONS } from '@/lib/shared/permissions'
++import {
++  UserCustomAttributeList,
++  useUserCustomAttributeRows,
++} from '@/components/admin/users/user-custom-attributes'
+ 
+ interface CustomerContextPanelProps {
+   /** Real author email (already sanitized — synthetic anon emails are null). */
+   email: string | null | undefined
++  /** The author's principal, for their custom attributes (null for none). */
++  principalId?: string | null
+ }
+ 
+-export function CustomerContextPanel({ email }: CustomerContextPanelProps) {
++export function CustomerContextPanel({ email, principalId }: CustomerContextPanelProps) {
+   const { data: cards = [] } = useQuery({
+     ...customerContextQuery(email ?? ''),
+     enabled: !!email,
+   })
++  const canViewPeople = usePermission(PERMISSIONS.PEOPLE_VIEW)
++  const { data: author } = useQuery({
++    ...conversationPanelQueries.contact(principalId as PrincipalId),
++    enabled: canViewPeople && !!principalId,
++  })
++  const attributeRows = useUserCustomAttributeRows(author?.metadata)
++  const showCards = !!email && cards.length > 0
+ 
+-  if (!email || cards.length === 0) return null
++  if (!showCards && attributeRows.length === 0) return null
+ 
+   return (
+     <div className="space-y-2">
+@@ -35,9 +55,12 @@ export function CustomerContextPanel({ email }: CustomerContextPanelProps) {
+         />
+       </h3>
+       <div className="space-y-2">
+-        {cards.map((card) => (
+-          <ContextCard key={card.provider} card={card} />
+-        ))}
++        {attributeRows.length > 0 && (
++          <div className="rounded-lg border border-border/50 bg-card p-3">
++            <UserCustomAttributeList rows={attributeRows} />
++          </div>
++        )}
++        {showCards && cards.map((card) => <ContextCard key={card.provider} card={card} />)}
+       </div>
+     </div>
+   )
+diff --git a/apps/web/src/components/admin/feedback/post-modal.tsx b/apps/web/src/components/admin/feedback/post-modal.tsx
+index 81be22ea7..15e1e79ad 100644
+--- a/apps/web/src/components/admin/feedback/post-modal.tsx
++++ b/apps/web/src/components/admin/feedback/post-modal.tsx
+@@ -719,7 +719,7 @@ export const PostModalContent = memo(function PostModalContent({
+           </Suspense>
+ 
+           {/* Customer context from connected CRM integrations (WO-9), on demand. */}
+-          <CustomerContextPanel email={post.authorEmail} />
++          <CustomerContextPanel email={post.authorEmail} principalId={post.principalId} />
+         </div>
+       </ScrollArea>
+ 
+diff --git a/apps/web/src/components/admin/inbox/__tests__/inbox-detail-panel.test.tsx b/apps/web/src/components/admin/inbox/__tests__/inbox-detail-panel.test.tsx
+index 088b1cf2b..add6afcb7 100644
+--- a/apps/web/src/components/admin/inbox/__tests__/inbox-detail-panel.test.tsx
++++ b/apps/web/src/components/admin/inbox/__tests__/inbox-detail-panel.test.tsx
+@@ -63,6 +63,7 @@ vi.mock('@/components/shared/files/file-viewer-context', () => ({
+ }))
+ vi.mock('@/lib/server/functions/admin', () => ({
+   getPortalUserFn: vi.fn().mockResolvedValue(null),
++  listUserAttributesFn: vi.fn().mockResolvedValue([]),
+ }))
+ vi.mock('@/components/admin/conversation/copilot-panel', () => ({
+   // Renders a bare textarea wired to `askInputRef` so the openCopilotToken
+@@ -99,7 +100,7 @@ vi.mock('@tanstack/react-router', () => ({
+     opts?.select ? opts.select(routeContextState) : routeContextState,
+ }))
+ 
+-import { getPortalUserFn } from '@/lib/server/functions/admin'
++import { getPortalUserFn, listUserAttributesFn } from '@/lib/server/functions/admin'
+ import { InboxDetailPanel } from '../inbox-detail-panel'
+ 
+ function makeConversation(overrides: Partial<ConversationDTO> = {}): ConversationDTO {
+@@ -410,6 +411,82 @@ describe('<InboxDetailPanel> contact name', () => {
+   })
+ })
+ 
++describe('<InboxDetailPanel> custom attributes', () => {
++  const PROFILE = {
++    name: 'Ada Lovelace',
++    email: 'ada@example.com',
++    emailVerified: true,
++    segments: [],
++    postCount: 0,
++    commentCount: 0,
++    voteCount: 0,
++    createdAt: '2026-01-01T00:00:00.000Z',
++    metadata: JSON.stringify({
++      ipc_cafe_name: 'Branch One',
++      ipc_station: 'PC-07',
++      undeclared: 'not shown',
++      _externalUserId: 'u_1',
++    }),
++  }
++  const DEFINITIONS = [
++    { id: 'user_attr_1', key: 'ipc_cafe_name', label: 'Branch', type: 'string' },
++    { id: 'user_attr_2', key: 'ipc_station', label: 'PC', type: 'string' },
++  ]
++
++  beforeEach(() => {
++    routeContextState.principal = undefined
++    panelShown = true
++    vi.mocked(getPortalUserFn).mockResolvedValue(PROFILE as never)
++    vi.mocked(listUserAttributesFn)
++      .mockClear()
++      .mockResolvedValue(DEFINITIONS as never)
++  })
++  afterEach(() => {
++    vi.mocked(getPortalUserFn).mockResolvedValue(null)
++    vi.mocked(listUserAttributesFn).mockResolvedValue([])
++    routeContextState.permissions = undefined
++    panelShown = false
++  })
++
++  it('shows the contact attributes with their Settings → People labels', async () => {
++    routeContextState.permissions = ['conversation.view', 'people.view', 'user_attribute.view']
++
++    renderPanel()
++
++    expect(await screen.findByText('Branch')).toBeInTheDocument()
++    expect(screen.getByText('Branch One')).toBeInTheDocument()
++    expect(screen.getByText('PC')).toBeInTheDocument()
++    expect(screen.getByText('PC-07')).toBeInTheDocument()
++    expect(screen.getByText('undeclared')).toBeInTheDocument()
++    expect(screen.queryByText('u_1')).not.toBeInTheDocument()
++  })
++
++  it('shows the raw keys and asks for no definitions without user_attribute.view', async () => {
++    routeContextState.permissions = ['conversation.view', 'people.view']
++
++    renderPanel()
++
++    expect(await screen.findByText('ipc_station')).toBeInTheDocument()
++    expect(screen.getByText('PC-07')).toBeInTheDocument()
++    expect(screen.getByText('ipc_cafe_name')).toBeInTheDocument()
++    expect(screen.queryByText('u_1')).not.toBeInTheDocument()
++    expect(listUserAttributesFn).not.toHaveBeenCalled()
++  })
++
++  it('shows nothing for a contact without attributes', async () => {
++    routeContextState.permissions = ['conversation.view', 'people.view', 'user_attribute.view']
++    vi.mocked(getPortalUserFn).mockResolvedValue({
++      ...PROFILE,
++      metadata: '{"_externalUserId":"u_1"}',
++    } as never)
++
++    renderPanel()
++
++    expect(await screen.findByText('Ada Lovelace')).toBeInTheDocument()
++    expect(screen.queryByTestId('user-custom-attributes')).not.toBeInTheDocument()
++  })
++})
++
+ describe('<InboxDetailPanel> Files section', () => {
+   afterEach(() => {
+     panelShown = false
+diff --git a/apps/web/src/components/admin/inbox/inbox-detail-panel.tsx b/apps/web/src/components/admin/inbox/inbox-detail-panel.tsx
+index 39c50dbbc..1eb4e9f08 100644
+--- a/apps/web/src/components/admin/inbox/inbox-detail-panel.tsx
++++ b/apps/web/src/components/admin/inbox/inbox-detail-panel.tsx
+@@ -49,6 +49,7 @@ import { CompanyCard } from '@/components/admin/conversation/company-card'
+ import { CopilotPanel } from '@/components/admin/conversation/copilot-panel'
+ import { supportContactName } from '@/lib/shared/support-contact-name'
+ import { usePersonBlockStatus } from '@/components/admin/users/block-person-status'
++import { UserCustomAttributes } from '@/components/admin/users/user-custom-attributes'
+ import { TicketStageChip, TicketTypeBadge } from '@/components/admin/inbox/ticket-chips'
+ import {
+   TicketStatusControl,
+@@ -618,6 +619,9 @@ export const InboxDetailPanel = memo(function InboxDetailPanel({
+               </div>
+             )}
+ 
++            {/* Custom attributes (Settings → People); renders nothing when unset. */}
++            {detail && <UserCustomAttributes metadata={detail.metadata} enabled={isVisible} />}
++
+             {/* Company context (plan / MRR); renders nothing when unset. */}
+             {principalId && <CompanyCard principalId={principalId} enabled={isVisible} />}
+ 
+diff --git a/apps/web/src/components/admin/users/user-custom-attributes.tsx b/apps/web/src/components/admin/users/user-custom-attributes.tsx
+new file mode 100644
+index 000000000..e71438822
+--- /dev/null
++++ b/apps/web/src/components/admin/users/user-custom-attributes.tsx
+@@ -0,0 +1,73 @@
++/**
++ * A person's custom attributes (values from user.metadata) for the inbox
++ * contact card and the post view's customer context. Shows the same keys as
++ * the user profile, which needs only people.view; viewers who also hold
++ * `user_attribute.view` get the Settings → People labels and order.
++ */
++import { useQuery } from '@tanstack/react-query'
++import { adminQueries } from '@/lib/client/queries/admin'
++import { usePermission } from '@/lib/client/hooks/use-permission'
++import { PERMISSIONS } from '@/lib/shared/permissions'
++import { customAttributeRows, type UserAttributeRow } from '@/lib/shared/user-attribute-rows'
++import { LocalDate } from '@/components/ui/local-date'
++
++const ATTRIBUTE_DATE_TIME: Intl.DateTimeFormatOptions = {
++  month: 'short',
++  day: 'numeric',
++  year: 'numeric',
++  hour: 'numeric',
++  minute: '2-digit',
++}
++
++/** The rows to show for a person's raw user.metadata ([] when there is nothing to show). */
++export function useUserCustomAttributeRows(
++  metadata: string | null | undefined,
++  enabled = true
++): UserAttributeRow[] {
++  const canViewDefinitions = usePermission(PERMISSIONS.USER_ATTRIBUTE_VIEW)
++  const { data: definitions } = useQuery({
++    ...adminQueries.userAttributes(),
++    enabled: enabled && canViewDefinitions && !!metadata,
++  })
++  if (!metadata) return []
++  return customAttributeRows(metadata, canViewDefinitions ? (definitions ?? []) : [])
++}
++
++/** Label/value rows, one per attribute. */
++export function UserCustomAttributeList({ rows }: { rows: UserAttributeRow[] }) {
++  return (
++    <div className="space-y-1 text-xs" data-testid="user-custom-attributes">
++      {rows.map((row) => (
++        <div key={row.key} className="flex items-center justify-between gap-3">
++          <span className="min-w-0 truncate text-muted-foreground" title={row.key}>
++            {row.label}
++          </span>
++          <span
++            className="min-w-0 truncate text-right font-medium text-foreground"
++            title={row.value}
++          >
++            {row.type === 'date' ? (
++              <LocalDate date={row.value} options={ATTRIBUTE_DATE_TIME} />
++            ) : (
++              row.value
++            )}
++          </span>
++        </div>
++      ))}
++    </div>
++  )
++}
++
++interface UserCustomAttributesProps {
++  /** The person's raw user.metadata JSON (null for none). */
++  metadata: string | null | undefined
++  /** Fetch the definitions only while the panel is shown. */
++  enabled?: boolean
++}
++
++/** The rows for a person, or nothing when there are none to show. */
++export function UserCustomAttributes({ metadata, enabled = true }: UserCustomAttributesProps) {
++  const rows = useUserCustomAttributeRows(metadata, enabled)
++  if (rows.length === 0) return null
++  return <UserCustomAttributeList rows={rows} />
++}
+diff --git a/apps/web/src/lib/server/domains/users/user.attributes.ts b/apps/web/src/lib/server/domains/users/user.attributes.ts
+index 5ffd53866..2ec48982b 100644
+--- a/apps/web/src/lib/server/domains/users/user.attributes.ts
++++ b/apps/web/src/lib/server/domains/users/user.attributes.ts
+@@ -39,24 +39,8 @@ export const EXTERNAL_ID_KEY = '_externalUserId'
+ // Public utilities
+ // ============================================
+ 
+-/**
+- * Safely parse user.metadata JSON string into an attributes object.
+- * Returns {} on null or malformed input.
+- * Strips internal system keys (prefixed with _) from the result.
+- */
+-export function parseUserAttributes(metadata: string | null): Record<string, unknown> {
+-  if (!metadata) return {}
+-  try {
+-    const parsed = JSON.parse(metadata) as Record<string, unknown>
+-    const result: Record<string, unknown> = {}
+-    for (const [key, value] of Object.entries(parsed)) {
+-      if (!key.startsWith('_')) result[key] = value
+-    }
+-    return result
+-  } catch {
+-    return {}
+-  }
+-}
++/** Parse user.metadata into its attributes (pure; shared with the admin panels). */
++export { parseUserAttributes } from '@/lib/shared/user-attribute-rows'
+ 
+ /** Extract external user ID from metadata JSON string */
+ export function extractExternalId(metadata: string | null): string | null {
+diff --git a/apps/web/src/lib/shared/__tests__/user-attribute-rows.test.ts b/apps/web/src/lib/shared/__tests__/user-attribute-rows.test.ts
+new file mode 100644
+index 000000000..1d8efd158
+--- /dev/null
++++ b/apps/web/src/lib/shared/__tests__/user-attribute-rows.test.ts
+@@ -0,0 +1,81 @@
++import { describe, expect, it } from 'vitest'
++import { customAttributeRows, parseUserAttributes } from '../user-attribute-rows'
++
++const DEFS = [
++  { key: 'ipc_cafe_name', label: 'Branch', type: 'string' as const },
++  { key: 'ipc_station', label: 'PC', type: 'string' as const },
++  { key: 'ipc_seen_at', label: 'Seen at', type: 'date' as const },
++  { key: 'seats', label: 'Seats', type: 'number' as const },
++  { key: 'vip', label: 'VIP', type: 'boolean' as const },
++  { key: 'mrr', label: 'MRR', type: 'currency' as const, currencyCode: 'USD' },
++]
++
++describe('parseUserAttributes', () => {
++  it('drops internal keys and survives bad input', () => {
++    expect(parseUserAttributes('{"_externalUserId":"x","plan":"pro"}')).toEqual({ plan: 'pro' })
++    expect(parseUserAttributes(null)).toEqual({})
++    expect(parseUserAttributes('')).toEqual({})
++    expect(parseUserAttributes('not json')).toEqual({})
++    expect(parseUserAttributes('null')).toEqual({})
++  })
++})
++
++describe('customAttributeRows', () => {
++  it('lists defined attributes with labels, in definition order', () => {
++    const metadata = JSON.stringify({
++      ipc_station: 'PC-07',
++      ipc_cafe_name: 'Branch One',
++      ipc_seen_at: '2026-11-30T03:04:05.000Z',
++      seats: 40,
++      vip: false,
++      mrr: 120,
++      _externalUserId: 'u_1',
++    })
++    expect(customAttributeRows(metadata, DEFS)).toEqual([
++      { key: 'ipc_cafe_name', label: 'Branch', type: 'string', value: 'Branch One' },
++      { key: 'ipc_station', label: 'PC', type: 'string', value: 'PC-07' },
++      { key: 'ipc_seen_at', label: 'Seen at', type: 'date', value: '2026-11-30T03:04:05.000Z' },
++      { key: 'seats', label: 'Seats', type: 'number', value: '40' },
++      { key: 'vip', label: 'VIP', type: 'boolean', value: 'No' },
++      { key: 'mrr', label: 'MRR', type: 'currency', value: '$120.00' },
++    ])
++  })
++
++  it('puts keys without a definition after the defined ones, labelled by key', () => {
++    const metadata = JSON.stringify({ legacy: 'kept', ipc_station: 'PC-07', tags: ['a', 'b'] })
++    expect(customAttributeRows(metadata, DEFS)).toEqual([
++      { key: 'ipc_station', label: 'PC', type: 'string', value: 'PC-07' },
++      { key: 'legacy', label: 'legacy', type: null, value: 'kept' },
++      { key: 'tags', label: 'tags', type: null, value: '["a","b"]' },
++    ])
++  })
++
++  it('without definitions shows every stored key as the user profile does', () => {
++    const metadata = JSON.stringify({ ipc_station: 'PC-07', vip: true, _externalUserId: 'u_1' })
++    expect(customAttributeRows(metadata)).toEqual([
++      { key: 'ipc_station', label: 'ipc_station', type: null, value: 'PC-07' },
++      { key: 'vip', label: 'vip', type: null, value: 'Yes' },
++    ])
++  })
++
++  it('leaves out internal keys and empty values', () => {
++    const metadata = JSON.stringify({
++      _externalUserId: 'u_1',
++      ipc_station: '',
++      ipc_cafe_name: null,
++      vip: 'true',
++    })
++    expect(customAttributeRows(metadata, DEFS)).toEqual([
++      { key: 'vip', label: 'VIP', type: 'boolean', value: 'Yes' },
++    ])
++    expect(customAttributeRows(null, DEFS)).toEqual([])
++  })
++
++  it('falls back to the key when a definition has no label', () => {
++    expect(
++      customAttributeRows('{"ipc_station":"PC-07"}', [
++        { key: 'ipc_station', label: '', type: 'string' },
++      ])
++    ).toEqual([{ key: 'ipc_station', label: 'ipc_station', type: 'string', value: 'PC-07' }])
++  })
++})
+diff --git a/apps/web/src/lib/shared/user-attribute-rows.ts b/apps/web/src/lib/shared/user-attribute-rows.ts
+new file mode 100644
+index 000000000..c34d4324d
+--- /dev/null
++++ b/apps/web/src/lib/shared/user-attribute-rows.ts
+@@ -0,0 +1,94 @@
++/**
++ * A person's custom user attributes (stored in user.metadata) as label/value
++ * rows for the admin side panels. Pure and client-safe; the server re-exports
++ * `parseUserAttributes` from here.
++ */
++import type { UserAttributeType } from '@/lib/shared/db-types'
++
++/**
++ * Safely parse user.metadata JSON string into an attributes object.
++ * Returns {} on null or malformed input.
++ * Strips internal system keys (prefixed with _) from the result.
++ */
++export function parseUserAttributes(metadata: string | null): Record<string, unknown> {
++  if (!metadata) return {}
++  try {
++    const parsed = JSON.parse(metadata) as Record<string, unknown>
++    const result: Record<string, unknown> = {}
++    for (const [key, value] of Object.entries(parsed)) {
++      if (!key.startsWith('_')) result[key] = value
++    }
++    return result
++  } catch {
++    return {}
++  }
++}
++
++/** The fields of an attribute definition (Settings → People) the rows use. */
++export interface UserAttributeDefinitionLike {
++  key: string
++  label: string
++  type: UserAttributeType
++  currencyCode?: string | null
++}
++
++export interface UserAttributeRow {
++  key: string
++  /** The definition's label, or the key when there is no definition. */
++  label: string
++  /** The definition's type; null when there is no definition. */
++  type: UserAttributeType | null
++  /** Display text; a `date` row carries the stored ISO string for the date renderer. */
++  value: string
++}
++
++function formatValue(value: unknown, def: UserAttributeDefinitionLike | undefined): string | null {
++  if (value === null || value === undefined || value === '') return null
++  if (typeof value === 'boolean') return value ? 'Yes' : 'No'
++  if (def?.type === 'boolean' && (value === 'true' || value === 'false')) {
++    return value === 'true' ? 'Yes' : 'No'
++  }
++  if (def?.type === 'currency' && def.currencyCode) {
++    const n = Number(value)
++    if (!isNaN(n)) {
++      try {
++        return new Intl.NumberFormat('en-US', {
++          style: 'currency',
++          currency: def.currencyCode,
++        }).format(n)
++      } catch {
++        // Unknown currency code: fall through to the plain value.
++      }
++    }
++  }
++  return typeof value === 'object' ? JSON.stringify(value) : String(value)
++}
++
++/**
++ * Every attribute with a value: defined ones first, in definition order with
++ * their labels, then any other key as stored (the same keys the user profile
++ * shows). Without definitions (still loading, or the viewer may not read them)
++ * every row uses its key as the label.
++ */
++export function customAttributeRows(
++  metadata: string | null,
++  definitions: readonly UserAttributeDefinitionLike[] = []
++): UserAttributeRow[] {
++  const values = parseUserAttributes(metadata)
++  const rows: UserAttributeRow[] = []
++  const seen = new Set<string>()
++  for (const def of definitions) {
++    if (!Object.prototype.hasOwnProperty.call(values, def.key)) continue
++    seen.add(def.key)
++    const value = formatValue(values[def.key], def)
++    if (value === null) continue
++    rows.push({ key: def.key, label: def.label || def.key, type: def.type, value })
++  }
++  for (const [key, raw] of Object.entries(values)) {
++    if (seen.has(key)) continue
++    const value = formatValue(raw, undefined)
++    if (value === null) continue
++    rows.push({ key, label: key, type: null, value })
++  }
++  return rows
++}
