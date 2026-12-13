@@ -1,0 +1,217 @@
+{
+  "schemaVersion": 1,
+  "releaseId": "0.17.0-ipc.unified43-20261214",
+  "upstream": {
+    "repository": "https://github.com/QuackbackIO/quackback.git",
+    "tag": "v0.17.0",
+    "commit": "adf4b741f3857a9cc90d1f6896526d70b6cb9557",
+    "appVersion": "0.17.0",
+    "widgetSdkVersion": "0.1.6",
+    "bunLockSha256": "98dbfb76ea6227d4d5592dba87a9c529f0253bdb7ddff94bdeb36fffdbcbb2d3"
+  },
+  "toolchain": {
+    "bun": "1.4.5",
+    "buildImage": "oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18",
+    "runImage": "oven/bun:1.4.5-alpine@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b",
+    "dockerfile": "apps/web/Dockerfile"
+  },
+  "overlayProfile": "unified43-bunny-native",
+  "schemaDigest": "b69354cb3335cb9d6242531f0253d5c4e5c4c019887b26e130cc3e0240f231f7",
+  "ledgerLength": 350,
+  "patches": [
+    {
+      "order": 1,
+      "file": "patches/01-build-image-pins.patch",
+      "overlayId": null,
+      "sha256": "cd567e355c879626143ae281eee8aaec439d9235db756b6e1f303f68d1aa8e63",
+      "summary": "Digest-pinned oven/bun 1.4.5 build and alpine runtime base images",
+      "status": "public"
+    },
+    {
+      "order": 2,
+      "file": "patches/02-unified-platform-overlay.patch",
+      "overlayId": "unified",
+      "sha256": "c5cbf2bc87251e2067b8e8527cb9e6a27455897a015ba816a774dcb5423cafdb",
+      "summary": "Unified platform overlay rebased onto adf4b741f (v0.17.0): EMAIL_SIDECAR_* + provider 'sidecar' only, cookieless Layer-1 analytics, outputBudgetOptions+classificationModelOptions, Drizzle 0323..0329+0324 sealed prefix + 0325..0366 monotonic when",
+      "status": "public"
+    },
+    {
+      "order": 3,
+      "file": "patches/03-mail-issuance-expires-iso.patch",
+      "overlayId": "mailfix",
+      "sha256": "0c6ce376d04880318f1341d0eeb37fde15da632f4b47911fab65919bba384282",
+      "summary": "Serialize email link/token expiry dates with .toISOString() across mail dispatch",
+      "status": "public"
+    },
+    {
+      "order": 4,
+      "file": "patches/04-ai-structured-output-nonstream.patch",
+      "overlayId": "ai-nonstream",
+      "sha256": "08dcd96eb84446fa8c69e5c4e81eb5c8f31382d70bda87f2a923f9d3d2d8f1ff",
+      "summary": "Add AI_STRUCTURED_OUTPUT_STREAM=false option for one-shot structured chat output and its @tanstack/ai 1.x contract tests",
+      "status": "public"
+    },
+    {
+      "order": 5,
+      "file": "patches/06-api-mcp-list-suggestions.patch",
+      "overlayId": "list-suggestions",
+      "sha256": "cb37a8883bd3744bc024fc649257cce6233fe5bc57388df0d6cc9879708349d4",
+      "summary": "Add GET /api/v1/suggestions public REST endpoint and MCP list_suggestions tool",
+      "status": "public"
+    },
+    {
+      "order": 6,
+      "file": "patches/09-pipeline-files-proxy.patch",
+      "overlayId": "pipeline-files-proxy",
+      "sha256": "2bee3c45c9e414a811ca95ec98ad7016ff1761cdc3154967a46b1b525d2c2816",
+      "summary": "Proxy /api/storage/$ files/ keys with attachment, sandbox CSP, and nosniff headers (published 2026-12-02 after 30-day disclosure window)",
+      "status": "public",
+      "published": true
+    },
+    {
+      "order": 7,
+      "file": "patches/10-customer-agent-same-origin-proxy.patch",
+      "overlayId": "customer-agent-same-origin",
+      "sha256": "f7642cf311ddd806ad59f5a4ee021a29a385e7ea1f425a1e5f7c7f6f222e9188",
+      "summary": "Allow same-origin /__ipc-ai/v1 customer agent endpoint gated by request BASE_URL origin and explicit https:// origins in AI_TRUSTED_PROXY_ORIGINS matching /__ipc-ai/v1 (folded from former 29-sidecar-ai-proxy-allowlist.patch)",
+      "status": "public"
+    },
+    {
+      "order": 8,
+      "file": "patches/12-generated-and-authz-coverage.patch",
+      "overlayId": "generated-authz",
+      "sha256": "a6a7a4ed821ab8ac618461ea4301b0e19891df9c860dc5ba69e33b7243305027",
+      "summary": "Update MATRIX.md and platform-schema.generated.json on adf4b741f (unified43); classify native launcher host entry point and count list_suggestions in upstream authz guards",
+      "status": "public"
+    },
+    {
+      "order": 9,
+      "file": "patches/14-ai-error-taxonomy.patch",
+      "overlayId": "ai-error-taxonomy",
+      "sha256": "0daceb050ca1a6a041bb8fd4dd4d0bb1ac3db37ac1046a9128ec3eb22a6a0c0d",
+      "summary": "Emit strict enumerated error taxonomy {httpStatus, errorClass, finishReason, attempt, stage} from safeAIError with zero free-form text (T4)",
+      "status": "public"
+    },
+    {
+      "order": 10,
+      "file": "patches/15-zero-anonymous-guards.patch",
+      "overlayId": "zero-anonymous-guards",
+      "sha256": "84ce88f1b82e6dc88b24aaef80c4576bcbcee65dda8e664e6e08059de88fa326",
+      "summary": "Enforce Zero-Anonymous session guards in conversation server functions and POST /api/widget/kb-ask (403 ANONYMOUS_DISABLED); GET /api/widget/kb-ask probe returns 200 {data:{enabled:false}} for unauthenticated callers when allowAnonymous is disabled",
+      "status": "public"
+    },
+    {
+      "order": 11,
+      "file": "patches/16-widget-sign-in-to-chat.patch",
+      "overlayId": "widget-sign-in-to-chat",
+      "sha256": "c3e0f601a424208370a883f7773a18b743bf65ec6d21e9eaca43a2b3df4a3891",
+      "summary": "Widget shows \"Sign in to chat\" and emits auth-required when anonymous access is off and the visitor is not identified; readable 413 (Over N MB) and 403 ANONYMOUS_DISABLED upload refusals",
+      "status": "public"
+    },
+    {
+      "order": 12,
+      "file": "patches/17-native-host-contract-v2.patch",
+      "overlayId": "native-host-contract-v2",
+      "sha256": "ccb849115f6d79ad6de0006adca518521143bcb108dfa57e7b8f2cc44e456560",
+      "summary": "Native host accepts iplaycafe.feedback/native-1 and native-2 contracts with synchronous fast-path retireIfActive when no native session is active",
+      "status": "public"
+    },
+    {
+      "order": 13,
+      "file": "patches/18-v1-conversation-message-attachments.patch",
+      "overlayId": "v1-conversation-message-attachments",
+      "sha256": "28dd768888562c7b77be2198dcef425f6e3340d9df706b891a226df6a626069d",
+      "summary": "GET /api/v1/conversations/:id/messages (and the reply/note responses) return each message's attachments with current read links, as the ticket messages API does; OpenAPI MessageSchema documents the field",
+      "status": "public"
+    },
+    {
+      "order": 14,
+      "file": "patches/19-admin-panels-user-attributes.patch",
+      "overlayId": "admin-panels-user-attributes",
+      "sha256": "619625a0e33f9acf22fae1ac6b85748510270c52bf6dcb1c27d513d676f415ea",
+      "summary": "The admin inbox contact card and the admin post view's customer context show the person's custom user attributes (values from user.metadata, with Settings → People labels and order when the viewer may read the definitions); parseUserAttributes moves to lib/shared",
+      "status": "public"
+    },
+    {
+      "order": 15,
+      "file": "patches/20-reporter-snapshot.patch",
+      "overlayId": "reporter-snapshot",
+      "sha256": "c9faeae5d6ae76f2ab2d4bcb48a07b1e164196f1ee207535c0094101049f4e4a",
+      "summary": "Reporter snapshot: a user attribute that has a live conversation attribute with the same key is copied onto each new messenger conversation (workflow-sourced envelope) and into each new public/widget post's widget_metadata (server values; client copies of those keys dropped), once at creation; the admin post view shows the post's snapshot as \"When posted\" beside the author's current values",
+      "status": "public"
+    },
+    {
+      "order": 16,
+      "file": "patches/21-page-view-partition-definers.patch",
+      "overlayId": "page-view-partition-definers",
+      "sha256": "ba2029c12fef32a5da26edcce577cca26a58448e12d9cc0993e5a7d7d0a75463",
+      "summary": "page_views partition maintenance for a runtime role that does not own page_views: the window ensure (job and boot), the insert repair and the retention drop call owner-installed SECURITY DEFINER functions (packages/db/ipc/page-view-partition-functions.sql) when they exist, else the original DDL. No migration; the owner runs the SQL once per database and grants EXECUTE to the runtime role.",
+      "status": "public",
+      "published": true
+    },
+    {
+      "order": 17,
+      "file": "patches/22-hc-default-locale-links.patch",
+      "overlayId": "hc-default-locale-links",
+      "sha256": "4d7fa68214913475757b653c83d615657a18d49b3aa1a31639448758c6de54f4",
+      "summary": "Preserve optional locale override on AskAiAnswerPanel (WidgetHelp intl.locale) and HelpCenterPopularArticles on top of upstream useHelpCenterMainLanguage(), plus default-locale URL tests",
+      "status": "public",
+      "published": true
+    },
+    {
+      "order": 18,
+      "file": "patches/23-hide-branding-env.patch",
+      "overlayId": "hide-branding-env",
+      "sha256": "628b582cf5376d13cdbb38a974b4c8e778bf54b86df971b4a4e874c69932fda1",
+      "summary": "Add QUACKBACK_HIDE_BRANDING=true environment override in shouldShowPoweredBy and unavailable-page footer",
+      "status": "public",
+      "published": true
+    },
+    {
+      "order": 19,
+      "file": "patches/24-widget-capture-hook.patch",
+      "overlayId": "widget-capture-hook",
+      "sha256": "73c0d6d95384c5b203243ce22ee0fa33f014ad7d6ad69946697001b3d752a3f7",
+      "summary": "Add captureConfig/captureSuspend/captureClose SDK commands and lazy edge capture.js loader hook on native-capture-request (keeping widgetSdkVersion 0.1.6)",
+      "status": "public",
+      "published": true
+    },
+    {
+      "order": 20,
+      "file": "patches/25-visitor-rollup-sequential-and-bounded.patch",
+      "overlayId": "visitor-rollup-sequential-and-bounded",
+      "sha256": "7749a661013e2ce124deded613052f35846eca450321f7d0f2485ff5a455df67",
+      "summary": "Bound computeTopStats with occurred_at < toDate::date (utcDay(now, 2)) to prune future partitions, run refreshVisitorAnalytics daily and (period, surface) scans sequentially, and raise analytics job leaseMs to 120_000",
+      "status": "public",
+      "published": true
+    },
+    {
+      "order": 21,
+      "file": "patches/27-platform-release-ready-envelope.patch",
+      "overlayId": "platform-release-ready-envelope",
+      "sha256": "d45d42108b4ef93c6c7d7d53ad7ac06fe6188b2abdc105cc947d6b422e11cf9b",
+      "summary": "Include 7-key platformRelease envelope in /api/health/ready JSON when PLATFORM_RELEASE_* env vars are configured",
+      "status": "public",
+      "published": true
+    },
+    {
+      "order": 22,
+      "file": "patches/28-native-jobs-health-endpoint.patch",
+      "overlayId": "native-jobs-health-endpoint",
+      "sha256": "86ba5a2e6d0fe34fd6a6db655296ef2df35d57a564b29b72214f82503e0422d9",
+      "summary": "Add GET /__ipc-jobs/health route executing read-only non-events job_queue failure check plus active native webhooks failure_count >= 1 check with 300s in-process TTL cache",
+      "status": "public",
+      "published": true
+    },
+    {
+      "order": 23,
+      "file": "patches/30-native-capture-and-lightbox-assets.patch",
+      "overlayId": "native-capture-and-lightbox-assets",
+      "sha256": "4788eaf957e2cc1ad280ee7c28ef74c2263854f9ccc3b60240d517a3e5c9e33e",
+      "summary": "Serve /__ipc-assets/capture.f8c041d4.js and lightbox CSS/JS natively and inject __QUACKBACK_CAPTURE_MANIFEST__ and lightbox assets on portal HTML pages",
+      "status": "public",
+      "published": true
+    }
+  ],
+  "complete": true
+}
