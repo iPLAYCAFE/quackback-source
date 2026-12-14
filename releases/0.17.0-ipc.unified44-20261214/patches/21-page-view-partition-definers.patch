@@ -1,0 +1,350 @@
+diff --git a/packages/db/ipc/page-view-partition-functions.sql b/packages/db/ipc/page-view-partition-functions.sql
+new file mode 100644
+index 000000000..5b42c1212
+--- /dev/null
++++ b/packages/db/ipc/page-view-partition-functions.sql
+@@ -0,0 +1,94 @@
++-- iPLAYCAFE: page_views partition maintenance for a runtime role that does not own page_views.
++--
++-- Postgres lets only the owner of a partitioned table create or drop its partitions. Where the
++-- application connects as a separate runtime role, the daily page-view-partitions job and the
++-- insert repair fail ("permission denied for schema public"), and every page view is dropped.
++-- Run this file once per database AS THE OWNER OF page_views (the migrator role), then grant
++-- EXECUTE to the runtime role:
++--
++--   GRANT EXECUTE ON FUNCTION public.iplaycafe_page_view_partitions_ensure(integer, integer),
++--     public.iplaycafe_page_view_partition_ensure_day(date),
++--     public.iplaycafe_page_view_partitions_drop_before(integer) TO <runtime role>;
++--
++-- packages/db/src/page-view-partitions.ts calls these when they exist. Idempotent: re-running
++-- replaces the bodies and keeps the grants. A restored or new database needs it again.
++
++CREATE OR REPLACE FUNCTION public.iplaycafe_page_view_partitions_ensure(p_from integer, p_to integer)
++RETURNS void
++LANGUAGE plpgsql
++SECURITY DEFINER
++SET search_path = pg_catalog, pg_temp
++AS $fn$
++DECLARE
++  d date;
++BEGIN
++  IF p_from IS NULL OR p_to IS NULL OR p_from < -7 OR p_to > 62 OR p_from > p_to THEN
++    RAISE EXCEPTION 'page_views partition window % .. % is outside -7 .. 62', p_from, p_to;
++  END IF;
++  PERFORM pg_advisory_xact_lock(hashtext('page_views partition ddl'));
++  FOR i IN p_from..p_to LOOP
++    d := current_date + i;
++    EXECUTE format(
++      'CREATE TABLE IF NOT EXISTS public.%I PARTITION OF public.page_views FOR VALUES FROM (%L) TO (%L)',
++      'page_views_' || to_char(d, 'YYYYMMDD'), d, d + 1
++    );
++  END LOOP;
++END
++$fn$;
++
++CREATE OR REPLACE FUNCTION public.iplaycafe_page_view_partition_ensure_day(p_day date)
++RETURNS void
++LANGUAGE plpgsql
++SECURITY DEFINER
++SET search_path = pg_catalog, pg_temp
++AS $fn$
++BEGIN
++  -- One partition per call; any day the insert repair can meet (upstream's own tests use 2099).
++  IF p_day IS NULL OR p_day < current_date - 31 OR p_day > current_date + 36500 THEN
++    RAISE EXCEPTION 'page_views partition day % is outside current_date -31 .. +36500', p_day;
++  END IF;
++  PERFORM pg_advisory_xact_lock(hashtext('page_views partition ddl'));
++  EXECUTE format(
++    'CREATE TABLE IF NOT EXISTS public.%I PARTITION OF public.page_views FOR VALUES FROM (%L) TO (%L)',
++    'page_views_' || to_char(p_day, 'YYYYMMDD'), p_day, p_day + 1
++  );
++END
++$fn$;
++
++-- Drops only children of public.page_views named page_views_YYYYMMDD whose day is before
++-- current_date - p_retention_days. The floor of 30 days keeps a caller from emptying recent data.
++CREATE OR REPLACE FUNCTION public.iplaycafe_page_view_partitions_drop_before(p_retention_days integer)
++RETURNS SETOF text
++LANGUAGE plpgsql
++SECURITY DEFINER
++SET search_path = pg_catalog, pg_temp
++AS $fn$
++DECLARE
++  cutoff text;
++  child text;
++BEGIN
++  IF p_retention_days IS NULL OR p_retention_days < 30 OR p_retention_days > 3650 THEN
++    RAISE EXCEPTION 'page_views retention % days is outside 30 .. 3650', p_retention_days;
++  END IF;
++  cutoff := to_char(current_date - p_retention_days, 'YYYYMMDD');
++  PERFORM pg_advisory_xact_lock(hashtext('page_views partition ddl'));
++  FOR child IN
++    SELECT c.relname
++      FROM pg_inherits i
++      JOIN pg_class c ON c.oid = i.inhrelid
++      JOIN pg_namespace n ON n.oid = c.relnamespace
++     WHERE i.inhparent = 'public.page_views'::regclass
++       AND n.nspname = 'public'
++       AND c.relname ~ '^page_views_[0-9]{8}$'
++       AND substring(c.relname from 12) < cutoff
++     ORDER BY c.relname
++  LOOP
++    EXECUTE format('DROP TABLE IF EXISTS public.%I', child);
++    RETURN NEXT child;
++  END LOOP;
++END
++$fn$;
++
++REVOKE ALL ON FUNCTION public.iplaycafe_page_view_partitions_ensure(integer, integer) FROM PUBLIC;
++REVOKE ALL ON FUNCTION public.iplaycafe_page_view_partition_ensure_day(date) FROM PUBLIC;
++REVOKE ALL ON FUNCTION public.iplaycafe_page_view_partitions_drop_before(integer) FROM PUBLIC;
+diff --git a/packages/db/src/__tests__/page-view-partitions.split-role.test.ts b/packages/db/src/__tests__/page-view-partitions.split-role.test.ts
+new file mode 100644
+index 000000000..9317fbd71
+--- /dev/null
++++ b/packages/db/src/__tests__/page-view-partitions.split-role.test.ts
+@@ -0,0 +1,158 @@
++import { describe, it, expect, beforeAll, afterAll } from 'vitest'
++import { readFileSync } from 'node:fs'
++import { join } from 'node:path'
++import { sql } from 'drizzle-orm'
++import { createDb, type Database } from '../client'
++import {
++  ensurePageViewPartitions,
++  dropExpiredPageViewPartitions,
++  insertPageView,
++} from '../page-view-partitions'
++
++// iPLAYCAFE split roles: the application connects as a runtime role that does not own
++// page_views (live on every portal, 2026-12-01). Postgres then refuses partition DDL, so the
++// owner installs packages/db/ipc/page-view-partition-functions.sql. DB-backed: needs
++// DATABASE_URL as the owner (a migrated quackback_test) and the right to create a role.
++const DB_URL = process.env.DATABASE_URL
++const RUNTIME_ROLE = 'qb_split_runtime_test'
++const RUNTIME_PASSWORD = 'split-role-test-only'
++const OLD_PARTITION = 'page_views_20200102'
++const FUNCTIONS_SQL = readFileSync(
++  join(__dirname, '..', '..', 'ipc', 'page-view-partition-functions.sql'),
++  'utf8'
++)
++
++let owner: Database | null = null
++let runtime: Database | null = null
++
++async function partitionNames(db: Database): Promise<string[]> {
++  const rows = await db.execute(
++    sql`SELECT c.relname AS relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid WHERE i.inhparent = 'page_views'::regclass`
++  )
++  return Array.from(rows as Iterable<{ relname: string }>).map((r) => r.relname)
++}
++
++async function dayName(db: Database, offset: number): Promise<string> {
++  const r = await db.execute(
++    sql`SELECT 'page_views_' || to_char(current_date + ${offset}::int, 'YYYYMMDD') AS name`
++  )
++  return Array.from(r as Iterable<{ name: string }>)[0].name
++}
++
++function pageView() {
++  return {
++    siteOrigin: 'https://split-role.test',
++    surface: 'portal',
++    path: '/split-role',
++    source: 'direct',
++    country: null,
++    device: 'desktop',
++    browser: 'test',
++    os: 'test',
++    visitorHash: 'split-role-test',
++    deviceId: null,
++  } as never
++}
++
++beforeAll(async () => {
++  if (!DB_URL) return
++  owner = createDb(DB_URL, { max: 1 })
++  // Installed and left in place: other DB test files run in parallel and must never see the
++  // functions disappear mid-call. CREATE OR REPLACE makes this idempotent.
++  await owner.execute(sql.raw(FUNCTIONS_SQL))
++  await owner.execute(sql.raw(`DROP ROLE IF EXISTS ${RUNTIME_ROLE}`))
++  await owner.execute(sql.raw(`CREATE ROLE ${RUNTIME_ROLE} LOGIN PASSWORD '${RUNTIME_PASSWORD}'`))
++  const dbName = new URL(DB_URL).pathname.slice(1)
++  await owner.execute(sql.raw(`GRANT CONNECT ON DATABASE "${dbName}" TO ${RUNTIME_ROLE}`))
++  await owner.execute(sql.raw(`GRANT USAGE ON SCHEMA public TO ${RUNTIME_ROLE}`))
++  await owner.execute(sql.raw(`REVOKE CREATE ON SCHEMA public FROM PUBLIC`))
++  await owner.execute(sql.raw(`GRANT SELECT, INSERT, DELETE ON page_views TO ${RUNTIME_ROLE}`))
++  const url = new URL(DB_URL)
++  url.username = RUNTIME_ROLE
++  url.password = RUNTIME_PASSWORD
++  runtime = createDb(url.toString(), { max: 1 })
++})
++
++afterAll(async () => {
++  if (!owner) return
++  // @ts-expect-error optional teardown
++  await runtime?.$client?.end?.()
++  await owner.execute(
++    sql.raw(`DELETE FROM page_views WHERE site_origin = 'https://split-role.test'`)
++  )
++  await owner.execute(sql.raw(`DROP TABLE IF EXISTS "${OLD_PARTITION}"`))
++  await owner.execute(
++    sql.raw(
++      `REVOKE ALL ON FUNCTION public.iplaycafe_page_view_partitions_ensure(integer, integer), public.iplaycafe_page_view_partition_ensure_day(date), public.iplaycafe_page_view_partitions_drop_before(integer) FROM ${RUNTIME_ROLE}`
++    )
++  )
++  await owner.execute(sql.raw(`REVOKE ALL ON page_views FROM ${RUNTIME_ROLE}`))
++  await owner.execute(sql.raw(`REVOKE ALL ON SCHEMA public FROM ${RUNTIME_ROLE}`))
++  const dbName = new URL(DB_URL!).pathname.slice(1)
++  await owner.execute(sql.raw(`REVOKE ALL ON DATABASE "${dbName}" FROM ${RUNTIME_ROLE}`))
++  await owner.execute(sql.raw(`DROP ROLE IF EXISTS ${RUNTIME_ROLE}`))
++  // @ts-expect-error optional teardown
++  await owner?.$client?.end?.()
++})
++
++describe.skipIf(!DB_URL)(
++  'page_views partitions under a runtime role that does not own the table',
++  () => {
++    it('cannot run the original partition DDL itself (the live failure)', async () => {
++      await expect(
++        runtime!.execute(
++          sql.raw(
++            `DO $$ BEGIN EXECUTE format('CREATE TABLE IF NOT EXISTS %I PARTITION OF "page_views" FOR VALUES FROM (%L) TO (%L)', 'page_views_20991231', date '2099-12-31', date '2100-01-01'); END $$;`
++          )
++        )
++      ).rejects.toThrow()
++    })
++
++    it('creates the window, repairs a missing day and drops expired days through the functions', async () => {
++      await owner!.execute(
++        sql.raw(
++          `GRANT EXECUTE ON FUNCTION public.iplaycafe_page_view_partitions_ensure(integer, integer), public.iplaycafe_page_view_partition_ensure_day(date), public.iplaycafe_page_view_partitions_drop_before(integer) TO ${RUNTIME_ROLE}`
++        )
++      )
++
++      await ensurePageViewPartitions(runtime!, { daysAhead: 9 })
++      expect(await partitionNames(owner!)).toContain(await dayName(owner!, 9))
++
++      // Insert repair: today's partition is missing, the insert creates it and lands.
++      const today = await dayName(owner!, 0)
++      await owner!.execute(
++        sql.raw(
++          `DELETE FROM page_views WHERE occurred_at >= current_date AND occurred_at < current_date + 1`
++        )
++      )
++      await owner!.execute(sql.raw(`DROP TABLE IF EXISTS "${today}"`))
++      await insertPageView(runtime!, pageView())
++      expect(await partitionNames(owner!)).toContain(today)
++      const count = await owner!.execute(
++        sql`SELECT count(*)::int AS n FROM page_views WHERE site_origin = 'https://split-role.test'`
++      )
++      expect(Array.from(count as Iterable<{ n: number }>)[0].n).toBe(1)
++
++      // Retention: an old day goes, recent days stay.
++      await owner!.execute(
++        sql.raw(
++          `CREATE TABLE IF NOT EXISTS "${OLD_PARTITION}" PARTITION OF "page_views" FOR VALUES FROM ('2020-01-02') TO ('2020-01-03')`
++        )
++      )
++      const dropped = await dropExpiredPageViewPartitions(runtime!, { retentionDays: 90 })
++      expect(dropped).toContain(OLD_PARTITION)
++      const remaining = await partitionNames(owner!)
++      expect(remaining).not.toContain(OLD_PARTITION)
++      expect(remaining).toContain(today)
++    })
++
++    it('refuses windows and retention outside the bounds', async () => {
++      await expect(
++        runtime!.execute(sql`SELECT public.iplaycafe_page_view_partitions_ensure(-1, 400)`)
++      ).rejects.toThrow()
++      await expect(
++        runtime!.execute(sql`SELECT * FROM public.iplaycafe_page_view_partitions_drop_before(1)`)
++      ).rejects.toThrow()
++    })
++  }
++)
+diff --git a/packages/db/src/page-view-partitions.ts b/packages/db/src/page-view-partitions.ts
+index b76b72bd0..13ff28751 100644
+--- a/packages/db/src/page-view-partitions.ts
++++ b/packages/db/src/page-view-partitions.ts
+@@ -11,6 +11,14 @@
+  * The window is a forecast, not a guarantee: a workspace whose maintenance did
+  * not run for longer than the window has no partition for today. insertPageView
+  * covers that at the point of use by creating the missing day and retrying.
++ *
++ * Split roles (iPLAYCAFE): where the application connects as a runtime role
++ * that does not own page_views, it cannot create or drop partitions (Postgres
++ * needs the parent's owner for both). The table owner then installs three
++ * SECURITY DEFINER functions (docs/page-view-partition-functions.sql in the
++ * quackback-source release), and every path below calls them when they exist.
++ * Without them (a single-role install, a fresh test database) the original
++ * statements run as before.
+  */
+ import { sql } from 'drizzle-orm'
+ import type { Database } from './client'
+@@ -18,6 +26,24 @@ import { pageViews } from './schema/visitor-analytics'
+ 
+ const PARTITION_NAME = /^page_views_(\d{8})$/
+ 
++/** Owner-installed functions, by exact signature (see the header). */
++export const PAGE_VIEW_PARTITION_DEFINERS = {
++  ensure: 'public.iplaycafe_page_view_partitions_ensure(integer,integer)',
++  ensureDay: 'public.iplaycafe_page_view_partition_ensure_day(date)',
++  dropBefore: 'public.iplaycafe_page_view_partitions_drop_before(integer)',
++} as const
++
++/**
++ * Is this owner-installed function present? `to_regprocedure` returns NULL
++ * for a missing function instead of raising, so the check never aborts the
++ * caller's transaction.
++ */
++async function hasDefiner(db: Database, signature: string): Promise<boolean> {
++  const result = await db.execute(sql`SELECT to_regprocedure(${signature}) IS NOT NULL AS present`)
++  const [row] = Array.from(result as Iterable<{ present: boolean }>)
++  return row?.present === true
++}
++
+ /**
+  * Serialises partition creation on one database. `CREATE TABLE IF NOT EXISTS`
+  * alone is not race-safe: two sessions can both see the name free, and the
+@@ -44,6 +70,12 @@ export async function ensurePageViewPartitions(
+   opts?: { daysAhead?: number }
+ ): Promise<void> {
+   const daysAhead = clampInt(opts?.daysAhead ?? 7, 1, 60)
++  if (await hasDefiner(db, PAGE_VIEW_PARTITION_DEFINERS.ensure)) {
++    await db.execute(
++      sql`SELECT public.iplaycafe_page_view_partitions_ensure(-1, ${daysAhead}::int)`
++    )
++    return
++  }
+   await db.execute(
+     sql.raw(`DO $$
+ DECLARE
+@@ -66,6 +98,14 @@ END $$;`)
+  * bounds always line up with partitions created there.
+  */
+ export async function ensurePageViewPartitionFor(db: Database, occurredAt?: Date): Promise<void> {
++  if (await hasDefiner(db, PAGE_VIEW_PARTITION_DEFINERS.ensureDay)) {
++    const dayExpr =
++      occurredAt === undefined
++        ? sql`current_date`
++        : sql`(${occurredAt.toISOString()}::timestamptz)::date`
++    await db.execute(sql`SELECT public.iplaycafe_page_view_partition_ensure_day(${dayExpr})`)
++    return
++  }
+   const day =
+     occurredAt === undefined ? 'current_date' : `('${occurredAt.toISOString()}'::timestamptz)::date`
+   await db.execute(
+@@ -127,6 +167,13 @@ export async function dropExpiredPageViewPartitions(
+ ): Promise<string[]> {
+   const retentionDays = clampInt(opts?.retentionDays ?? 90, 1, 3650)
+ 
++  if (await hasDefiner(db, PAGE_VIEW_PARTITION_DEFINERS.dropBefore)) {
++    const droppedResult = await db.execute(
++      sql`SELECT dropped FROM public.iplaycafe_page_view_partitions_drop_before(${retentionDays}::int) AS dropped`
++    )
++    return Array.from(droppedResult as Iterable<{ dropped: string }>).map((r) => r.dropped)
++  }
++
+   const cutoffResult = await db.execute(
+     sql`SELECT to_char(current_date - ${retentionDays}::int, 'YYYYMMDD') AS cutoff`
+   )
