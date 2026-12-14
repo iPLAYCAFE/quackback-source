@@ -1,0 +1,143 @@
+diff --git a/apps/web/src/components/admin/settings/mcp/__tests__/mcp-setup-guide.test.tsx b/apps/web/src/components/admin/settings/mcp/__tests__/mcp-setup-guide.test.tsx
+index 2bec69002..e734de53b 100644
+--- a/apps/web/src/components/admin/settings/mcp/__tests__/mcp-setup-guide.test.tsx
++++ b/apps/web/src/components/admin/settings/mcp/__tests__/mcp-setup-guide.test.tsx
+@@ -34,7 +34,7 @@ describe('McpSetupGuide', () => {
+ 
+   it('lists the tools the server registers, and no tool it does not', () => {
+     renderInEnglish(<McpSetupGuide endpointUrl="https://example.test/api/mcp" />)
+-    expect(screen.queryByText('list_suggestions')).toBeNull()
++    expect(screen.queryByText('not_a_registered_tool')).toBeNull()
+     for (const tool of ['get_settings', 'update_settings', 'navigate_workspace', 'list_tickets'])
+       expect(screen.getByText(tool)).toBeTruthy()
+     for (const tool of MCP_TOOL_NAMES) expect(screen.getByText(tool)).toBeTruthy()
+diff --git a/apps/web/src/lib/server/domains/conversation/__tests__/conversation-spam-filter.luna-wire.test.ts b/apps/web/src/lib/server/domains/conversation/__tests__/conversation-spam-filter.luna-wire.test.ts
+index 681c22421..e8f465b53 100644
+--- a/apps/web/src/lib/server/domains/conversation/__tests__/conversation-spam-filter.luna-wire.test.ts
++++ b/apps/web/src/lib/server/domains/conversation/__tests__/conversation-spam-filter.luna-wire.test.ts
+@@ -34,6 +34,7 @@ import { classifyInboundAsSpam } from '../conversation.spam-filter'
+ 
+ const input = {
+   senderEmail: 'synthetic@example.test',
++  trustedSenderEmail: null,
+   subject: 'Synthetic classification request',
+   content: 'Synthetic request body for the installed SDK wire test.',
+ }
+diff --git a/apps/web/src/lib/server/domains/help-center/help-center.article-feedback.service.ts b/apps/web/src/lib/server/domains/help-center/help-center.article-feedback.service.ts
+index f01399104..d55a97e4d 100644
+--- a/apps/web/src/lib/server/domains/help-center/help-center.article-feedback.service.ts
++++ b/apps/web/src/lib/server/domains/help-center/help-center.article-feedback.service.ts
+@@ -17,7 +17,6 @@ import type { KbArticleFeedbackId, KbArticleId, PrincipalId } from '@quackback/i
+ import { NotFoundError, ValidationError } from '@/lib/shared/errors'
+ import { ARTICLE_FEEDBACK_REASON_MAX_LENGTH } from '@/lib/shared/schemas/help-center'
+ import { logger } from '@/lib/server/logger'
+-import type { Actor } from '@/lib/server/policy/types'
+ import { helpCenterVisibilityConditions } from './help-center-search.service'
+ 
+ const log = logger.child({ component: 'help-center-article-feedback' })
+diff --git a/apps/web/src/lib/server/domains/tickets/__tests__/native-ticket-attachments.test.ts b/apps/web/src/lib/server/domains/tickets/__tests__/native-ticket-attachments.test.ts
+index 15f26b4ae..816fb7bee 100644
+--- a/apps/web/src/lib/server/domains/tickets/__tests__/native-ticket-attachments.test.ts
++++ b/apps/web/src/lib/server/domains/tickets/__tests__/native-ticket-attachments.test.ts
+@@ -137,7 +137,6 @@ async function upload(owner: PrincipalId) {
+     name: 'report.pdf',
+     source: 'visitor',
+     uploadedById: owner,
+-    unverifiedSender: false,
+   })
+ }
+ function nativeInput(requester: PrincipalId, fileId: string) {
+diff --git a/apps/web/src/lib/server/mcp/__tests__/handler.test.ts b/apps/web/src/lib/server/mcp/__tests__/handler.test.ts
+index 8b8669aae..0678ae0b3 100644
+--- a/apps/web/src/lib/server/mcp/__tests__/handler.test.ts
++++ b/apps/web/src/lib/server/mcp/__tests__/handler.test.ts
+@@ -897,7 +897,7 @@ describe('MCP HTTP Handler', () => {
+       expect(toolNames).toContain('navigate_workspace')
+       // Settings change directly through update_settings; no tool files a settings card.
+       expect(toolNames).not.toContain('propose_settings_change')
+-      expect(toolNames).toHaveLength(69)
++      expect(toolNames).toHaveLength(70)
+     })
+ 
+     it('list_suggestions lists pending merge suggestions without auditing a read-only call', async () => {
+diff --git a/apps/web/src/lib/server/mcp/__tests__/protocol-eras.test.ts b/apps/web/src/lib/server/mcp/__tests__/protocol-eras.test.ts
+index 57c7cd558..64a9e917f 100644
+--- a/apps/web/src/lib/server/mcp/__tests__/protocol-eras.test.ts
++++ b/apps/web/src/lib/server/mcp/__tests__/protocol-eras.test.ts
+@@ -175,7 +175,7 @@ describe('MCP 2026-07-28 (stateless, per-request envelope)', () => {
+       securitySchemes?: unknown
+       outputSchema?: { type?: string }
+     }[]
+-    expect(tools).toHaveLength(69)
++    expect(tools).toHaveLength(70)
+     const search = tools.find((tool) => tool.name === 'search')
+     expect(search?.title).toBe('Search workspace')
+     const schemes = [{ type: 'oauth2', scopes: ['read:feedback', 'read:article'] }]
+@@ -327,7 +327,7 @@ describe('MCP 2025-11-25 (initialize, then stateless JSON)', () => {
+     expect(notified.status).toBe(202)
+ 
+     const list = await json(await handleMcpRequest(legacy('tools/list')))
+-    expect(list.result?.tools).toHaveLength(69)
++    expect(list.result?.tools).toHaveLength(70)
+     const legacySearch = (list.result?.tools as { name: string; securitySchemes?: unknown }[]).find(
+       (tool) => tool.name === 'search'
+     )
+diff --git a/apps/web/src/lib/server/mcp/tools/output-schemas.ts b/apps/web/src/lib/server/mcp/tools/output-schemas.ts
+index b867ebec5..cf16063f2 100644
+--- a/apps/web/src/lib/server/mcp/tools/output-schemas.ts
++++ b/apps/web/src/lib/server/mcp/tools/output-schemas.ts
+@@ -55,6 +55,11 @@ export const TOOL_OUTPUT_SCHEMAS: Readonly<Record<string, z.ZodType>> = {
+     activities: z.array(item).describe('The post’s activity, newest first'),
+     untrusted,
+   }),
++  list_suggestions: z.looseObject({
++    suggestions: z.array(z.looseObject({})).describe('Pending merge suggestions'),
++    total: z.number().describe('Pending suggestions that match, beyond this page'),
++    untrusted,
++  }),
+   list_conversations: page('conversations', 'Support conversations, most recent first'),
+   get_conversation: z.looseObject({
+     conversation: item,
+diff --git a/apps/web/src/lib/server/policy/authz-matrix/__tests__/scan.test.ts b/apps/web/src/lib/server/policy/authz-matrix/__tests__/scan.test.ts
+index dc34dab0a..6c6ff083e 100644
+--- a/apps/web/src/lib/server/policy/authz-matrix/__tests__/scan.test.ts
++++ b/apps/web/src/lib/server/policy/authz-matrix/__tests__/scan.test.ts
+@@ -302,9 +302,9 @@ describe('scanMcpTools — tool authorization extraction', () => {
+ })
+ 
+ describe('scanAllMcpTools — live tool modules', () => {
+-  it('finds all 69 tools across the tool modules, each with at least one scope', () => {
++  it('finds all 70 tools across the tool modules, each with at least one scope', () => {
+     const tools = scanAllMcpTools(SRC_ROOT)
+-    expect(tools).toHaveLength(69)
++    expect(tools).toHaveLength(70)
+     expect(tools.filter((t) => t.scopes.length === 0)).toEqual([])
+   })
+ })
+diff --git a/apps/web/src/lib/shared/mcp-tools.ts b/apps/web/src/lib/shared/mcp-tools.ts
+index e72f09fe0..589120acf 100644
+--- a/apps/web/src/lib/shared/mcp-tools.ts
++++ b/apps/web/src/lib/shared/mcp-tools.ts
+@@ -24,6 +24,7 @@ export const MCP_TOOL_NAMES = [
+   'create_changelog',
+   'update_changelog',
+   'delete_changelog',
++  'list_suggestions',
+   'accept_suggestion',
+   'dismiss_suggestion',
+   'restore_suggestion',
+diff --git a/server.json b/server.json
+index 37c4a5705..5c213f3f3 100644
+--- a/server.json
++++ b/server.json
+@@ -153,6 +153,10 @@
+       "name": "get_details",
+       "description": "Get full details for any entity by TypeID"
+     },
++    {
++      "name": "list_suggestions",
++      "description": "List pending post-to-post merge suggestions, newest first or by duplicate relevance"
++    },
+     {
+       "name": "accept_suggestion",
+       "description": "Accept a post-to-post merge suggestion, merging the source post into the target"

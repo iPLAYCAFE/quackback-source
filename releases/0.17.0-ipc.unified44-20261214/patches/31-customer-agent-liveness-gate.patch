@@ -1,0 +1,95 @@
+diff --git a/apps/web/src/lib/server/domains/assistant/__tests__/assistant-liveness.test.ts b/apps/web/src/lib/server/domains/assistant/__tests__/assistant-liveness.test.ts
+index b580b4863..e1a44a64c 100644
+--- a/apps/web/src/lib/server/domains/assistant/__tests__/assistant-liveness.test.ts
++++ b/apps/web/src/lib/server/domains/assistant/__tests__/assistant-liveness.test.ts
+@@ -33,6 +33,14 @@ describe('assistantLiveness', () => {
+     expect(await assistantLiveness(responding)).toBe('live')
+   })
+ 
++  it('asks for the customer agent, which has its own route and no global fallback', async () => {
++    await assistantLiveness(responding)
++    expect(isAssistantConfigured).toHaveBeenCalledWith('customer_support')
++    // A global AI client alone must not make the customer agent live.
++    isAssistantConfigured.mockImplementation((role?: string) => role !== 'customer_support')
++    expect(await assistantLiveness(responding)).toBe('no_ai')
++  })
++
+   it('is not live without an AI client, whatever the deployment says', async () => {
+     isAssistantConfigured.mockReturnValue(false)
+     expect(await assistantLiveness(responding)).toBe('no_ai')
+diff --git a/apps/web/src/lib/server/domains/assistant/assistant-liveness.ts b/apps/web/src/lib/server/domains/assistant/assistant-liveness.ts
+index fec8f1b5e..587e5ee21 100644
+--- a/apps/web/src/lib/server/domains/assistant/assistant-liveness.ts
++++ b/apps/web/src/lib/server/domains/assistant/assistant-liveness.ts
+@@ -19,7 +19,8 @@ import { isAssistantConfigured } from '.'
+ 
+ export type AssistantLiveness =
+   | 'live'
+-  /** No AI provider or chat model is set up on this install. */
++  /** The customer agent has no usable AI route on this install (the fork gates on the
++   *  customer-agent route, not on the global AI client). */
+   | 'no_ai'
+   /** The agent is switched off for the widget. */
+   | 'off'
+@@ -68,7 +69,9 @@ export async function assistantLiveness(
+   messenger?: Pick<MessengerConfig, 'assistant'>,
+   opts: AssistantLivenessOptions = {}
+ ): Promise<AssistantLiveness> {
+-  if (!isAssistantConfigured()) return 'no_ai'
++  // Liveness decides whether the customer-facing agent answers, so it asks the customer
++  // role: that agent runs on its own route and never falls back to the global AI client.
++  if (!isAssistantConfigured('customer_support')) return 'no_ai'
+ 
+   let deployment = messenger?.assistant
+   if (!messenger) {
+diff --git a/apps/web/src/lib/server/domains/assistant/assistant.orchestrator.ts b/apps/web/src/lib/server/domains/assistant/assistant.orchestrator.ts
+index ab4c37a12..7285c9af0 100644
+--- a/apps/web/src/lib/server/domains/assistant/assistant.orchestrator.ts
++++ b/apps/web/src/lib/server/domains/assistant/assistant.orchestrator.ts
+@@ -110,6 +110,18 @@ async function triggerLiveAttributeRecheck(conversationId: ConversationId): Prom
+   }
+ }
+ 
++/**
++ * The customer agent has no usable AI route: every visitor chat goes unanswered, so
++ * this is a warning with a reason, never a silent return (a missing symbol here once
++ * muted every answer for a day and logged only a generic turn failure).
++ */
++function warnNoCustomerAgentRoute(conversationId: ConversationId): void {
++  log.warn(
++    { conversationId, liveness: 'no_ai', reason: 'customer_agent_route_not_configured' },
++    'assistant turn skipped: the customer agent has no usable AI route'
++  )
++}
++
+ /**
+  * Run one out-of-band assistant turn for a widget conversation. Gated on
+  * {@link assistantLiveness} (AI client, deployment, plan, allowance); the silence rule
+@@ -136,8 +148,11 @@ export async function previewAssistantTurnForConversation(
+   conversationId: ConversationId,
+   opts?: { surface?: 'widget' | 'workflow_step' }
+ ): Promise<AssistantTurnEligibility> {
+-  if (!isAssistantConfigured('customer_support')) return 'declined'
+-  if ((await assistantLiveness()) !== 'live') return 'declined'
++  const liveness = await assistantLiveness()
++  if (liveness !== 'live') {
++    if (liveness === 'no_ai') warnNoCustomerAgentRoute(conversationId)
++    return 'declined'
++  }
+ 
+   const [assistantPrincipalId, threadRows] = await Promise.all([
+     ensureAssistantPrincipalId(),
+@@ -161,12 +176,11 @@ export async function runAssistantTurnForConversation(
+     stepInstructions?: string | null
+   }
+ ): Promise<void> {
+-  if (!isAssistantConfigured('customer_support')) return
+-
+   // The same verdict the widget fronts conversations by: without it the
+   // conversation stays with the team.
+   const liveness = await assistantLiveness()
+   if (liveness !== 'live') {
++    if (liveness === 'no_ai') warnNoCustomerAgentRoute(conversationId)
+     if (liveness === 'not_on_plan' || liveness === 'budget_used_up') {
+       log.info({ conversationId, liveness }, 'assistant turn skipped')
+     }
