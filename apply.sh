@@ -44,6 +44,20 @@ while IFS= read -r line; do
   esac
 done < "$rdir/series"
 
+if [ -f "$rdir/post-apply.py" ]; then
+  if python3 -c "" >/dev/null 2>&1; then
+    python3 "$rdir/post-apply.py" "$target"
+  elif python -c "" >/dev/null 2>&1; then
+    python "$rdir/post-apply.py" "$target"
+  elif py -3 -c "" >/dev/null 2>&1; then
+    py -3 "$rdir/post-apply.py" "$target"
+  else
+    echo "python3 is required to run $rdir/post-apply.py" >&2
+    exit 1
+  fi
+  echo "applied:  post-apply.py"
+fi
+
 [ "$(cd "$target" && sha256sum bun.lock | cut -d' ' -f1)" = "$lock" ] || { echo "a patch changed bun.lock" >&2; exit 1; }
 if [ "$withheld" -gt 0 ]; then
   echo "NOTE: $withheld patch(es) are withheld under coordinated disclosure; this tree is not yet the complete source of $release."
