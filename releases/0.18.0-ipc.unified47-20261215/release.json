@@ -1,0 +1,172 @@
+{
+  "schemaVersion": 1,
+  "releaseId": "0.18.0-ipc.unified47-20261215",
+  "upstream": {
+    "repository": "https://github.com/QuackbackIO/quackback.git",
+    "tag": "v0.18.0",
+    "commit": "6ca7a1f786ca683220675ad3f76aa606e572cad3",
+    "appVersion": "0.18.0",
+    "widgetSdkVersion": "0.1.7",
+    "bunLockSha256": "76f2345ced18d4e8318fba4840c54095095408750e185274a475dfb783258188"
+  },
+  "toolchain": {
+    "bun": "1.4.5",
+    "buildImage": "oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18",
+    "runImage": "oven/bun:1.4.5-alpine@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b",
+    "dockerfile": "apps/web/Dockerfile"
+  },
+  "overlayProfile": "unified47-bunny-native",
+  "schemaDigest": "2462ab1004f388ca59b247feb9d69a4c13ea3a7986fb0820c08340d6b5972929",
+  "ledgerLength": 352,
+  "postApply": {
+    "script": "post-apply.py",
+    "localesOverlay": "locales-overlay.json"
+  },
+  "patches": [
+    {
+      "order": 1,
+      "file": "patches/01-build-image-pins.patch",
+      "overlayId": null,
+      "sha256": "395584ad6510178c50b782210055d32e0d39040de21d75bfeaf04ce2d9029f25",
+      "summary": "Digest-pinned oven/bun 1.4.5 build and alpine runtime base images",
+      "status": "public",
+      "published": true
+    },
+    {
+      "order": 2,
+      "file": "patches/02-unified-platform-overlay.patch",
+      "overlayId": "unified",
+      "sha256": "310119b4db4e10396cbce31841e4614ae64bef64e75e365615388ddecdebf6ad",
+      "summary": "Unified platform overlay rebased onto v0.18.0 (6ca7a1f786): EMAIL_SIDECAR_* + provider 'sidecar' only, cookieless Layer-1 analytics, outputBudgetOptions+classificationModelOptions, Drizzle 0323..0329+0324 sealed prefix + 0325..0368 monotonic when (0367=1791244800060, 0368=1791244800070), folded 10-customer-agent-same-origin-proxy, 17-native-host-contract-v2, 27-platform-release-ready-envelope, 28-native-jobs-health-endpoint (/__ipc-jobs/health), 31-customer-agent-liveness-gate, and 32 overlay test repairs",
+      "status": "public",
+      "published": true
+    },
+    {
+      "order": 3,
+      "file": "patches/04-ai-structured-output-nonstream.patch",
+      "overlayId": "ai-nonstream",
+      "sha256": "d1853d7e004d3f04761a1f8f17f65a72ac8100342cd0db8b080f813f8afdaa90",
+      "summary": "Add AI_STRUCTURED_OUTPUT_STREAM=false option for one-shot structured chat output and its @tanstack/ai 1.x contract tests",
+      "status": "public",
+      "published": true
+    },
+    {
+      "order": 4,
+      "file": "patches/09-pipeline-files-proxy.patch",
+      "overlayId": "pipeline-files-proxy",
+      "sha256": "c2e7752abe69d9024aa22235378ba9dcabf4a33691b5015c2e520c1221e19dfb",
+      "summary": "Proxy /api/storage/$ files/ keys with attachment, sandbox CSP, and nosniff headers even when S3_PROXY=false (including pipeline PDFs in serve-policy)",
+      "status": "public",
+      "published": true
+    },
+    {
+      "order": 5,
+      "file": "patches/12-generated-and-authz-coverage.patch",
+      "overlayId": "generated-authz",
+      "sha256": "8f31f79e5739d410bf8dc73f0a77f1cd93b6c113bc11fd7a94e832be6598bdd2",
+      "summary": "Update platform-schema.generated.json (AI_STRUCTURED_OUTPUT_STREAM) and classify nativeHostActionFn in authz-matrix classifications (list_suggestions removed after Stage 3.2 externalization; MATRIX.md updated deterministically by post-apply.py)",
+      "status": "public",
+      "published": true
+    },
+    {
+      "order": 6,
+      "file": "patches/14-ai-error-taxonomy.patch",
+      "overlayId": "ai-error-taxonomy",
+      "sha256": "d54d20114c7c111d6c1e83de44838a52fc618e4a3346c1228c157d460d489acb",
+      "summary": "Emit strict enumerated error taxonomy {httpStatus, errorClass, finishReason, attempt, stage} from safeAIError with zero free-form text, including Cloudflare AI Gateway 2052 / billing_insufficient_balance classification",
+      "status": "public",
+      "published": true
+    },
+    {
+      "order": 7,
+      "file": "patches/15-zero-anonymous-guards.patch",
+      "overlayId": "zero-anonymous-guards",
+      "sha256": "130c962b232da8ba3df132e1eb052611836bf56461b63cc6dfe1317ed0077691",
+      "summary": "Enforce Zero-Anonymous session guards in conversation server functions and POST /api/widget/kb-ask (403 ANONYMOUS_DISABLED); GET /api/widget/kb-ask probe returns 200 {data:{enabled:false}} for unauthenticated callers when allowAnonymous is disabled",
+      "status": "public",
+      "published": true
+    },
+    {
+      "order": 8,
+      "file": "patches/16-widget-sign-in-to-chat.patch",
+      "overlayId": "widget-sign-in-to-chat",
+      "sha256": "1f71ff410e43890fd91c9c605a7eb80a821769ffd8af64abfc406045733416a9",
+      "summary": "Widget shows \"Sign in to chat\" and emits auth-required when anonymous access is off and the visitor is not identified; readable 413 (Over N MB) and 403 ANONYMOUS_DISABLED upload refusals",
+      "status": "public",
+      "published": true
+    },
+    {
+      "order": 9,
+      "file": "patches/18-v1-conversation-message-attachments.patch",
+      "overlayId": "v1-conversation-message-attachments",
+      "sha256": "f6f36919be50f195c66d0cc526091934cdd9c92d23d40ad32d1ab315e22e6ce9",
+      "summary": "GET /api/v1/conversations/:id/messages (and the reply/note responses) return each message's attachments with current read links, as the ticket messages API does; OpenAPI MessageSchema documents the field",
+      "status": "public",
+      "published": true
+    },
+    {
+      "order": 10,
+      "file": "patches/20-reporter-snapshot.patch",
+      "overlayId": "reporter-snapshot",
+      "sha256": "384e51def8d897d5dbde0e5344158198cbd6edced986f72f685d5eab27f5c1ba",
+      "summary": "Reporter snapshot rebased cleanly onto v0.18.0 (Patch 19 dropped; superseded by upstream #1804): copy matching user attributes onto new messenger conversations and public/widget posts at creation and show \"When posted\" beside \"Now\" in the admin post customer-context panel",
+      "status": "public",
+      "published": true
+    },
+    {
+      "order": 11,
+      "file": "patches/21-page-view-partition-definers.patch",
+      "overlayId": "page-view-partition-definers",
+      "sha256": "4269871e0a6dabde10546d6ec2616965129c5bfbd1f1798ebeda012f1d19e37e",
+      "summary": "page_views partition maintenance for a runtime role that does not own page_views via owner-installed SECURITY DEFINER functions (packages/db/ipc/page-view-partition-functions.sql) with DDL fallback",
+      "status": "public",
+      "published": true
+    },
+    {
+      "order": 12,
+      "file": "patches/22-hc-default-locale-links.patch",
+      "overlayId": "hc-default-locale-links",
+      "sha256": "4c908b6f6ee97978c477250d19791a47dbfe23ac663ba3bbc17f63dcfba81fe3",
+      "summary": "Preserve optional locale override on AskAiAnswerPanel (WidgetHelp intl.locale) and HelpCenterPopularArticles on top of upstream useHelpCenterMainLanguage(), plus default-locale URL tests",
+      "status": "public",
+      "published": true
+    },
+    {
+      "order": 13,
+      "file": "patches/23-hide-branding-env.patch",
+      "overlayId": "hide-branding-env",
+      "sha256": "7a63042fe66a2d375f36b1811daaabcc5349766fc8ac98e1d1507eb71f06981f",
+      "summary": "Add QUACKBACK_HIDE_BRANDING=true environment override in shouldShowPoweredBy and unavailable-page footer",
+      "status": "public",
+      "published": true
+    },
+    {
+      "order": 14,
+      "file": "patches/24-widget-capture-hook.patch",
+      "overlayId": "widget-capture-hook",
+      "sha256": "87f67a4b7bb62f229d529c445cc68bc972437f6e40cd83963787a64b22ea6d70",
+      "summary": "Add captureConfig/captureSuspend/captureClose SDK commands and lazy edge capture.js loader hook on native-capture-request",
+      "status": "public",
+      "published": true
+    },
+    {
+      "order": 15,
+      "file": "patches/25-visitor-rollup-sequential-and-bounded.patch",
+      "overlayId": "visitor-rollup-sequential-and-bounded",
+      "sha256": "a1ab2b9a785bab013547361b7271725bd83e212151bcd2f76a9fe39c350dc2f3",
+      "summary": "Bound computeTopStats with occurred_at < toDate::date (utcDay(now, 2)) to prune future partitions, run refreshVisitorAnalytics daily and (period, surface) scans sequentially, and raise analytics job leaseMs to 120_000",
+      "status": "public",
+      "published": true
+    },
+    {
+      "order": 16,
+      "file": "patches/30-native-capture-and-lightbox-assets.patch",
+      "overlayId": "native-capture-and-lightbox-assets",
+      "sha256": "3272da2330b6cbe7559e77b7e8f45c64391ab86ae63b998425cf2f5f392aff8d",
+      "summary": "Serve /__ipc-assets/capture.f8c041d4.js and lightbox CSS/JS natively and inject __QUACKBACK_CAPTURE_MANIFEST__ and lightbox assets on portal HTML pages",
+      "status": "public",
+      "published": true
+    }
+  ],
+  "complete": true
+}

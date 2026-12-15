@@ -1,0 +1,16 @@
+01-build-image-pins.patch
+02-unified-platform-overlay.patch
+04-ai-structured-output-nonstream.patch
+09-pipeline-files-proxy.patch
+12-generated-and-authz-coverage.patch
+14-ai-error-taxonomy.patch
+15-zero-anonymous-guards.patch
+16-widget-sign-in-to-chat.patch
+18-v1-conversation-message-attachments.patch
+20-reporter-snapshot.patch
+21-page-view-partition-definers.patch
+22-hc-default-locale-links.patch
+23-hide-branding-env.patch
+24-widget-capture-hook.patch
+25-visitor-rollup-sequential-and-bounded.patch
+30-native-capture-and-lightbox-assets.patch
