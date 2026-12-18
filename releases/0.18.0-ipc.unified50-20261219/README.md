@@ -1,15 +1,22 @@
-# Release `0.18.0-ipc.unified50-20261218` (draft, not served)
+# Release `0.18.0-ipc.unified50-20261219`
 
-- **Status:** draft upstream sync. No portal serves this release; `servedImageDigest` and `servedAt` stay `null` until an image built from it is rolled out.
-- **Upstream:** `QuackbackIO/quackback` `main` (`63cecd895e70601fef30e4f227513dff6c82f730`, `#2010`), 147 commits after `unified49`'s `ab5db47b844291ba7eb647041dc8fbdee107e4bf`. App `0.18.0`, widget SDK `0.1.7`, `bun.lock` unchanged (`76f2345c...`), 0 new upstream DB migrations.
+- **Status:** cut for a `fb-dev` canary only (`feedback.iplaycafe.dev`). The other five portals stay on `0.18.0-ipc.unified49-20261217` until the operator approves the fleet roll. `servedImageDigest` and `servedAt` stay `null` here; the canary receipt lives in `iPLAYCAFE/platform` `docs/receipts/`.
+- **Upstream:** `QuackbackIO/quackback` `main` (`8ffbea1ea9c7d9ec5b298dac6cf1a5570229c84f`, `#2021`), 154 commits after `unified49`'s `ab5db47b844291ba7eb647041dc8fbdee107e4bf` (the `2026-12-18` draft stopped at `63cecd895`, `#2010`; 7 more since: `#2019`, `#2050`, `#2051`, `#2028`, `#2025`, `#2018`, `#2021`). App `0.18.0`, widget SDK `0.1.7`, `bun.lock` unchanged (`76f2345c...`), 0 new upstream DB migrations.
 - **Schema digest:** `2462ab1004f388ca59b247feb9d69a4c13ea3a7986fb0820c08340d6b5972929` (`ledgerLength: 352`, carried from `unified49`: no upstream change under `packages/db/`).
-- **Patch count:** `21` ordered patches, same series as `unified49`. 20 are byte-identical to `unified49`; only `20-reporter-snapshot.patch` was rebased (its `public-posts.ts` and `anonymous-feature-flags.test.ts` sections, regenerated against the new base; every other section byte-identical).
+- **Patch count:** `21` ordered patches, same series as `unified49`. 20 are byte-identical to `unified49`; only `20-reporter-snapshot.patch` was rebased, in the `63cecd895` draft (its `public-posts.ts` and `anonymous-feature-flags.test.ts` sections, regenerated against that base; every other section byte-identical). It applies unchanged on `8ffbea1ea`.
 
 ## Rebase notes
 
 - `20-reporter-snapshot.patch`: upstream `#1863`, `#1869`, `#1958` and `#1964` wrapped `createPost` in `runCreatePublicPost` with a `createOnce` helper (feedback receipt plus anonymous post-cap charge). The reporter-snapshot block is kept unchanged and placed after `createOnce`, and the `createOnce(...)` call passes the server-side `widgetMetadata`. The receipt fingerprint still uses the client request `data`. On a retry `createPost` takes the `receipt.savedId` branch and returns the saved row without writing, so the snapshot stored at first save stands (the block still runs and reads the snapshot again, and that value is discarded).
 - `31-portal-header-nav-responsive-wrap.patch`: still needed. No upstream commit in the range touches `portal-header.tsx` or the portal nav.
 - `02e-cookieless-analytics-changelog-and-hc.patch`: still needed. Upstream `#1897` renders a stored `displayDate` as a UTC calendar day (`dateOnly`) on the portal and widget. `02e` adds `displayDate` to `POST /api/v1/changelog` and the MCP create/update tools, `featuredImageUrl` setters, linked-post search with `includeIds`, the cookieless visitor beacon and help-center article feedback; none of that is upstream. Its `resolveUpdatedPublishedAt` hunk only moves upstream's existing keep-`publishedAt`-on-re-save logic into an exported helper (it tests `publishAt === undefined` where upstream tests `!publishAt`), so that sub-hunk duplicates upstream. Behaviour change from `#1897`: `02e`'s API/MCP `displayDate` is stored as `new Date(iso)` and is now shown as its UTC day, so a UTC+7 caller that sends local midnight (`...T00:00:00+07:00`) sees the previous day. Upstream's own `PATCH` endpoint behaves the same; callers should send `YYYY-MM-DDT00:00:00Z`.
+
+## Upstream `63cecd895..8ffbea1ea`
+
+- All 21 patch files are byte-identical to the `2026-12-18` draft and pass `git apply --check` in series order on `8ffbea1ea`; `post-apply.py` runs clean; `bun.lock` unchanged; nothing under `packages/` changed upstream, so `schemaDigest`/`ledgerLength` carry forward.
+- Upstream `#2019` (`dd2869756`) bumps the customer-support prompt to `support-agent-v8`: the Agent now declines requests unrelated to the workspace and records them through `report_inability` with the new reason `out_of_scope`. `02c` touches `assistant.runtime.ts`/`assistant.toolspec.ts` in other hunks only (customer-agent route, `safeAIError` logging) and does not change the system prompt, so the new scope rule is served as upstream wrote it.
+- The other six commits are widget/admin UI fixes (`#2018`, `#2021` late-read reaction/comment state; `#2025` route retry; `#2051` search retry) and fixtures (`#2028`, `#2050`).
+- Upstream PRs tracked for patch removal (`#1401`, `#1811`, `#1812`, `#1817`, `#1818`, `#1819`, `#1908`, `#951`) are all still open on `2026-12-19`: no patch dropped.
 
 ## Patch Inventory (`21` patches)
 

@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
-  "releaseId": "0.18.0-ipc.unified50-20261218",
+  "releaseId": "0.18.0-ipc.unified50-20261219",
   "upstream": {
     "repository": "https://github.com/QuackbackIO/quackback.git",
     "tag": "v0.18.0",
-    "commit": "63cecd895e70601fef30e4f227513dff6c82f730",
+    "commit": "8ffbea1ea9c7d9ec5b298dac6cf1a5570229c84f",
     "appVersion": "0.18.0",
     "widgetSdkVersion": "0.1.7",
     "bunLockSha256": "76f2345ced18d4e8318fba4840c54095095408750e185274a475dfb783258188"
