@@ -39,7 +39,7 @@
 | 22 | `patches/32-host-session-sign-in-methods.patch` | `fbbec0b2e411` | A session made from a host app's identity token cannot change how the person signs in (link a provider, address, password, two-factor, client grants), whatever its scope; identify accepts `exclusive` for a session no other browser holds |
 | 23 | `patches/33-own-sign-in-for-keys.patch` | `0835b59d71b8` | Keys, recovery codes, the widget secret and copied invitation links ask for a sign-in of the portal |
 | 24 | `patches/34-mail-operation-ids.patch` | `002cea37f67e` | Every email names its operation, so the mail sidecar accepts it: rating request, status page confirmation, test emails, install instructions, notices to managers, setup and plan emails, and the team notice of a first email. A test finds a sender that names none |
-| 25 | `patches/35-erase-invitations-and-status-requests.patch` | `2ee6502c5f47` | support-erase also deletes the invitations (with their links) and the status page requests that hold one of the person's addresses, and counts them in the plan |
+| 25 | `patches/35-erase-invitations-and-status-requests.patch` | `fb289645deea` | support-erase also deletes the invitations (with their links) and the status page requests that hold one of the person's addresses, and counts them in the plan |
 
 ## Post-Apply Step
 

@@ -1,22 +1,131 @@
 diff --git a/apps/web/src/lib/server/auth/magic-link-mint.ts b/apps/web/src/lib/server/auth/magic-link-mint.ts
-index d999ba59c56ad806dfa4bdc12ba3c855301a5268..7be71c5f3a9eeb92758d9f57346957885b4e94a2 100644
+index d999ba59c56ad806dfa4bdc12ba3c855301a5268..ea15a997f88610a53fa05cfd797ab9a67898da32 100644
 --- a/apps/web/src/lib/server/auth/magic-link-mint.ts
 +++ b/apps/web/src/lib/server/auth/magic-link-mint.ts
-@@ -156,9 +156,12 @@ export async function revokeMagicLinkToken(token: string | null | undefined): Pr
-  * Used by invite cancellation to invalidate every link the invite ever minted.
-  * No-op on an empty set; already-consumed/expired tokens simply match no rows.
-  */
+@@ -1,6 +1,8 @@
+ import { generateRandomString } from 'better-auth/crypto'
+-import { db, verification, inArray } from '@/lib/server/db'
+ import { getAuth } from './index'
++import { magicLinkIdentifier } from './magic-link-revoke'
++
++export { magicLinkIdentifier, revokeMagicLinkToken, revokeMagicLinkTokens } from './magic-link-revoke'
+ 
+ interface MintOptions {
+   email: string
+@@ -55,27 +57,6 @@ export function isRecoveryToken(token: unknown): boolean {
+ 
+ const DEFAULT_EXPIRES_IN_SECONDS = 10 * 60
+ 
+-/**
+- * Better-Auth 1.7.7+ keys each magic-link row as `magic-link:<token>` and parses
+- * its value with a strict `{ type: 'magic-link', email, name? }` schema. Rows
+- * written with the bare token or the older value shape fail verification.
+- */
+-const MAGIC_LINK_IDENTIFIER_PREFIX = 'magic-link:'
+-
+-/** The verification-row identifier for a bare magic-link token. */
+-export function magicLinkIdentifier(token: string): string {
+-  return `${MAGIC_LINK_IDENTIFIER_PREFIX}${token}`
+-}
+-
+-/**
+- * Every identifier a token may have been stored under: the prefixed one, and
+- * the bare token for links minted before the prefix. Those legacy rows no longer
+- * verify, but they still need deleting when the link is revoked.
+- */
+-function revocableIdentifiers(token: string): string[] {
+-  return [magicLinkIdentifier(token), token]
+-}
+-
+ /** Build the `/verify-magic-link?token=…` URL. */
+ export function buildVerifyMagicLinkUrl(opts: {
+   origin: string
+@@ -139,26 +120,3 @@ export async function mintMagicLinkUrl(
+   // redeemed — or, worse, somewhere it can.
+   return { url, token, sealedAddress: opts.email }
+ }
+-
+-/**
+- * Delete the verification row backing a previously-minted magic link, so the
+- * link can no longer be verified. Used by invitations when they're cancelled
+- * or re-issued. No-op when `token` is null/undefined (e.g. an invite minted
+- * before the token was tracked, or a path that never stored one).
+- */
+-export async function revokeMagicLinkToken(token: string | null | undefined): Promise<void> {
+-  if (!token) return
+-  await db.delete(verification).where(inArray(verification.identifier, revocableIdentifiers(token)))
+-}
+-
+-/**
+- * Bulk-revoke a set of magic-link tokens by deleting their verification rows.
+- * Used by invite cancellation to invalidate every link the invite ever minted.
+- * No-op on an empty set; already-consumed/expired tokens simply match no rows.
+- */
 -export async function revokeMagicLinkTokens(tokens: string[]): Promise<void> {
+-  if (tokens.length === 0) return
+-  await db
+-    .delete(verification)
+-    .where(inArray(verification.identifier, tokens.flatMap(revocableIdentifiers)))
+-}
+diff --git a/apps/web/src/lib/server/auth/magic-link-revoke.ts b/apps/web/src/lib/server/auth/magic-link-revoke.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5636762c366390876eae0092c66eca2af45bec3d
+--- /dev/null
++++ b/apps/web/src/lib/server/auth/magic-link-revoke.ts
+@@ -0,0 +1,53 @@
++/**
++ * How a magic link is stored, and how it is revoked. Apart from the mint because the
++ * mint needs the whole auth server: `scripts/support-erase.ts` is bundled into one file
++ * for the image and must not pull the web app in.
++ */
++import { db, verification, inArray } from '@/lib/server/db'
++
++/**
++ * Better-Auth 1.7.7+ keys each magic-link row as `magic-link:<token>` and parses
++ * its value with a strict `{ type: 'magic-link', email, name? }` schema. Rows
++ * written with the bare token or the older value shape fail verification.
++ */
++const MAGIC_LINK_IDENTIFIER_PREFIX = 'magic-link:'
++
++/** The verification-row identifier for a bare magic-link token. */
++export function magicLinkIdentifier(token: string): string {
++  return `${MAGIC_LINK_IDENTIFIER_PREFIX}${token}`
++}
++
++/**
++ * Every identifier a token may have been stored under: the prefixed one, and
++ * the bare token for links minted before the prefix. Those legacy rows no longer
++ * verify, but they still need deleting when the link is revoked.
++ */
++function revocableIdentifiers(token: string): string[] {
++  return [magicLinkIdentifier(token), token]
++}
++
++/**
++ * Delete the verification row backing a previously-minted magic link, so the
++ * link can no longer be verified. Used by invitations when they're cancelled
++ * or re-issued. No-op when `token` is null/undefined (e.g. an invite minted
++ * before the token was tracked, or a path that never stored one).
++ */
++export async function revokeMagicLinkToken(token: string | null | undefined): Promise<void> {
++  if (!token) return
++  await db.delete(verification).where(inArray(verification.identifier, revocableIdentifiers(token)))
++}
++
++/**
++ * Bulk-revoke a set of magic-link tokens by deleting their verification rows.
++ * Used by invite cancellation to invalidate every link the invite ever minted.
++ * No-op on an empty set; already-consumed/expired tokens simply match no rows.
++ */
 +export async function revokeMagicLinkTokens(
 +  tokens: string[],
 +  executor: Pick<typeof db, 'delete'> = db
 +): Promise<void> {
-   if (tokens.length === 0) return
--  await db
++  if (tokens.length === 0) return
 +  await executor
-     .delete(verification)
-     .where(inArray(verification.identifier, tokens.flatMap(revocableIdentifiers)))
- }
++    .delete(verification)
++    .where(inArray(verification.identifier, tokens.flatMap(revocableIdentifiers)))
++}
 diff --git a/apps/web/src/lib/server/domains/conversation/__tests__/support-erasure.test.ts b/apps/web/src/lib/server/domains/conversation/__tests__/support-erasure.test.ts
 index 0dc8e891966772c04544edc27a2d2915d5ed6131..73818866f3391782dce3a22a3a804ec29f867155 100644
 --- a/apps/web/src/lib/server/domains/conversation/__tests__/support-erasure.test.ts
@@ -142,7 +251,7 @@ index c55f670c23420a0113fafd2f5aefd16721a402c3..bdbb1e717c2de636d54ec399ef9d59b1
    otherAccountsSkipped: number
    /** Why the request cannot be applied, or null. */
 diff --git a/apps/web/src/lib/server/domains/conversation/support-erasure.ts b/apps/web/src/lib/server/domains/conversation/support-erasure.ts
-index 25dedce16d077bcb445460c103d68f0df10b652c..0fc5c67993ec654b2722a77073de9ea7cf3913c2 100644
+index 25dedce16d077bcb445460c103d68f0df10b652c..13229512e0c12760828fb7b7dde83507f45061e7 100644
 --- a/apps/web/src/lib/server/domains/conversation/support-erasure.ts
 +++ b/apps/web/src/lib/server/domains/conversation/support-erasure.ts
 @@ -27,7 +27,8 @@
@@ -159,7 +268,7 @@ index 25dedce16d077bcb445460c103d68f0df10b652c..0fc5c67993ec654b2722a77073de9ea7
  import { getExecuteRows } from '@/lib/server/utils/execute-rows'
  import { logger } from '@/lib/server/logger'
  import { deleteObject } from '@/lib/server/storage/s3'
-+import { revokeMagicLinkTokens } from '@/lib/server/auth/magic-link-mint'
++import { revokeMagicLinkTokens } from '@/lib/server/auth/magic-link-revoke'
  import {
    DELETED_USER_PRINCIPAL_ID,
    reattributeAuthoredContent,
