@@ -1,0 +1,1293 @@
+diff --git a/apps/web/src/lib/server/auth/__tests__/host-session.db.test.ts b/apps/web/src/lib/server/auth/__tests__/host-session.db.test.ts
+new file mode 100644
+index 000000000..7bd8a7788
+--- /dev/null
++++ b/apps/web/src/lib/server/auth/__tests__/host-session.db.test.ts
+@@ -0,0 +1,489 @@
++// @vitest-environment node
++/**
++ * A session a host app made (the widget's identify, then the handoff to the
++ * portal) reads and writes feedback as the person, and never changes how that
++ * person signs in. Against real Postgres and the PRODUCTION auth instance
++ * (`getAuth()`: the real hooks, cookies and account linking).
++ *
++ * The scope is not what decides: the handoff moves the session to `portal`,
++ * and a host that shares the database can move it to `dashboard`.
++ */
++import { createHmac } from 'node:crypto'
++import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { createId, type PrincipalId, type UserId } from '@quackback/ids'
++import { createDbTestFixture, testDb } from '@/lib/server/__tests__/db-test-fixture'
++import {
++  account,
++  eq,
++  like,
++  oauthResource,
++  principal,
++  session,
++  settings,
++  user,
++  verification,
++  widgetIdentifiedSession,
++} from '@/lib/server/db'
++import { ensureMcpOauthResource } from '@/lib/server/auth/ensure-mcp-oauth-resource'
++import { API_KEY_SCOPES } from '@/lib/server/domains/api-keys/api-key-scopes'
++import { AUTH_ENDPOINT_GUARDS } from './_auth-endpoint-guards'
++
++vi.hoisted(() => {
++  process.env.BASE_URL = 'https://acme.com'
++  process.env.SECRET_KEY = 'test-secret-key-for-host-session-0123456789'
++})
++
++vi.mock('@/lib/server/db', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@/lib/server/db')>()),
++  db: (await import('@/lib/server/__tests__/db-test-fixture')).testDb,
++}))
++
++const hoisted = vi.hoisted(() => {
++  const log: Record<string, unknown> = new Proxy(
++    {},
++    {
++      get: (_target, prop) => {
++        if (prop === 'child') return () => log
++        if (prop === 'level') return 'info'
++        if (prop === 'isLevelEnabled') return () => true
++        if (prop === 'then') return undefined
++        return () => undefined
++      },
++    }
++  )
++  return {
++    log,
++    requestHeaders: new Headers(),
++    origins: {
++      primary: 'https://acme.com',
++      feedback: 'https://acme.com',
++      roadmap: 'https://acme.com',
++      changelog: 'https://acme.com',
++      help: 'https://help.acme.com',
++      support: 'https://acme.com',
++      status: 'https://status.acme.com',
++    } as Record<string, string>,
++  }
++})
++
++vi.mock('@/lib/server/logger', () => ({ logger: hoisted.log }))
++vi.mock('@/lib/server/domains/settings/section-links', () => ({
++  getSignInSectionOrigins: async () => hoisted.origins,
++  getSectionOrigins: async () => hoisted.origins,
++  getServedSectionOrigins: async () => hoisted.origins,
++}))
++vi.mock('@tanstack/react-start/server', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@tanstack/react-start/server')>()),
++  getRequestHeaders: () => hoisted.requestHeaders,
++}))
++// Server functions run their own validator, as the server does.
++vi.mock('@tanstack/react-start', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@tanstack/react-start')>()),
++  createServerFn: () => {
++    let schema: { parse: (value: unknown) => unknown } | null = null
++    const chain: Record<string, unknown> = {}
++    chain.validator = (next: { parse: (value: unknown) => unknown }) => {
++      schema = next
++      return chain
++    }
++    chain.handler = (handler: (args: { data?: unknown }) => Promise<unknown>) =>
++      Object.assign(
++        async (args?: { data?: unknown }) =>
++          handler({ data: schema ? schema.parse(args?.data) : args?.data }),
++        chain
++      )
++    return chain
++  },
++}))
++// GitHub is set up as a sign-in method; nothing else about the instance changes.
++vi.mock(
++  '@/lib/server/domains/platform-credentials/platform-credential.service',
++  async (importOriginal) => {
++    const real =
++      await importOriginal<
++        typeof import('@/lib/server/domains/platform-credentials/platform-credential.service')
++      >()
++    return {
++      ...real,
++      getPlatformCredentials: async (type: string, ...rest: unknown[]) =>
++        type === 'auth_github'
++          ? { clientId: 'gh-client-id', clientSecret: 'gh-client-secret' }
++          : (real.getPlatformCredentials as (...args: unknown[]) => Promise<unknown>)(
++              type,
++              ...rest
++            ),
++    }
++  }
++)
++
++const { recordHandoffSession } = await import('../section-session-family')
++const { hasRecentSignIn } = await import('../recent-sign-in')
++const { requireOwnSignIn } = await import('../host-session')
++
++const fixture = await createDbTestFixture({
++  probe: async (db) => {
++    await db.select({ id: user.id }).from(user).limit(0)
++    await db.select({ id: session.id, scope: session.scope }).from(session).limit(0)
++    await db
++      .select({ id: widgetIdentifiedSession.sessionId })
++      .from(widgetIdentifiedSession)
++      .limit(0)
++  },
++})
++
++const ORIGIN = 'https://acme.com'
++const HOST_REFUSAL = /sign in to this portal yourself/
++
++const suffix = () => Math.random().toString(36).slice(2, 10)
++
++async function getAuth() {
++  const { getAuth } = await import('@/lib/server/auth/index')
++  return getAuth()
++}
++
++interface Made {
++  id: string
++  token: string
++}
++
++describe.skipIf(!fixture.available)('a session a host app made', () => {
++  let userId: UserId
++
++  async function addUser(name: string): Promise<UserId> {
++    const id = createId('user') as UserId
++    await testDb.insert(user).values({
++      id,
++      name,
++      email: `${name.toLowerCase()}-${suffix()}@example.com`,
++      emailVerified: true,
++    })
++    await testDb.insert(principal).values({
++      id: createId('principal') as PrincipalId,
++      userId: id,
++      role: 'user',
++      displayName: name,
++      createdAt: new Date(),
++    })
++    return id
++  }
++
++  async function addSession(
++    id: UserId,
++    scope: 'widget' | 'portal' | 'dashboard',
++    opts: { hostMade?: boolean; expired?: boolean } = {}
++  ): Promise<Made> {
++    const made = { id: `sess-${suffix()}`, token: `tok${suffix()}${suffix()}` }
++    await testDb.insert(session).values({
++      ...made,
++      userId: id,
++      scope,
++      expiresAt: new Date(Date.now() + (opts.expired ? -1 : 1) * 60 * 60 * 1000),
++      updatedAt: new Date(),
++    })
++    if (opts.hostMade) {
++      await testDb.insert(widgetIdentifiedSession).values({
++        sessionId: made.id,
++        hmacVerified: true,
++        identitySource: 'hmac',
++      })
++      // The row's trigger moves a dashboard session back to widget; the scopes
++      // under test are the ones the session is given afterwards.
++      await testDb.update(session).set({ scope }).where(eq(session.id, made.id))
++    }
++    return made
++  }
++
++  async function call(
++    method: string,
++    path: string,
++    sessions: Made[],
++    body: Record<string, unknown> = {}
++  ): Promise<Response> {
++    const [first, ...rest] = sessions
++    const headers = new Headers({ host: 'acme.com', origin: ORIGIN })
++    if (first) headers.set('authorization', `Bearer ${first.token}`)
++    if (rest.length > 0) {
++      headers.set('cookie', rest.map((s) => `better-auth.session_token=${s.token}.x`).join('; '))
++    }
++    if (method === 'POST') headers.set('content-type', 'application/json')
++    return (await getAuth()).handler(
++      new Request(`${ORIGIN}/api/auth${path}`, {
++        method,
++        headers,
++        ...(method === 'POST' ? { body: JSON.stringify(body) } : {}),
++      })
++    )
++  }
++
++  const link = (...sessions: Made[]) =>
++    call('POST', '/link-social', sessions, { provider: 'github', callbackURL: '/' })
++
++  async function linkStates(): Promise<number> {
++    const rows = await testDb
++      .select({ value: verification.value })
++      .from(verification)
++      .where(like(verification.identifier, 'auth-state:%'))
++    return rows.length
++  }
++
++  beforeEach(async () => {
++    hoisted.requestHeaders = new Headers()
++    await fixture.begin()
++    await ensureMcpOauthResource({
++      db: testDb as unknown as Parameters<typeof ensureMcpOauthResource>[0]['db'],
++      table: oauthResource,
++      identifier: 'https://acme.com/api/mcp',
++      allowedScopes: API_KEY_SCOPES,
++    })
++    const authConfig = JSON.stringify({ oauth: { github: true } })
++    const [existing] = await testDb.select({ id: settings.id }).from(settings).limit(1)
++    if (existing) {
++      await testDb.update(settings).set({ authConfig }).where(eq(settings.id, existing.id))
++    } else {
++      await testDb.insert(settings).values({
++        id: createId('workspace'),
++        name: 'Acme',
++        slug: `acme-${suffix()}`,
++        authConfig,
++        createdAt: new Date(),
++      })
++    }
++    userId = await addUser('Jo')
++  })
++  afterEach(fixture.rollback)
++  afterAll(fixture.close)
++
++  it.each(['portal', 'dashboard'] as const)(
++    'cannot link a provider account, whatever its scope (%s)',
++    async (scope) => {
++      const response = await link(await addSession(userId, scope, { hostMade: true }))
++      expect(response.status).toBe(403)
++      expect(await response.text()).toMatch(HOST_REFUSAL)
++      expect(await linkStates()).toBe(0)
++    }
++  )
++
++  it.each(['portal', 'dashboard'] as const)(
++    'leaves a person who signed in here able to link one (%s)',
++    async (scope) => {
++      const response = await link(await addSession(userId, scope))
++      expect(response.status).toBe(200)
++      expect(((await response.json()) as { url: string }).url).toContain('github.com')
++    }
++  )
++
++  // Every endpoint the library guards with a session, so one added by an
++  // upgrade is refused until someone allows it on purpose.
++  it('is refused on every session endpoint that is not on the allow list', async () => {
++    const made = await addSession(userId, 'portal', { hostMade: true })
++    const open = new Set([
++      'POST /update-user',
++      'GET /list-accounts',
++      'GET /one-time-token/generate',
++      'GET /oauth2/public-client',
++    ])
++    const letThrough: string[] = []
++    for (const [endpoint, guard] of Object.entries(AUTH_ENDPOINT_GUARDS)) {
++      if (guard !== 'session' && guard !== 'handler-session') continue
++      const [method, path] = endpoint.split(' ') as [string, string]
++      const response = await call(method, path, [made])
++      const refused = response.status === 403 && HOST_REFUSAL.test(await response.text())
++      if (!refused) letThrough.push(endpoint)
++    }
++    expect(new Set(letThrough)).toEqual(open)
++  })
++
++  it('cannot start or approve a client authorization', async () => {
++    const made = await addSession(userId, 'portal', { hostMade: true })
++    const response = await call('GET', '/oauth2/authorize?client_id=x&response_type=code', [made])
++    expect(response.status).toBe(403)
++  })
++
++  it('can still be read and signed out', async () => {
++    const made = await addSession(userId, 'portal', { hostMade: true })
++    const read = await call('GET', '/get-session', [made])
++    expect(((await read.json()) as { user: { id: string } }).user.id).toBe(userId)
++    expect((await call('POST', '/sign-out', [made])).status).toBe(200)
++    expect(await testDb.select().from(session).where(eq(session.id, made.id))).toEqual([])
++  })
++
++  it('is judged by the sign-in it came from after a move to a section host', async () => {
++    const source = await addSession(userId, 'portal', { hostMade: true })
++    const carried = await addSession(userId, 'portal')
++    await recordHandoffSession(carried.id, source.id, userId, new Date(Date.now() + 3_600_000))
++    expect((await link(carried)).status).toBe(403)
++
++    const own = await addSession(userId, 'dashboard')
++    const ownCarried = await addSession(userId, 'portal')
++    await recordHandoffSession(ownCarried.id, own.id, userId, new Date(Date.now() + 3_600_000))
++    expect((await link(ownCarried)).status).toBe(200)
++  })
++
++  it('stays host-made on a section host after its link rows have ended', async () => {
++    const source = await addSession(userId, 'portal', { hostMade: true })
++    const carried = await addSession(userId, 'portal')
++    const again = await addSession(userId, 'portal')
++    const until = new Date(Date.now() + 3_600_000)
++    await recordHandoffSession(carried.id, source.id, userId, until)
++    await recordHandoffSession(again.id, carried.id, userId, until)
++    await testDb.delete(verification).where(like(verification.identifier, 'section-session-%'))
++    expect((await link(carried)).status).toBe(403)
++    expect((await link(again)).status).toBe(403)
++    const rows = await testDb.select().from(session).where(eq(session.id, carried.id))
++    expect(rows[0]?.scope).toBe('portal')
++  })
++
++  // The library trims, unquotes and percent-decodes a cookie before it looks
++  // the session up, so a gate that reads it literally sees no session at all.
++  describe('however its cookie is spelled', () => {
++    const escaped = (value: string) =>
++      [...value].map((c) => `%${c.charCodeAt(0).toString(16).padStart(2, '0')}`).join('')
++    const spellings: Record<string, (value: string, token: string) => string> = {
++      plain: (value) => value,
++      quoted: (value) => `"${value}"`,
++      'quoted, other closing character': (value) => `"${value}%`,
++      'after a space': (value) => ` ${value}`,
++      'after a tab': (value) => `\t${value}`,
++      'after a no-break space': (value) => `\u00a0${value}`,
++      'space and quotes': (value) => ` "${value}" `,
++      'escaped token': (value, token) => escaped(token) + value.slice(token.length),
++      'escaped token and dot': (value, token) =>
++        escaped(`${token}.`) + value.slice(token.length + 1),
++      'quoted escaped token, other closing character': (value, token) =>
++        `"${escaped(token)}${value.slice(token.length)}%`,
++    }
++
++    async function signed(token: string): Promise<{ name: string; value: string }> {
++      const context = await (await getAuth()).$context
++      const signature = createHmac('sha256', context.secret).update(token).digest('base64')
++      return {
++        name: context.authCookies.sessionToken.name,
++        value: `${token}.${encodeURIComponent(signature)}`,
++      }
++    }
++
++    async function withCookie(method: string, path: string, cookie: string): Promise<Response> {
++      const headers = new Headers({ host: 'acme.com', origin: ORIGIN, cookie })
++      if (method === 'POST') headers.set('content-type', 'application/json')
++      return (await getAuth()).handler(
++        new Request(`${ORIGIN}/api/auth${path}`, {
++          method,
++          headers,
++          ...(method === 'POST'
++            ? { body: JSON.stringify({ provider: 'github', callbackURL: '/' }) }
++            : {}),
++        })
++      )
++    }
++
++    it.each(Object.keys(spellings))('is refused: %s', async (spelling) => {
++      const made = await addSession(userId, 'portal', { hostMade: true })
++      const { name, value } = await signed(made.token)
++      const cookie = `${name}=${spellings[spelling]!(value, made.token)}`
++      // The library does accept this spelling, so the refusals below are the gate's.
++      const read = await withCookie('GET', '/get-session', cookie)
++      expect(((await read.json()) as { user?: { id: string } } | null)?.user?.id).toBe(userId)
++
++      for (const [method, path] of [
++        ['POST', '/link-social'],
++        ['GET', '/list-sessions'],
++      ] as const) {
++        const response = await withCookie(method, path, cookie)
++        expect(response.status).toBe(403)
++        expect(await response.text()).toMatch(HOST_REFUSAL)
++      }
++      expect(await linkStates()).toBe(0)
++      await expect(requireOwnSignIn(new Headers({ cookie }))).rejects.toMatchObject({
++        statusCode: 403,
++      })
++    })
++
++    it.each(Object.keys(spellings))('is refused with widget scope too: %s', async (spelling) => {
++      const made = await addSession(userId, 'widget', { hostMade: true })
++      const { name, value } = await signed(made.token)
++      const cookie = `${name}=${spellings[spelling]!(value, made.token)}`
++      expect((await withCookie('GET', '/list-sessions', cookie)).status).toBe(403)
++    })
++  })
++
++  describe('beside another credential', () => {
++    it('is no obstacle when the same person has also signed in here', async () => {
++      const made = await addSession(userId, 'dashboard', { hostMade: true })
++      const own = await addSession(userId, 'dashboard')
++      expect((await link(made, own)).status).toBe(200)
++      expect((await link(own, made)).status).toBe(200)
++    })
++
++    it("is still refused beside somebody else's sign-in", async () => {
++      const made = await addSession(userId, 'portal', { hostMade: true })
++      const other = await addSession(await addUser('Mallory'), 'dashboard')
++      expect((await link(made, other)).status).toBe(403)
++      expect((await link(other, made)).status).toBe(403)
++      expect(await linkStates()).toBe(0)
++    })
++
++    it('is still refused beside an expired sign-in of the same person', async () => {
++      const made = await addSession(userId, 'portal', { hostMade: true })
++      const old = await addSession(userId, 'dashboard', { expired: true })
++      expect((await link(made, old)).status).toBe(403)
++    })
++  })
++
++  describe('in server functions', () => {
++    const asRequest = (...sessions: Made[]) => {
++      hoisted.requestHeaders = new Headers({
++        cookie: sessions.map((s) => `better-auth.session_token=${s.token}.x`).join('; '),
++      })
++    }
++
++    it('is refused by the check that guards passwords and addresses', async () => {
++      asRequest(await addSession(userId, 'dashboard', { hostMade: true }))
++      await expect(requireOwnSignIn(hoisted.requestHeaders)).rejects.toMatchObject({
++        statusCode: 403,
++      })
++      asRequest(await addSession(userId, 'dashboard'))
++      await expect(requireOwnSignIn(hoisted.requestHeaders)).resolves.toBeUndefined()
++    })
++
++    it('cannot set a password', async () => {
++      const { setPasswordFn } = await import('@/lib/server/functions/invitations')
++      const setPassword = setPasswordFn as unknown as (args: {
++        data: { newPassword: string }
++      }) => Promise<unknown>
++      const made = await addSession(userId, 'portal', { hostMade: true })
++      hoisted.requestHeaders = new Headers({ authorization: `Bearer ${made.token}` })
++      await expect(setPassword({ data: { newPassword: 'a-new-password-1' } })).rejects.toThrow(
++        HOST_REFUSAL
++      )
++      expect(await testDb.select().from(account).where(eq(account.userId, userId))).toEqual([])
++    })
++
++    it('cannot ask for a change of address', async () => {
++      const { sendCurrentAddressCodeFn, requestEmailChangeFn, confirmEmailChangeFn } =
++        await import('@/lib/server/functions/contact-email')
++      type Fn = (args?: { data: Record<string, string> }) => Promise<unknown>
++      const made = await addSession(userId, 'portal', { hostMade: true })
++      hoisted.requestHeaders = new Headers({ authorization: `Bearer ${made.token}` })
++      const email = `new-${suffix()}@example.com`
++      await expect((sendCurrentAddressCodeFn as unknown as Fn)()).rejects.toThrow(HOST_REFUSAL)
++      await expect(
++        (requestEmailChangeFn as unknown as Fn)({ data: { email, currentCode: '123456' } })
++      ).rejects.toThrow(HOST_REFUSAL)
++      await expect(
++        (confirmEmailChangeFn as unknown as Fn)({ data: { email, code: '123456' } })
++      ).rejects.toThrow(HOST_REFUSAL)
++    })
++
++    it('is not a recent sign-in', async () => {
++      const made = await addSession(userId, 'dashboard', { hostMade: true })
++      hoisted.requestHeaders = new Headers({ authorization: `Bearer ${made.token}` })
++      expect(await hasRecentSignIn()).toBe(false)
++      const own = await addSession(userId, 'dashboard')
++      hoisted.requestHeaders = new Headers({
++        authorization: `Bearer ${made.token}`,
++        cookie: `better-auth.session_token=${own.token}.x`,
++      })
++      expect(await hasRecentSignIn()).toBe(true)
++    })
++  })
++})
+diff --git a/apps/web/src/lib/server/auth/__tests__/recent-sign-in.test.ts b/apps/web/src/lib/server/auth/__tests__/recent-sign-in.test.ts
+index f5b47cc07..aa99ac8e5 100644
+--- a/apps/web/src/lib/server/auth/__tests__/recent-sign-in.test.ts
++++ b/apps/web/src/lib/server/auth/__tests__/recent-sign-in.test.ts
+@@ -11,6 +11,11 @@ const hoisted = vi.hoisted(() => ({ getRequestSession: vi.fn() }))
+ vi.mock('@/lib/server/auth/request-session', () => ({
+   getRequestSession: () => hoisted.getRequestSession(),
+ }))
++// Sessions a host app made are covered in host-session.db.test.ts.
++vi.mock('@/lib/server/auth/host-session', () => ({
++  hostMadeSessionIds: async () => new Set(),
++  ownSignIns: async () => [],
++}))
+ 
+ const { isRecentSignIn, hasRecentSignIn, requireRecentSignIn } = await import('../recent-sign-in')
+ 
+diff --git a/apps/web/src/lib/server/auth/hooks.ts b/apps/web/src/lib/server/auth/hooks.ts
+index 71039d667..e766ff887 100644
+--- a/apps/web/src/lib/server/auth/hooks.ts
++++ b/apps/web/src/lib/server/auth/hooks.ts
+@@ -34,6 +34,13 @@ import {
+ import { AUTH_BLOCK_MESSAGES } from './redirect-errors'
+ import { handleRefreshGraceHeal } from './refresh-grace'
+ import { isTwoFactorPendingSession, TWO_FACTOR_PENDING_ALLOWLIST } from './two-factor-pending'
++import { sessionTokensFromAuthHeaders, type HeaderBag } from './session-credentials'
++import {
++  HOST_SESSION_CODE,
++  HOST_SESSION_MESSAGE,
++  lacksOwnSignIn,
++  type CandidateSession,
++} from './host-session'
+ import { captureCountryFromHeaders } from './country-capture'
+ import { handleDetectedLocaleCapture } from './locale-capture'
+ import { getRequestHeaders } from '@tanstack/react-start/server'
+@@ -674,63 +681,56 @@ const WIDGET_AUTH_ALLOWLIST = new Set([
+  */
+ const SESSION_TRADING_PATHS = new Set(['/one-time-token/generate'])
+ 
+-type HeaderBag = { get(name: string): string | null }
+-
+-/** The session cookie, under either name the library gives it. */
+-const SESSION_COOKIE_NAME = /^(?:__Secure-)?better-auth\.session_token$/
+-
+-/** The stored session token in a credential value: the part before the signature. */
+-function rawToken(value: string): string {
+-  return value.includes('.') ? value.split('.')[0]! : value
+-}
+-
+ /**
+- * Every session token the request carries: the Bearer, and every cookie under
+- * either session cookie name.
++ * Better Auth paths open to a session a host app made (host-session.ts), on
++ * top of {@link WIDGET_AUTH_ALLOWLIST} and every path that starts or finishes a
++ * sign-in ({@link inferProvider}). Everything else is denied, so an endpoint
++ * the library adds stays closed until someone has looked at it.
+  *
+- * All of them, not the one the library is expected to pick. Which it reads
+- * depends on things this gate cannot see (a Bearer whose signature fails is
+- * dropped for the cookie, and of two same-named cookies either may win), so a
+- * gate that checks one credential can be shown a decoy while the library acts
+- * on another.
++ * Left out on purpose: whatever changes how the person signs in, reads another
++ * session's token (`/list-sessions`) or a provider's (`/get-access-token`), or
++ * grants a client access that outlives the session (`/oauth2/authorize`,
++ * `/oauth2/consent`, `/device/approve`).
+  */
+-function sessionTokensFromAuthHeaders(headers: HeaderBag | undefined): string[] {
+-  if (!headers) return []
+-  const tokens = new Set<string>()
+-  const authHeader = headers.get('authorization') ?? headers.get('Authorization')
+-  if (authHeader && authHeader.slice(0, 7).toLowerCase() === 'bearer ') {
+-    const token = authHeader.slice(7).trim()
+-    if (token) {
+-      tokens.add(rawToken(token))
+-      // The bearer plugin percent-decodes a signed token carrying '%' before it
+-      // uses it, so the decoded spelling is checked too.
+-      if (token.includes('.') && token.includes('%')) {
+-        try {
+-          tokens.add(rawToken(decodeURIComponent(token)))
+-        } catch {
+-          /* not decodable: the plugin keeps it as sent, which is checked above */
+-        }
+-      }
+-    }
+-  }
+-  // Separate Cookie headers arrive joined with ", ".
+-  const cookie = headers.get('cookie') ?? ''
+-  for (const part of cookie.split(/[;,]/)) {
+-    const [name, ...rest] = part.trim().split('=')
+-    // `__Secure-` on https: missing it let a cookie session past every gate here.
+-    if (!SESSION_COOKIE_NAME.test(name?.trim() ?? '')) continue
+-    const raw = rest.join('=')
+-    if (!raw) continue
+-    let value = raw
+-    try {
+-      value = decodeURIComponent(raw)
+-    } catch {
+-      /* keep raw */
+-    }
+-    tokens.add(rawToken(value))
+-  }
+-  return [...tokens]
+-}
++const HOST_SESSION_ALLOWLIST = new Set([
++  // Ending this session, and what answers anyone.
++  '/sign-out',
++  '/error',
++  '/jwks',
++  '/ok',
++  // The person's own name and picture, and the list of ways they sign in.
++  '/update-user',
++  '/list-accounts',
++  // Needs what only its recipient holds: an emailed code or link, or the
++  // challenge a password sign-in left in progress.
++  '/email-otp/check-verification-otp',
++  '/email-otp/verify-email',
++  '/request-password-reset',
++  '/reset-password',
++  '/reset-password/:token',
++  '/send-verification-email',
++  '/verify-email',
++  '/two-factor/send-otp',
++  '/two-factor/verify-backup-code',
++  '/two-factor/verify-otp',
++  '/two-factor/verify-totp',
++  // Looking a device code up, or refusing it.
++  '/device',
++  '/device/code',
++  '/device/deny',
++  '/device/token',
++  // A client acting with its own credentials or token, and signing out of one.
++  '/oauth2/client/rotate-keys',
++  '/oauth2/end-session',
++  '/oauth2/end-session/confirm',
++  '/oauth2/introspect',
++  '/oauth2/public-client',
++  '/oauth2/public-client-prelogin',
++  '/oauth2/register',
++  '/oauth2/revoke',
++  '/oauth2/token',
++  '/oauth2/userinfo',
++])
+ 
+ /**
+  * Sessions that may only reach some Better Auth endpoints, checked for every
+@@ -738,10 +738,12 @@ function sessionTokensFromAuthHeaders(headers: HeaderBag | undefined): string[]
+  *
+  *  - widget-scoped sessions may only hit {@link WIDGET_AUTH_ALLOWLIST};
+  *  - a session still pending two-factor enrolment may only finish it or sign
+- *    out ({@link TWO_FACTOR_PENDING_ALLOWLIST}, `two-factor-pending.ts`).
++ *    out ({@link TWO_FACTOR_PENDING_ALLOWLIST}, `two-factor-pending.ts`);
++ *  - a session a host app made may not change how the person signs in, whatever
++ *    its scope is by now ({@link HOST_SESSION_ALLOWLIST}, `host-session.ts`).
+  *
+- * Portal and dashboard sessions still pass; missing sessions are left to the
+- * endpoint's own auth middleware.
++ * Other portal and dashboard sessions still pass; missing sessions are left to
++ * the endpoint's own auth middleware.
+  *
+  * A widget-allowlisted path that cannot trade the session for another passes
+  * whatever the session is, so it returns before the lookup: `/get-session`
+@@ -752,7 +754,10 @@ export async function handleWidgetAccountMutationGate(ctx: {
+   path?: string
+   headers?: HeaderBag
+   request?: { headers?: HeaderBag }
++  getSignedCookie?: (name: string, secret: string) => Promise<string | null | false>
+   context?: {
++    secret?: string
++    authCookies?: { sessionToken?: { name?: string } }
+     internalAdapter?: {
+       findSession?: (token: string) => Promise<unknown>
+     }
+@@ -760,16 +765,24 @@ export async function handleWidgetAccountMutationGate(ctx: {
+ }): Promise<void> {
+   const headers = ctx.headers ?? ctx.request?.headers
+   const tokens = sessionTokensFromAuthHeaders(headers)
++  // And the one the library itself reads from the cookie, so that a spelling
++  // only it understands cannot pass as no session at all.
++  const { secret, authCookies } = ctx.context ?? {}
++  if (ctx.getSignedCookie && secret && authCookies?.sessionToken?.name) {
++    const own = await ctx.getSignedCookie(authCookies.sessionToken.name, secret)
++    if (own && !tokens.includes(own)) tokens.push(own)
++  }
+   if (tokens.some((token) => token.startsWith(TEST_CUSTOMER_SESSION_PREFIX))) {
+     throw new APIError('FORBIDDEN', { message: 'A test session only works in the test widget' })
+   }
+   const widgetAllowed = WIDGET_AUTH_ALLOWLIST.has(ctx.path ?? '')
+   // A fresh sign-in (any path `inferProvider` names) never acts on the session
+   // the caller already holds, so a pending one does not stand in its way.
+-  const pendingAllowed =
+-    TWO_FACTOR_PENDING_ALLOWLIST.has(ctx.path ?? '') ||
+-    inferProvider(ctx as Parameters<typeof inferProvider>[0]) !== null
++  const startsSignIn = inferProvider(ctx as Parameters<typeof inferProvider>[0]) !== null
++  const pendingAllowed = startsSignIn || TWO_FACTOR_PENDING_ALLOWLIST.has(ctx.path ?? '')
+   if (widgetAllowed && !SESSION_TRADING_PATHS.has(ctx.path ?? '')) return
++  const hostAllowed = widgetAllowed || startsSignIn || HOST_SESSION_ALLOWLIST.has(ctx.path ?? '')
++  const carried: CandidateSession[] = []
+   // Every credential must pass: refused if any of them is a session this path
+   // is closed to, whichever one the library ends up reading.
+   for (const token of tokens) {
+@@ -778,7 +791,7 @@ export async function handleWidgetAccountMutationGate(ctx: {
+       typeof found === 'object' &&
+       found !== null &&
+       Object.prototype.hasOwnProperty.call(found, 'session')
+-        ? (found as { session?: { scope?: unknown } }).session
++        ? (found as { session?: CandidateSession }).session
+         : undefined
+     if (!session) continue
+     if (!pendingAllowed && isTwoFactorPendingSession(session)) {
+@@ -788,10 +801,15 @@ export async function handleWidgetAccountMutationGate(ctx: {
+       })
+     }
+     if (widgetAllowed) continue
+-    if (toSessionScope(session.scope) !== 'widget') continue
+-    throw new APIError('FORBIDDEN', {
+-      message: 'Widget sessions cannot access this endpoint',
+-    })
++    if (toSessionScope(session.scope) === 'widget') {
++      throw new APIError('FORBIDDEN', {
++        message: 'Widget sessions cannot access this endpoint',
++      })
++    }
++    carried.push(session)
++  }
++  if (!hostAllowed && (await lacksOwnSignIn(carried))) {
++    throw new APIError('FORBIDDEN', { code: HOST_SESSION_CODE, message: HOST_SESSION_MESSAGE })
+   }
+ }
+ 
+diff --git a/apps/web/src/lib/server/auth/host-session.ts b/apps/web/src/lib/server/auth/host-session.ts
+new file mode 100644
+index 000000000..c1a639273
+--- /dev/null
++++ b/apps/web/src/lib/server/auth/host-session.ts
+@@ -0,0 +1,132 @@
++/**
++ * Sessions a host app made, as opposed to sessions made by signing in here.
++ *
++ * `/api/widget/identify` makes a session from a token the host app signed. The
++ * host vouches for who the person is, and that is enough to read and write
++ * feedback as them. It is not proof that this browser may decide how that
++ * person signs in from now on: the token may have been handed to a shared
++ * computer. A session like that which links a provider account, changes the
++ * address or sets a password keeps the account long after the host's token has
++ * expired.
++ *
++ * The session's scope does not tell them apart. A handoff moves the same
++ * session from `widget` to `portal`, and a host that shares this database can
++ * move it to `dashboard`. The row identify writes for the session does, so
++ * every question here is answered from that row.
++ */
++import type { UserId } from '@quackback/ids'
++import {
++  and,
++  db,
++  eq,
++  gt,
++  inArray,
++  session,
++  verification,
++  widgetIdentifiedSession,
++} from '@/lib/server/db'
++import { ForbiddenError } from '@/lib/shared/errors'
++import { HANDOFF_ROOT_PREFIX } from './section-session-family'
++import { sessionTokensFromAuthHeaders, type HeaderBag } from './session-credentials'
++import { isTwoFactorPendingSession } from './two-factor-pending'
++
++export const HOST_SESSION_CODE = 'host_session'
++export const HOST_SESSION_MESSAGE =
++  'You are here through another app. Sign out, then sign in to this portal yourself to change how you sign in or to connect an app.'
++
++/** The parts of a stored session these questions depend on. */
++export interface CandidateSession {
++  id?: unknown
++  userId?: unknown
++  scope?: unknown
++  expiresAt?: unknown
++  twoFactorPending?: unknown
++}
++
++/**
++ * Which of these sessions a host app made. A session carried to a section host
++ * (section-handoff.ts) has a new id, so it is judged by the sign-in it came
++ * from. A failed lookup rejects: callers refuse rather than guess.
++ */
++export async function hostMadeSessionIds(ids: readonly string[]): Promise<Set<string>> {
++  if (ids.length === 0) return new Set()
++  const roots = await db
++    .select({ identifier: verification.identifier, root: verification.value })
++    .from(verification)
++    .where(
++      inArray(
++        verification.identifier,
++        ids.map((id) => `${HANDOFF_ROOT_PREFIX}${id}`)
++      )
++    )
++  const rootOf = new Map(
++    roots.map((row) => [row.identifier.slice(HANDOFF_ROOT_PREFIX.length), row.root])
++  )
++  const rows = await db
++    .select({ id: widgetIdentifiedSession.sessionId })
++    .from(widgetIdentifiedSession)
++    .where(inArray(widgetIdentifiedSession.sessionId, [...new Set([...ids, ...rootOf.values()])]))
++  const made = new Set(rows.map((row) => row.id))
++  return new Set(ids.filter((id) => made.has(id) || made.has(rootOf.get(id) ?? '')))
++}
++
++function isLive(candidate: CandidateSession, now: number): boolean {
++  if (candidate.scope === 'widget' || isTwoFactorPendingSession(candidate)) return false
++  const expiresAt = new Date(candidate.expiresAt as string | Date).getTime()
++  return Number.isFinite(expiresAt) && expiresAt > now
++}
++
++/**
++ * Whether a request carrying these sessions acts for someone who has not
++ * signed in here.
++ *
++ * All the sessions, because which one the library reads cannot be seen from
++ * outside it. A person who came through the host app and then signed in here
++ * carries both, and either acts on their own account, so a host-made session
++ * is no obstacle beside a live sign-in of the same person. A live sign-in of
++ * somebody else is: it could be the decoy.
++ */
++export async function lacksOwnSignIn(
++  candidates: readonly CandidateSession[],
++  now: number = Date.now()
++): Promise<boolean> {
++  const known = candidates.filter(
++    (c): c is CandidateSession & { id: string } => typeof c.id === 'string'
++  )
++  const hostMade = await hostMadeSessionIds(known.map((c) => c.id))
++  if (hostMade.size === 0) return false
++  const signedInHere = new Set(
++    known.filter((c) => !hostMade.has(c.id) && isLive(c, now)).map((c) => c.userId)
++  )
++  return known.some((c) => hostMade.has(c.id) && !signedInHere.has(c.userId))
++}
++
++/** This person's own live sign-ins among the credentials a request carries. */
++export async function ownSignIns(userId: string, headers: HeaderBag | undefined) {
++  const tokens = sessionTokensFromAuthHeaders(headers)
++  if (tokens.length === 0) return []
++  const rows = await db
++    .select()
++    .from(session)
++    .where(
++      and(
++        inArray(session.token, tokens),
++        eq(session.userId, userId as UserId),
++        gt(session.expiresAt, new Date())
++      )
++    )
++  const hostMade = await hostMadeSessionIds(rows.map((row) => row.id))
++  return rows.filter((row) => !hostMade.has(row.id) && isLive(row, Date.now()))
++}
++
++/**
++ * For server functions that change how a person signs in. The library's own
++ * endpoints are held to the same rule in `hooks.ts`; its path-less ones never
++ * reach that hook, so a function that calls one asks here first.
++ */
++export async function requireOwnSignIn(headers: HeaderBag | undefined): Promise<void> {
++  const tokens = sessionTokensFromAuthHeaders(headers)
++  if (tokens.length === 0) return
++  const rows = await db.select().from(session).where(inArray(session.token, tokens))
++  if (await lacksOwnSignIn(rows)) throw new ForbiddenError('FORBIDDEN', HOST_SESSION_MESSAGE)
++}
+diff --git a/apps/web/src/lib/server/auth/recent-sign-in.ts b/apps/web/src/lib/server/auth/recent-sign-in.ts
+index 2d3e5bdf9..3a11516fa 100644
+--- a/apps/web/src/lib/server/auth/recent-sign-in.ts
++++ b/apps/web/src/lib/server/auth/recent-sign-in.ts
+@@ -63,7 +63,15 @@ export async function hasRecentSignIn(caller?: RecentSignInCaller): Promise<bool
+   const resolved = await getRequestSession()
+   if (!resolved) return false
+   if (caller && resolved.user.id !== caller.user.id) return false
+-  return isRecentSignIn(resolved)
++  const { hostMadeSessionIds, ownSignIns } = await import('@/lib/server/auth/host-session')
++  if (!(await hostMadeSessionIds([resolved.session.id])).has(resolved.session.id)) {
++    return isRecentSignIn(resolved)
++  }
++  // A session the host app made is not a sign-in here, whatever its scope. The
++  // person may still hold a real one beside it.
++  const { getRequestHeaders } = await import('@tanstack/react-start/server')
++  const own = await ownSignIns(resolved.user.id, getRequestHeaders())
++  return own.some((session) => isRecentSignIn({ session, user: resolved.user }))
+ }
+ 
+ /**
+diff --git a/apps/web/src/lib/server/auth/section-session-family.ts b/apps/web/src/lib/server/auth/section-session-family.ts
+index 9eecdb327..3f4f94385 100644
+--- a/apps/web/src/lib/server/auth/section-session-family.ts
++++ b/apps/web/src/lib/server/auth/section-session-family.ts
+@@ -32,14 +32,24 @@
+  * (`followSessionExpiry`).
+  */
+ import type { UserId } from '@quackback/ids'
+-import { and, db, eq, gt, inArray, or, session, verification } from '@/lib/server/db'
++import {
++  and,
++  db,
++  eq,
++  gt,
++  inArray,
++  or,
++  session,
++  verification,
++  widgetIdentifiedSession,
++} from '@/lib/server/db'
+ import { logger } from '@/lib/server/logger'
+ 
+ const log = logger.child({ component: 'section-sign-out' })
+ 
+ /** Every link row's identifier starts with this. */
+ export const SESSION_LINK_PREFIX = 'section-session-'
+-const ROOT_PREFIX = `${SESSION_LINK_PREFIX}root:`
++export const HANDOFF_ROOT_PREFIX = `${SESSION_LINK_PREFIX}root:`
+ const FAMILY_PREFIX = `${SESSION_LINK_PREFIX}family:`
+ 
+ function errorName(err: unknown): { error_name: string } {
+@@ -50,7 +60,7 @@ async function rootOf(sessionId: string): Promise<string | null> {
+   const [row] = await db
+     .select({ value: verification.value })
+     .from(verification)
+-    .where(eq(verification.identifier, `${ROOT_PREFIX}${sessionId}`))
++    .where(eq(verification.identifier, `${HANDOFF_ROOT_PREFIX}${sessionId}`))
+     .limit(1)
+   return row?.value ?? null
+ }
+@@ -61,7 +71,7 @@ async function dropLinks(carriedId: string, root: string): Promise<void> {
+     .delete(verification)
+     .where(
+       or(
+-        eq(verification.identifier, `${ROOT_PREFIX}${carriedId}`),
++        eq(verification.identifier, `${HANDOFF_ROOT_PREFIX}${carriedId}`),
+         and(
+           eq(verification.identifier, `${FAMILY_PREFIX}${root}`),
+           eq(verification.value, carriedId)
+@@ -70,6 +80,24 @@ async function dropLinks(carriedId: string, root: string): Promise<void> {
+     )
+ }
+ 
++/**
++ * A session carried from one a host app made is host-made too (host-session.ts),
++ * and says so in a row of its own: the link rows can end before the session does.
++ * Not verified, so it is never reused by an identify nor opens the portal gate.
++ */
++async function carryHostProvenance(carriedId: string, from: string[]): Promise<void> {
++  const [made] = await db
++    .select({ id: widgetIdentifiedSession.sessionId })
++    .from(widgetIdentifiedSession)
++    .where(inArray(widgetIdentifiedSession.sessionId, from))
++    .limit(1)
++  if (!made) return
++  await db
++    .insert(widgetIdentifiedSession)
++    .values({ sessionId: carriedId, hmacVerified: false, identitySource: 'insforge_exchange' })
++    .onConflictDoNothing()
++}
++
+ /**
+  * Record that `carriedId` was signed in from `sourceId` by a handoff, then
+  * check the sign-in is still live: the source and its root. A sign-out
+@@ -90,10 +118,11 @@ export async function recordHandoffSession(
+   expiresAt: Date
+ ): Promise<boolean> {
+   const root = (await rootOf(sourceId)) ?? sourceId
++  await carryHostProvenance(carriedId, [sourceId, root])
+   await db.insert(verification).values([
+     {
+       id: crypto.randomUUID(),
+-      identifier: `${ROOT_PREFIX}${carriedId}`,
++      identifier: `${HANDOFF_ROOT_PREFIX}${carriedId}`,
+       value: root,
+       expiresAt,
+     },
+@@ -132,7 +161,7 @@ export async function followSessionExpiry(updated: unknown): Promise<void> {
+     const [row] = await db
+       .update(verification)
+       .set({ expiresAt: s.expiresAt })
+-      .where(eq(verification.identifier, `${ROOT_PREFIX}${s.id}`))
++      .where(eq(verification.identifier, `${HANDOFF_ROOT_PREFIX}${s.id}`))
+       .returning({ root: verification.value })
+     if (!row) return
+     await db
+@@ -202,7 +231,7 @@ export async function revokeHandoffFamily(
+     or(
+       inArray(
+         verification.identifier,
+-        cleared.flatMap((id) => [`${ROOT_PREFIX}${id}`, `${FAMILY_PREFIX}${id}`])
++        cleared.flatMap((id) => [`${HANDOFF_ROOT_PREFIX}${id}`, `${FAMILY_PREFIX}${id}`])
+       ),
+       and(
+         inArray(
+@@ -239,7 +268,7 @@ export async function sweepEndedLinks(sourceId: string): Promise<void> {
+       or(
+         inArray(
+           verification.identifier,
+-          ended.map((id) => `${ROOT_PREFIX}${id}`)
++          ended.map((id) => `${HANDOFF_ROOT_PREFIX}${id}`)
+         ),
+         and(eq(verification.identifier, familyId), inArray(verification.value, ended))
+       )
+diff --git a/apps/web/src/lib/server/auth/session-credentials.ts b/apps/web/src/lib/server/auth/session-credentials.ts
+new file mode 100644
+index 000000000..75f23fcb1
+--- /dev/null
++++ b/apps/web/src/lib/server/auth/session-credentials.ts
+@@ -0,0 +1,59 @@
++/**
++ * The session credentials a request carries, read the way the auth library
++ * would, for the gates that must judge them before it does.
++ */
++export type HeaderBag = { get(name: string): string | null }
++
++/** The session cookie, under either name the library gives it. */
++const SESSION_COOKIE_NAME = /^(?:__Secure-)?better-auth\.session_token$/
++
++/**
++ * The stored session token in a credential value: the part before the
++ * signature.
++ *
++ * The library trims a cookie value, takes quotes off it and percent-decodes it
++ * before it looks the token up, and leaves the value alone when it does not
++ * decode. Here everything it could take off is taken off, and every escape that
++ * decodes is decoded, whatever the rest of the value looks like: a spelling the
++ * library accepts must never read as an unknown token here. A stored token has
++ * no quote, space, percent sign or dot, so none is mistaken for another.
++ */
++function rawToken(value: string): string {
++  const decoded = value.replace(/%([0-9a-f]{2})/gi, (_escape, hex: string) =>
++    String.fromCharCode(parseInt(hex, 16))
++  )
++  return decoded
++    .replace(/^[\s"]+/, '')
++    .split('.')[0]!
++    .replace(/[\s"]+$/, '')
++}
++
++/**
++ * Every session token the request carries: the Bearer, and every cookie under
++ * either session cookie name.
++ *
++ * All of them, not the one the library is expected to pick. Which it reads
++ * depends on things this gate cannot see (a Bearer whose signature fails is
++ * dropped for the cookie, and of two same-named cookies either may win), so a
++ * gate that checks one credential can be shown a decoy while the library acts
++ * on another.
++ */
++export function sessionTokensFromAuthHeaders(headers: HeaderBag | undefined): string[] {
++  if (!headers) return []
++  const tokens = new Set<string>()
++  const authHeader = headers.get('authorization') ?? headers.get('Authorization')
++  if (authHeader && authHeader.slice(0, 7).toLowerCase() === 'bearer ') {
++    const token = rawToken(authHeader.slice(7))
++    if (token) tokens.add(token)
++  }
++  // Separate Cookie headers arrive joined with ", ".
++  const cookie = headers.get('cookie') ?? ''
++  for (const part of cookie.split(/[;,]/)) {
++    const [name, ...rest] = part.trim().split('=')
++    // `__Secure-` on https: missing it let a cookie session past every gate here.
++    if (!SESSION_COOKIE_NAME.test(name?.trim() ?? '')) continue
++    const token = rawToken(rest.join('='))
++    if (token) tokens.add(token)
++  }
++  return [...tokens]
++}
+diff --git a/apps/web/src/lib/server/functions/contact-email.ts b/apps/web/src/lib/server/functions/contact-email.ts
+index 9a112f957..3c2e20c49 100644
+--- a/apps/web/src/lib/server/functions/contact-email.ts
++++ b/apps/web/src/lib/server/functions/contact-email.ts
+@@ -63,6 +63,12 @@ async function ssoRules() {
+   return import('@/lib/server/auth/sso-managed-email')
+ }
+ 
++/** A session the host app made may not move the account to another address. */
++async function ownSignIn() {
++  const { requireOwnSignIn } = await import('@/lib/server/auth/host-session')
++  await requireOwnSignIn(getRequestHeaders())
++}
++
+ /**
+  * Whether this account already has a reachable address, which decides whether
+  * a current-address code is required. A placeholder is not reachable.
+@@ -79,6 +85,7 @@ export const getEmailChangeStateFn = createServerFn({ method: 'GET' }).handler(a
+  */
+ export const sendCurrentAddressCodeFn = createServerFn({ method: 'POST' }).handler(async () => {
+   const ctx = await requireAuth()
++  await ownSignIn()
+   const row = await userRow(ctx)
+   const current = realEmail(row.email)
+   if (!current) {
+@@ -130,6 +137,7 @@ export const requestEmailChangeFn = createServerFn({ method: 'POST' })
+   .validator(z.object({ email: z.string().max(320), currentCode: z.string().max(16).optional() }))
+   .handler(async ({ data }) => {
+     const ctx = await requireAuth()
++    await ownSignIn()
+     const row = await userRow(ctx)
+     const { acceptableContactEmail } = await import('@/lib/server/domains/principals/contact-email')
+     const email = acceptableContactEmail(data.email)
+@@ -202,6 +210,7 @@ export const confirmEmailChangeFn = createServerFn({ method: 'POST' })
+   .validator(confirmSchema)
+   .handler(async ({ data }) => {
+     const ctx = await requireAuth()
++    await ownSignIn()
+     const { acceptableContactEmail } = await import('@/lib/server/domains/principals/contact-email')
+     const email = acceptableContactEmail(data.email)
+     if (!email) throw new ValidationError('VALIDATION_ERROR', 'Enter a valid email address.')
+diff --git a/apps/web/src/lib/server/functions/invitations.ts b/apps/web/src/lib/server/functions/invitations.ts
+index 113ef72e7..d8a65ef9e 100644
+--- a/apps/web/src/lib/server/functions/invitations.ts
++++ b/apps/web/src/lib/server/functions/invitations.ts
+@@ -422,6 +422,8 @@ export const setPasswordFn = createServerFn({ method: 'POST' })
+     }
+     assertNotWidgetScope(toSessionScope(session.session.scope))
+     const headers = getRequestHeaders()
++    const { requireOwnSignIn } = await import('@/lib/server/auth/host-session')
++    await requireOwnSignIn(headers)
+     const { auth } = await import('@/lib/server/auth')
+     await auth.api.setPassword({
+       body: { newPassword: data.newPassword },
+diff --git a/apps/web/src/routes/api/widget/__tests__/identify-exclusive.db.test.ts b/apps/web/src/routes/api/widget/__tests__/identify-exclusive.db.test.ts
+new file mode 100644
+index 000000000..ddcb4741e
+--- /dev/null
++++ b/apps/web/src/routes/api/widget/__tests__/identify-exclusive.db.test.ts
+@@ -0,0 +1,130 @@
++/**
++ * Real-DB coverage for `exclusive` on POST /api/widget/identify.
++ *
++ * A host app's server exchanges a token for its own signed-in cookie and may
++ * then give that session more than a widget's. The browser of somebody else
++ * who holds a token for the same person must not end up holding that session:
++ * not because identify returned one they already had, nor because a later
++ * identify hands the new one out.
++ */
++import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { createDbTestFixture, testDb } from '@/lib/server/__tests__/db-test-fixture'
++import { eq, session, widgetIdentifiedSession } from '@/lib/server/db'
++import { createHmac } from 'crypto'
++
++vi.mock('@/lib/server/db', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@/lib/server/db')>()),
++  db: (await import('@/lib/server/__tests__/db-test-fixture')).testDb,
++}))
++
++const SECRET = 'identify-exclusive-secret'
++
++vi.mock('@tanstack/react-router', () => ({
++  createFileRoute: vi.fn(() => (opts: unknown) => ({ options: opts })),
++}))
++
++vi.mock('@/lib/server/domains/settings/settings.widget', () => ({
++  getWidgetConfig: vi.fn(async () => ({ enabled: true })),
++  getWidgetSecret: vi.fn(async () => 'identify-exclusive-secret'),
++}))
++
++vi.mock('@/lib/server/auth/widget-rate-limit', () => ({
++  checkWidgetIdentifyRateLimit: vi.fn(async () => ({ allowed: true })),
++}))
++
++vi.mock('@/lib/server/cache', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@/lib/server/cache')>()),
++  cacheDel: vi.fn(async () => undefined),
++}))
++
++vi.mock('@/lib/server/domains/changelog/changelog-subscription.service', () => ({
++  ensureAutoSubscribed: vi.fn(async () => undefined),
++}))
++
++import { Route } from '../identify'
++
++const fixture = await createDbTestFixture({
++  probe: async (db) => {
++    await db.select({ id: session.id, scope: session.scope }).from(session).limit(0)
++    await db
++      .select({ id: widgetIdentifiedSession.sessionId })
++      .from(widgetIdentifiedSession)
++      .limit(0)
++  },
++})
++
++type RouteOpts = {
++  server: { handlers: { POST: (args: { request: Request }) => Promise<Response> } }
++}
++const { POST } = (Route as unknown as { options: RouteOpts }).options.server.handlers
++
++function sign(payload: Record<string, unknown>): string {
++  const now = Math.floor(Date.now() / 1000)
++  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url')
++  const body = Buffer.from(JSON.stringify({ iat: now, exp: now + 300, ...payload })).toString(
++    'base64url'
++  )
++  const sig = createHmac('sha256', SECRET).update(`${header}.${body}`).digest('base64url')
++  return `${header}.${body}.${sig}`
++}
++
++function identify(
++  claims: Record<string, unknown>,
++  extra: Record<string, unknown> = {}
++): Promise<Response> {
++  return POST({
++    request: new Request('http://test/api/widget/identify', {
++      method: 'POST',
++      headers: { 'content-type': 'application/json' },
++      body: JSON.stringify({ ssoToken: sign(claims), ...extra }),
++    }),
++  })
++}
++
++const tag = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
++
++async function tokenFor(
++  claims: Record<string, unknown>,
++  extra?: Record<string, unknown>
++): Promise<string> {
++  const response = await identify(claims, extra)
++  expect(response.status).toBe(200)
++  return ((await response.json()) as { sessionToken: string }).sessionToken
++}
++
++describe.skipIf(!fixture.available)('widget identify with an exclusive session', () => {
++  beforeEach(fixture.begin)
++  afterEach(fixture.rollback)
++  afterAll(fixture.close)
++
++  it('returns a session no earlier identify gave out, and never gives it out again', async () => {
++    const id = tag()
++    const claims = { sub: `sub-${id}`, email: `person-${id}@example.com`, email_verified: true }
++    const widget = await tokenFor(claims)
++    // The control: an ordinary identify shares the widget's session.
++    expect(await tokenFor(claims)).toBe(widget)
++
++    const exclusive = await tokenFor(claims, { exclusive: true })
++    expect(exclusive).not.toBe(widget)
++    expect(await tokenFor(claims, { exclusive: true })).not.toBe(exclusive)
++
++    // With the widget's own session gone, a later identify makes a new one.
++    await testDb.delete(session).where(eq(session.token, widget))
++    const later = await tokenFor(claims)
++    expect([widget, exclusive]).not.toContain(later)
++  })
++
++  it('records it as host-made but not as a widget session the handoff may promote', async () => {
++    const id = tag()
++    const token = await tokenFor(
++      { sub: `sub-${id}`, email: `person-${id}@example.com` },
++      { exclusive: true }
++    )
++    const [row] = await testDb
++      .select({ scope: session.scope, verified: widgetIdentifiedSession.hmacVerified })
++      .from(session)
++      .innerJoin(widgetIdentifiedSession, eq(widgetIdentifiedSession.sessionId, session.id))
++      .where(eq(session.token, token))
++    expect(row).toEqual({ scope: 'widget', verified: false })
++  })
++})
+diff --git a/apps/web/src/routes/api/widget/identify.ts b/apps/web/src/routes/api/widget/identify.ts
+index bb85978f2..697c669fc 100644
+--- a/apps/web/src/routes/api/widget/identify.ts
++++ b/apps/web/src/routes/api/widget/identify.ts
+@@ -63,6 +63,13 @@ const identifySchema = z.object({
+   ssoToken: z.string().min(1),
+   // Anonymous→identified merge: previous widget session token
+   previousToken: z.string().optional(),
++  /**
++   * Ask for a session nobody else holds. A host app's server sends it when it
++   * exchanges a token for its own signed-in cookie: that session may be given
++   * more than a widget's, so it must not be one a browser already has, nor one
++   * a later identify hands out.
++   */
++  exclusive: z.boolean().optional(),
+   // The host page's widget `locale`, recorded as the person's detected
+   // language when the product has it (else the browser's language is).
+   locale: z.string().max(64).optional(),
+@@ -630,7 +637,7 @@ export const Route = createFileRoute('/api/widget/identify')({
+         const [sessionInfo, votedPostIdSet] = await Promise.all([
+           findOrCreateSession(userId, request, {
+             teammate: isTeamMember(principalRecord.role),
+-            fresh: Boolean(nativeClaims),
++            fresh: Boolean(nativeClaims) || body.exclusive === true,
+           }),
+           getAllUserVotedPostIds(principalId),
+         ])
+@@ -640,7 +647,12 @@ export const Route = createFileRoute('/api/widget/identify')({
+         // widget-handoff route reads this to decide whether to grant
+         // the portal widget branch. Identify is verified-only, so every
+         // identified session carries hmacVerified=true.
+-        await recordWidgetSessionProvenance(sessionInfo.id, true)
++        // An exclusive one is recorded as a server exchange instead, which
++        // keeps it out of both the handoff and `findOrCreateSession`'s reuse.
++        await recordWidgetSessionProvenance(
++          sessionInfo.id,
++          body.exclusive === true && !nativeClaims ? 'insforge_exchange' : 'hmac'
++        )
+         if (nativeClaims) {
+           const { bindNativeHostSession } = await import('@/lib/server/widget/native-host-token')
+           await bindNativeHostSession(sessionInfo.id, principalId, nativeClaims)

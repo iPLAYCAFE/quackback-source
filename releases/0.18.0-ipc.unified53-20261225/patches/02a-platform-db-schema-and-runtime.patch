@@ -1,0 +1,1778 @@
+diff --git a/apps/web/Dockerfile b/apps/web/Dockerfile
+index ae70acdff..40fcdd49c 100644
+--- a/apps/web/Dockerfile
++++ b/apps/web/Dockerfile
+@@ -101,6 +101,13 @@ RUN bun build apps/web/scripts/fleet-migrator.ts \
+     --bundle \
+     --outfile=/tmp/fleet-migrator.mjs
+ 
++# The support-erasure command (iPLAYCAFE overlay), bundled the same way: an
++# operator runs it in the container for one person's erasure request.
++RUN bun build apps/web/scripts/support-erase.ts \
++    --target=bun \
++    --bundle \
++    --outfile=/tmp/support-erase.mjs
++
+ # ============================================================================
+ # Production runner
+ # ============================================================================
+@@ -123,6 +130,7 @@ COPY --from=builder --chown=quackback:nodejs /app/apps/web/.output ./.output
+ COPY --from=builder --chown=quackback:nodejs /tmp/migrate.mjs ./migrate.mjs
+ COPY --from=builder --chown=quackback:nodejs /tmp/seed.mjs ./seed.mjs
+ COPY --from=builder --chown=quackback:nodejs /tmp/fleet-migrator.mjs ./fleet-migrator.mjs
++COPY --from=builder --chown=quackback:nodejs /tmp/support-erase.mjs ./support-erase.mjs
+ COPY --from=builder --chown=quackback:nodejs /app/packages/db/drizzle ./drizzle
+ 
+ # Copy entrypoint script
+diff --git a/apps/web/src/lib/server/config.ts b/apps/web/src/lib/server/config.ts
+index 6bc67d620..46a05a4ec 100644
+--- a/apps/web/src/lib/server/config.ts
++++ b/apps/web/src/lib/server/config.ts
+@@ -301,6 +301,13 @@ const configSchema = z
+     // AI (optional)
+     openaiApiKey: z.string().optional(),
+     openaiBaseUrl: z.string().optional(),
++    openaiDefaultHeaders: z.string().optional(),
++    aiCustomerAgentBaseUrl: z.string().optional(),
++    aiCustomerAgentApiKey: z.string().optional(),
++    aiCustomerAgentDefaultHeaders: z.string().optional(),
++    aiCustomerAgentModel: z.string().optional(),
++    aiCustomerAgentReasoningEffort: z.string().optional(),
++    aiTrustedProxyOrigins: z.string().optional(),
+     aiChatModel: z.string().optional(),
+     aiEmbeddingModel: z.string().optional(),
+     aiSummaryModel: z.string().optional(),
+@@ -503,6 +510,13 @@ function buildConfigFromEnv(): unknown {
+     // AI
+     openaiApiKey: env('OPENAI_API_KEY'),
+     openaiBaseUrl: env('OPENAI_BASE_URL'),
++    openaiDefaultHeaders: env('OPENAI_DEFAULT_HEADERS'),
++    aiCustomerAgentBaseUrl: env('AI_CUSTOMER_AGENT_BASE_URL'),
++    aiCustomerAgentApiKey: env('AI_CUSTOMER_AGENT_API_KEY'),
++    aiCustomerAgentDefaultHeaders: env('AI_CUSTOMER_AGENT_DEFAULT_HEADERS'),
++    aiCustomerAgentModel: env('AI_CUSTOMER_AGENT_MODEL'),
++    aiCustomerAgentReasoningEffort: env('AI_CUSTOMER_AGENT_REASONING_EFFORT'),
++    aiTrustedProxyOrigins: env('AI_TRUSTED_PROXY_ORIGINS'),
+     aiChatModel: env('AI_CHAT_MODEL'),
+     aiEmbeddingModel: env('AI_EMBEDDING_MODEL'),
+     aiSummaryModel: env('AI_SUMMARY_MODEL'),
+@@ -791,9 +805,30 @@ export const config = {
+   get openaiApiKey() {
+     return loadConfig().openaiApiKey
+   },
++  get openaiDefaultHeaders() {
++    return loadConfig().openaiDefaultHeaders
++  },
+   get openaiBaseUrl() {
+     return loadConfig().openaiBaseUrl
+   },
++  get aiCustomerAgentBaseUrl() {
++    return loadConfig().aiCustomerAgentBaseUrl
++  },
++  get aiCustomerAgentApiKey() {
++    return loadConfig().aiCustomerAgentApiKey
++  },
++  get aiCustomerAgentDefaultHeaders() {
++    return loadConfig().aiCustomerAgentDefaultHeaders
++  },
++  get aiCustomerAgentModel() {
++    return loadConfig().aiCustomerAgentModel
++  },
++  get aiCustomerAgentReasoningEffort() {
++    return loadConfig().aiCustomerAgentReasoningEffort
++  },
++  get aiTrustedProxyOrigins() {
++    return loadConfig().aiTrustedProxyOrigins
++  },
+   get aiChatModel() {
+     return loadConfig().aiChatModel
+   },
+diff --git a/apps/web/src/lib/server/domains/platform-credentials/platform-schema.ts b/apps/web/src/lib/server/domains/platform-credentials/platform-schema.ts
+index 03eb022cf..5de837a72 100644
+--- a/apps/web/src/lib/server/domains/platform-credentials/platform-schema.ts
++++ b/apps/web/src/lib/server/domains/platform-credentials/platform-schema.ts
+@@ -196,6 +196,8 @@ function classify(envKey: string, zodType: string): { kind: AiKeyKind; group: Ai
+   // states to choose from and never free text.
+   if (zodType === 'envBoolean') return { kind: 'tristate', group: 'advanced' }
+   if (envKey.endsWith('_MODEL')) return { kind: 'model', group: 'models' }
++  if (envKey === 'OPENAI_DEFAULT_HEADERS' || envKey === 'AI_CUSTOMER_AGENT_DEFAULT_HEADERS')
++    return { kind: 'secret', group: 'connection' }
+   if (envKey.endsWith('_API_KEY')) return { kind: 'secret', group: 'connection' }
+   if (envKey.endsWith('_URL')) return { kind: 'url', group: 'connection' }
+   return { kind: 'text', group: 'connection' }
+diff --git a/apps/web/src/lib/server/fleet/__tests__/migrator-gate.test.ts b/apps/web/src/lib/server/fleet/__tests__/migrator-gate.test.ts
+index 515c6e886..c5f8785b4 100644
+--- a/apps/web/src/lib/server/fleet/__tests__/migrator-gate.test.ts
++++ b/apps/web/src/lib/server/fleet/__tests__/migrator-gate.test.ts
+@@ -409,7 +409,13 @@ describe('replayGateVerdict', () => {
+       '0320_roadmap_slug_live_only',
+       '0321_live_taxonomy_unique',
+       '0322_session_two_factor_pending',
+-      '0323_clear_legacy_header_settings',
++      '0323_ipc_native_bridge',
++      '0324_native_evidence',
++      '0325_native_evidence_binding',
++      '0326_ipc_help_center_native_private',
++      '0327_native_evidence_deletion',
++      '0328_widget_identity_source',
++      '0329_clear_legacy_header_settings',
+       '0324_changelog_announce_on_launcher',
+       '0325_language_config',
+       '0326_kb_articles_locale',
+diff --git a/apps/web/src/lib/server/jobs/JOBS.md b/apps/web/src/lib/server/jobs/JOBS.md
+index 4bf73950a..acadf8a4f 100644
+--- a/apps/web/src/lib/server/jobs/JOBS.md
++++ b/apps/web/src/lib/server/jobs/JOBS.md
+@@ -490,6 +490,7 @@ went stale the moment a queue moved.
+ | `segment-evaluation`              | dynamic        | 2           | 3        | 60s   |
+ | `segment-person-evaluation`       | —              | 2           | 60       | 60s   |
+ | `file-preview`                    | —              | 2           | 2        | 120s  |
++| `support-retention`               | `10 4 * * *`   | 1           | 3        | 120s  |
+ | `file-retention`                  | `40 4 * * *`   | 1           | 3        | 60s   |
+ | `staged-upload-sweep`             | `50 4 * * *`   | 1           | 3        | 60s   |
+ | `help-center-translate`           | —              | 1           | 3        | 120s  |
+diff --git a/apps/web/src/lib/server/jobs/definitions.ts b/apps/web/src/lib/server/jobs/definitions.ts
+index 0c01b47b7..f9aa770cf 100644
+--- a/apps/web/src/lib/server/jobs/definitions.ts
++++ b/apps/web/src/lib/server/jobs/definitions.ts
+@@ -763,6 +763,24 @@ export const JOB_DEFINITIONS: readonly JobDefinition[] = [
+     failedRetentionMs: 7 * DAY_MS,
+     handler: () => import('@/lib/server/messages/file-preview-job').then((m) => m.runFilePreview),
+   },
++  {
++    // Deletes support conversations, customer tickets and soft-deleted
++    // messages past the workspace's own retention window (iPLAYCAFE overlay).
++    // Inert until SUPPORT_RETENTION_CLOSED_DAYS is set. Runs before
++    // file-retention so the files it orphans lose their bytes the same day.
++    name: 'support-retention',
++    cron: '10 4 * * *',
++    maxAttempts: 3,
++    leaseMs: 120_000,
++    cronEnabled: () =>
++      import('@/lib/server/domains/conversation/support-retention-queue').then((m) =>
++        m.supportRetentionEnabled()
++      ),
++    handler: () =>
++      import('@/lib/server/domains/conversation/support-retention-queue').then(
++        (m) => m.runSupportRetention
++      ),
++  },
+   {
+     // Removes uploads never sent and files whose message was deleted for good.
+     // Offset from the other daily sweeps: it is bounded by object-store deletes
+diff --git a/apps/web/src/lib/server/policy/migration-contract/__tests__/replay-safety.test.ts b/apps/web/src/lib/server/policy/migration-contract/__tests__/replay-safety.test.ts
+index 8d9d00dbb..76c2c2055 100644
+--- a/apps/web/src/lib/server/policy/migration-contract/__tests__/replay-safety.test.ts
++++ b/apps/web/src/lib/server/policy/migration-contract/__tests__/replay-safety.test.ts
+@@ -386,8 +386,8 @@ describe('the real corpus', () => {
+       '0311_sending_domain_ownership_warning_sent.sql',
+       '0313_email_senders.sql',
+       '0316_personal_key_reply_cutoff.sql',
+-      '0323_clear_legacy_header_settings.sql',
+       '0327_kb_categories_locale.sql',
++      '0329_clear_legacy_header_settings.sql',
+       '0338_status_monitoring_schema.sql',
+       '0359_changelog_translations.sql',
+       '0370_changelog_notify_on_publish.sql',
+diff --git a/apps/web/src/lib/shared/__tests__/platform-schema.generated.test.ts b/apps/web/src/lib/shared/__tests__/platform-schema.generated.test.ts
+index 3a6714a99..5dd81a875 100644
+--- a/apps/web/src/lib/shared/__tests__/platform-schema.generated.test.ts
++++ b/apps/web/src/lib/shared/__tests__/platform-schema.generated.test.ts
+@@ -85,6 +85,28 @@ describe('platform-schema.generated.json parity', () => {
+   })
+ })
+ 
++describe('gateway header metadata', () => {
++  it('masks independent customer credentials and headers in the derived schema', () => {
++    const keys = derivePlatformSchema().ai.keys
++    for (const key of ['AI_CUSTOMER_AGENT_API_KEY', 'AI_CUSTOMER_AGENT_DEFAULT_HEADERS']) {
++      expect(keys.find((entry) => entry.key === key)).toEqual({
++        key,
++        kind: 'secret',
++        group: 'connection',
++        sensitive: true,
++      })
++    }
++  })
++  it('masks configured gateway headers because they can carry credentials', () => {
++    expect(committed.ai.keys.find((key) => key.key === 'OPENAI_DEFAULT_HEADERS')).toEqual({
++      key: 'OPENAI_DEFAULT_HEADERS',
++      kind: 'secret',
++      group: 'connection',
++      sensitive: true,
++    })
++  })
++})
++
+ describe('platform-schema.generated.json env-var round trip', () => {
+   it('decodes every generated env key back to the field key that produced it', async () => {
+     const env = fullEnv(committed)
+diff --git a/apps/web/src/lib/shared/platform-schema.generated.json b/apps/web/src/lib/shared/platform-schema.generated.json
+index 1fdf2f659..4bc141a99 100644
+--- a/apps/web/src/lib/shared/platform-schema.generated.json
++++ b/apps/web/src/lib/shared/platform-schema.generated.json
+@@ -14,6 +14,48 @@
+         "group": "connection",
+         "sensitive": false
+       },
++      {
++        "key": "OPENAI_DEFAULT_HEADERS",
++        "kind": "secret",
++        "group": "connection",
++        "sensitive": true
++      },
++      {
++        "key": "AI_CUSTOMER_AGENT_BASE_URL",
++        "kind": "url",
++        "group": "connection",
++        "sensitive": false
++      },
++      {
++        "key": "AI_CUSTOMER_AGENT_API_KEY",
++        "kind": "secret",
++        "group": "connection",
++        "sensitive": true
++      },
++      {
++        "key": "AI_CUSTOMER_AGENT_DEFAULT_HEADERS",
++        "kind": "secret",
++        "group": "connection",
++        "sensitive": true
++      },
++      {
++        "key": "AI_CUSTOMER_AGENT_MODEL",
++        "kind": "model",
++        "group": "models",
++        "sensitive": false
++      },
++      {
++        "key": "AI_CUSTOMER_AGENT_REASONING_EFFORT",
++        "kind": "text",
++        "group": "connection",
++        "sensitive": false
++      },
++      {
++        "key": "AI_TRUSTED_PROXY_ORIGINS",
++        "kind": "text",
++        "group": "connection",
++        "sensitive": false
++      },
+       {
+         "key": "AI_CHAT_MODEL",
+         "kind": "model",
+diff --git a/apps/web/src/routes/[_]_ipc-jobs.health.ts b/apps/web/src/routes/[_]_ipc-jobs.health.ts
+new file mode 100644
+index 000000000..6e06f8b88
+--- /dev/null
++++ b/apps/web/src/routes/[_]_ipc-jobs.health.ts
+@@ -0,0 +1,170 @@
++import { createFileRoute } from '@tanstack/react-router'
++import { db, sql } from '@/lib/server/db'
++
++export const JOB_HEALTH_CACHE_SECONDS = 300
++export const JOB_HEALTH_LOOKBACK_DAYS = 8
++const JOB_HEALTH_CACHE_TTL_MS = JOB_HEALTH_CACHE_SECONDS * 1_000
++
++/**
++ * Failing non-events job queues (whose last two finished runs in the lookback
++ * window both failed) plus active native webhooks with failure_count >= 1.
++ */
++export const JOB_HEALTH_SQL = `
++WITH recent AS (
++  SELECT queue, status,
++         row_number() OVER (PARTITION BY queue ORDER BY finished_at DESC) AS rn
++    FROM job_queue
++   WHERE queue <> 'events'
++     AND status IN ('succeeded', 'failed')
++     AND finished_at IS NOT NULL
++     AND finished_at > now() - interval '8 days'
++)
++SELECT queue
++  FROM recent
++ WHERE rn <= 2
++ GROUP BY queue
++HAVING count(*) = 2 AND bool_and(status = 'failed')
++UNION ALL
++SELECT id::text AS queue
++  FROM webhooks
++ WHERE deleted_at IS NULL
++   AND status = 'active'
++   AND failure_count >= 1
++`
++
++export interface ProcessMemorySnapshot {
++  rssBytes: number
++  heapUsedBytes: number
++  heapTotalBytes: number
++  externalBytes: number
++  rssMb: number
++  heapUsedMb: number
++}
++
++export interface JobHealthSummary {
++  ok: boolean
++  failing: number
++  checkedAt: string
++  memory: ProcessMemorySnapshot
++}
++
++interface CacheEntry {
++  ok: boolean
++  failing: number
++  checkedAt: string
++  expiresAt: number
++}
++
++let cachedJobHealth: CacheEntry | null = null
++
++export function resetJobsHealthCache(): void {
++  cachedJobHealth = null
++}
++
++function readProcessMemory(): ProcessMemorySnapshot {
++  const usage = process.memoryUsage()
++  const rssBytes = usage.rss
++  const heapUsedBytes = usage.heapUsed
++  const heapTotalBytes = usage.heapTotal
++  const externalBytes = usage.external
++  return {
++    rssBytes,
++    heapUsedBytes,
++    heapTotalBytes,
++    externalBytes,
++    rssMb: Math.round((rssBytes / (1024 * 1024)) * 10) / 10,
++    heapUsedMb: Math.round((heapUsedBytes / (1024 * 1024)) * 10) / 10,
++  }
++}
++
++function extractRows(result: unknown): unknown[] {
++  if (Array.isArray(result)) return result
++  if (
++    result &&
++    typeof result === 'object' &&
++    Array.isArray((result as { rows?: unknown[] }).rows)
++  ) {
++    return (result as { rows: unknown[] }).rows
++  }
++  return []
++}
++
++export async function handleJobsHealth(options?: {
++  nowMs?: number
++  queryRows?: () => Promise<unknown>
++  getMemoryUsage?: () => ProcessMemorySnapshot
++}): Promise<Response> {
++  const nowMs = options?.nowMs ?? Date.now()
++  const memory = (options?.getMemoryUsage ?? readProcessMemory)()
++  if (cachedJobHealth && nowMs < cachedJobHealth.expiresAt) {
++    const summary: JobHealthSummary = {
++      ok: cachedJobHealth.ok,
++      failing: cachedJobHealth.failing,
++      checkedAt: cachedJobHealth.checkedAt,
++      memory,
++    }
++    return Response.json(summary, {
++      status: 200,
++      headers: { 'Cache-Control': `public, max-age=${JOB_HEALTH_CACHE_SECONDS}` },
++    })
++  }
++
++  try {
++    const raw = options?.queryRows
++      ? await options.queryRows()
++      : await db.execute(sql`
++WITH recent AS (
++  SELECT queue, status,
++         row_number() OVER (PARTITION BY queue ORDER BY finished_at DESC) AS rn
++    FROM job_queue
++   WHERE queue <> 'events'
++     AND status IN ('succeeded', 'failed')
++     AND finished_at IS NOT NULL
++     AND finished_at > now() - interval '8 days'
++)
++SELECT queue
++  FROM recent
++ WHERE rn <= 2
++ GROUP BY queue
++HAVING count(*) = 2 AND bool_and(status = 'failed')
++UNION ALL
++SELECT id::text AS queue
++  FROM webhooks
++ WHERE deleted_at IS NULL
++   AND status = 'active'
++   AND failure_count >= 1
++`)
++    const rows = extractRows(raw)
++    const failing = rows.length
++    const checkedAt = new Date(nowMs).toISOString()
++    cachedJobHealth = {
++      ok: failing === 0,
++      failing,
++      checkedAt,
++      expiresAt: nowMs + JOB_HEALTH_CACHE_TTL_MS,
++    }
++    const summary: JobHealthSummary = {
++      ok: failing === 0,
++      failing,
++      checkedAt,
++      memory,
++    }
++    return Response.json(summary, {
++      status: 200,
++      headers: { 'Cache-Control': `public, max-age=${JOB_HEALTH_CACHE_SECONDS}` },
++    })
++  } catch {
++    return Response.json(
++      { ok: null, error: 'job_health_query_failed' },
++      { status: 503, headers: { 'Cache-Control': 'no-store' } }
++    )
++  }
++}
++
++export const Route = createFileRoute('/__ipc-jobs/health')({
++  server: {
++    handlers: {
++      GET: () => handleJobsHealth(),
++    },
++  },
++})
+diff --git a/apps/web/src/routes/__tests__/ipc-jobs-health.test.ts b/apps/web/src/routes/__tests__/ipc-jobs-health.test.ts
+new file mode 100644
+index 000000000..deb501d93
+--- /dev/null
++++ b/apps/web/src/routes/__tests__/ipc-jobs-health.test.ts
+@@ -0,0 +1,168 @@
++import { beforeEach, describe, expect, it, vi } from 'vitest'
++
++const execute = vi.fn()
++vi.mock('@/lib/server/db', () => ({
++  db: { execute: (...args: unknown[]) => execute(...args) },
++  sql: (strings: TemplateStringsArray) => strings.join(''),
++}))
++
++import {
++  JOB_HEALTH_CACHE_SECONDS,
++  JOB_HEALTH_SQL,
++  handleJobsHealth,
++  resetJobsHealthCache,
++  type ProcessMemorySnapshot,
++} from '../[_]_ipc-jobs.health'
++
++const SAMPLE_MEMORY: ProcessMemorySnapshot = {
++  rssBytes: 268_435_456,
++  heapUsedBytes: 134_217_728,
++  heapTotalBytes: 201_326_592,
++  externalBytes: 16_777_216,
++  rssMb: 256,
++  heapUsedMb: 128,
++}
++
++beforeEach(() => {
++  vi.clearAllMocks()
++  resetJobsHealthCache()
++})
++
++describe('GET /__ipc-jobs/health', () => {
++  it('queries non-events job_queue failures plus active webhooks with failure_count >= 1 and omits queue/webhook identifiers', async () => {
++    expect(JOB_HEALTH_SQL).toMatch(/queue\s*<>\s*'events'/)
++    expect(JOB_HEALTH_SQL).toMatch(
++      /row_number\(\) OVER \(PARTITION BY queue ORDER BY finished_at DESC\)/
++    )
++    expect(JOB_HEALTH_SQL).toMatch(/HAVING count\(\*\) = 2 AND bool_and\(status = 'failed'\)/)
++    expect(JOB_HEALTH_SQL).toMatch(/interval '8 days'/)
++    expect(JOB_HEALTH_SQL).toMatch(/UNION ALL/)
++    expect(JOB_HEALTH_SQL).toMatch(/SELECT id::text AS queue\s+FROM webhooks/)
++    expect(JOB_HEALTH_SQL).toMatch(/deleted_at IS NULL/)
++    expect(JOB_HEALTH_SQL).toMatch(/status = 'active'/)
++    expect(JOB_HEALTH_SQL).toMatch(/failure_count >= 1/)
++    expect(JOB_HEALTH_SQL).not.toMatch(/last_error|payload|secret|url/)
++
++    execute.mockResolvedValueOnce([{ queue: 'page-view-partitions' }])
++    const nowMs = Date.parse('2026-12-05T00:00:00.000Z')
++    const res = await handleJobsHealth({ nowMs, getMemoryUsage: () => SAMPLE_MEMORY })
++
++    expect(res.status).toBe(200)
++    expect(res.headers.get('cache-control')).toBe(`public, max-age=${JOB_HEALTH_CACHE_SECONDS}`)
++    expect(execute).toHaveBeenCalledTimes(1)
++    const executedSql = String(execute.mock.calls[0]?.[0] ?? '')
++    expect(executedSql).toMatch(/queue\s*<>\s*'events'/)
++    expect(executedSql).toMatch(/FROM webhooks/)
++    expect(executedSql).toMatch(/deleted_at IS NULL/)
++    expect(executedSql).toMatch(/status = 'active'/)
++    expect(executedSql).toMatch(/failure_count >= 1/)
++
++    const text = await res.text()
++    expect(text).not.toContain('page-view-partitions')
++    expect(JSON.parse(text)).toEqual({
++      ok: false,
++      failing: 1,
++      checkedAt: '2026-12-05T00:00:00.000Z',
++      memory: SAMPLE_MEMORY,
++    })
++  })
++
++  it('reports active failing webhooks (failure_count >= 1) and combined queue+webhook failures without leaking webhook IDs', async () => {
++    const webhookId = '019f0000-0000-7000-8000-000000000001'
++    execute.mockResolvedValueOnce([
++      { queue: 'page-view-partitions' },
++      { queue: webhookId },
++    ])
++    const nowMs = Date.parse('2026-12-05T00:00:00.000Z')
++    const res = await handleJobsHealth({ nowMs, getMemoryUsage: () => SAMPLE_MEMORY })
++
++    expect(res.status).toBe(200)
++    const text = await res.text()
++    expect(text).not.toContain('page-view-partitions')
++    expect(text).not.toContain(webhookId)
++    expect(JSON.parse(text)).toEqual({
++      ok: false,
++      failing: 2,
++      checkedAt: '2026-12-05T00:00:00.000Z',
++      memory: SAMPLE_MEMORY,
++    })
++  })
++
++  it('excludes deleted and disabled webhooks from health failure query', () => {
++    const webhookBranch = JOB_HEALTH_SQL.split(/UNION ALL/i)[1] ?? ''
++    expect(webhookBranch).toMatch(/FROM webhooks/)
++    expect(webhookBranch).toMatch(/deleted_at IS NULL/)
++    expect(webhookBranch).toMatch(/status = 'active'/)
++    expect(webhookBranch).not.toMatch(/status\s*IN\s*\(.*'disabled'/i)
++  })
++
++  it('returns ok=true, failing=0 with live RSS/JSC heap metrics when no queue has 2 consecutive failures', async () => {
++    execute.mockResolvedValueOnce([])
++    const nowMs = Date.parse('2026-12-05T00:00:00.000Z')
++    const res = await handleJobsHealth({ nowMs })
++
++    expect(res.status).toBe(200)
++    const body = await res.json()
++    expect(body).toMatchObject({
++      ok: true,
++      failing: 0,
++      checkedAt: '2026-12-05T00:00:00.000Z',
++    })
++    expect(body.memory.rssBytes).toBeGreaterThan(0)
++    expect(body.memory.heapUsedBytes).toBeGreaterThan(0)
++    expect(body.memory.heapTotalBytes).toBeGreaterThanOrEqual(body.memory.heapUsedBytes)
++    expect(body.memory.rssMb).toBeGreaterThan(0)
++    expect(body.memory.heapUsedMb).toBeGreaterThan(0)
++  })
++
++  it('caches the DB summary in-process for 300 seconds while sampling fresh memory metrics and refreshes after TTL expires', async () => {
++    execute.mockResolvedValueOnce([]).mockResolvedValueOnce([{ queue: 'q1' }])
++    const t0 = Date.parse('2026-12-05T00:00:00.000Z')
++    const updatedMemory: ProcessMemorySnapshot = {
++      ...SAMPLE_MEMORY,
++      rssBytes: 335_544_320,
++      rssMb: 320,
++    }
++
++    const first = await handleJobsHealth({ nowMs: t0, getMemoryUsage: () => SAMPLE_MEMORY })
++    expect(first.status).toBe(200)
++    expect(execute).toHaveBeenCalledTimes(1)
++
++    const second = await handleJobsHealth({ nowMs: t0 + 299_000, getMemoryUsage: () => updatedMemory })
++    expect(second.status).toBe(200)
++    await expect(second.json()).resolves.toEqual({
++      ok: true,
++      failing: 0,
++      checkedAt: '2026-12-05T00:00:00.000Z',
++      memory: updatedMemory,
++    })
++    expect(execute).toHaveBeenCalledTimes(1)
++
++    const third = await handleJobsHealth({ nowMs: t0 + 300_000, getMemoryUsage: () => updatedMemory })
++    expect(third.status).toBe(200)
++    await expect(third.json()).resolves.toEqual({
++      ok: false,
++      failing: 1,
++      checkedAt: '2026-12-05T00:05:00.000Z',
++      memory: updatedMemory,
++    })
++    expect(execute).toHaveBeenCalledTimes(2)
++  })
++
++  it('returns 503 job_health_query_failed without leaking DB/SQL error strings and does not cache failures', async () => {
++    execute.mockRejectedValueOnce(new Error('connect ECONNREFUSED postgres://secret@upcloud:5432'))
++
++    const res = await handleJobsHealth({ nowMs: Date.parse('2026-12-05T00:00:00.000Z') })
++    expect(res.status).toBe(503)
++    expect(res.headers.get('cache-control')).toBe('no-store')
++    const raw = await res.text()
++    expect(raw).not.toContain('postgres://')
++    expect(raw).not.toContain('upcloud')
++    expect(JSON.parse(raw)).toEqual({ ok: null, error: 'job_health_query_failed' })
++
++    execute.mockResolvedValueOnce([])
++    const retry = await handleJobsHealth({ nowMs: Date.parse('2026-12-05T00:00:05.000Z') })
++    expect(retry.status).toBe(200)
++    expect(execute).toHaveBeenCalledTimes(2)
++  })
++})
+diff --git a/apps/web/src/routes/api/__tests__/health-probes.test.ts b/apps/web/src/routes/api/__tests__/health-probes.test.ts
+index 0d6ba1374..551959668 100644
+--- a/apps/web/src/routes/api/__tests__/health-probes.test.ts
++++ b/apps/web/src/routes/api/__tests__/health-probes.test.ts
+@@ -203,6 +203,67 @@ describe('GET /api/health/ready', () => {
+     const body = await res.json()
+     expect(body.checks.workers).toMatchObject({ loops: 2, inFlight: 3, schemaMissing: 1 })
+   })
++
++  it('omits platformRelease when release env vars are unset or incomplete', async () => {
++    const unsetRes = await handleReadinessProbe()
++    expect(unsetRes.status).toBe(200)
++    const unsetBody = await unsetRes.json()
++    expect('platformRelease' in unsetBody).toBe(false)
++
++    vi.stubEnv('PLATFORM_RELEASE_ID', '0.16.1-void.unified35-20261205')
++    vi.stubEnv('PLATFORM_RELEASE_CONTRACT', 'iplaycafe.feedback/native-2')
++    const partialRes = await handleReadinessProbe()
++    expect(partialRes.status).toBe(200)
++    const partialBody = await partialRes.json()
++    expect('platformRelease' in partialBody).toBe(false)
++    vi.unstubAllEnvs()
++  })
++
++  it('includes the 7-key platformRelease envelope when all PLATFORM_RELEASE_* vars are valid', async () => {
++    vi.stubEnv('PLATFORM_RELEASE_ID', '0.16.1-void.unified35-20261205')
++    vi.stubEnv(
++      'PLATFORM_RELEASE_IMAGE',
++      'ghcr.io/iplaycafe/quackback-void@sha256:' + 'a'.repeat(64)
++    )
++    vi.stubEnv('PLATFORM_RELEASE_SOURCE_REVISION', '02fc3c8a665ccdc70702df4ce106cfb515519b0c')
++    vi.stubEnv(
++      'PLATFORM_RELEASE_SCHEMA_DIGEST',
++      '30e3cc8faa7a361251e77df705fac9cb21d860cfb8f2f90d3a3173a52e02aaf0'
++    )
++    vi.stubEnv('PLATFORM_RELEASE_ENV_VERSION', 'fb-dev-20261205')
++    vi.stubEnv('PLATFORM_RELEASE_CONTRACT', 'iplaycafe.feedback/native-2')
++    vi.stubEnv('PLATFORM_RELEASE_GENERATION', '0')
++
++    const res = await handleReadinessProbe()
++    expect(res.status).toBe(200)
++    const body = await res.json()
++    expect(Object.keys(body.platformRelease).sort()).toEqual([
++      'contract',
++      'environmentVersion',
++      'generation',
++      'image',
++      'releaseId',
++      'schemaDigest',
++      'sourceRevision',
++    ])
++    expect(body.platformRelease).toEqual({
++      contract: 'iplaycafe.feedback/native-2',
++      environmentVersion: 'fb-dev-20261205',
++      generation: 0,
++      image: 'ghcr.io/iplaycafe/quackback-void@sha256:' + 'a'.repeat(64),
++      releaseId: '0.16.1-void.unified35-20261205',
++      schemaDigest: '30e3cc8faa7a361251e77df705fac9cb21d860cfb8f2f90d3a3173a52e02aaf0',
++      sourceRevision: '02fc3c8a665ccdc70702df4ce106cfb515519b0c',
++    })
++
++    for (const badGen of ['-1', '1.5', 'abc', '01', '']) {
++      vi.stubEnv('PLATFORM_RELEASE_GENERATION', badGen)
++      const badRes = await handleReadinessProbe()
++      const badBody = await badRes.json()
++      expect('platformRelease' in badBody).toBe(false)
++    }
++    vi.unstubAllEnvs()
++  })
+ })
+ 
+ describe('GET /api/health/ready on a prober in another place', () => {
+diff --git a/apps/web/src/routes/api/health.ready.ts b/apps/web/src/routes/api/health.ready.ts
+index 19c02ca72..887c2aff1 100644
+--- a/apps/web/src/routes/api/health.ready.ts
++++ b/apps/web/src/routes/api/health.ready.ts
+@@ -209,6 +209,65 @@ async function checkMigrations(): Promise<void> {
+  * A hung dependency still degrades rather than hangs: `runCheck` gives each one
+  * `CHECK_TIMEOUT_MS` and reports `timeout`.
+  */
++export interface PlatformReleaseEnvelope {
++  contract: string
++  environmentVersion: string
++  generation: number
++  image: string
++  releaseId: string
++  schemaDigest: string
++  sourceRevision: string
++}
++
++function readNonEmptyEnv(name: string): string | null {
++  const value = process.env[name]?.trim()
++  return value && value.length > 0 ? value : null
++}
++
++/**
++ * Optional platform release envelope for native/container deployments where
++ * no edge controller wraps `/api/health/ready`. Emitted only when all 7 fields
++ * are configured with a non-negative base-10 integer generation.
++ */
++function readPlatformReleaseEnvelope(): PlatformReleaseEnvelope | null {
++  const contract = readNonEmptyEnv('PLATFORM_RELEASE_CONTRACT')
++  const environmentVersion = readNonEmptyEnv('PLATFORM_RELEASE_ENV_VERSION')
++  const rawGeneration = readNonEmptyEnv('PLATFORM_RELEASE_GENERATION')
++  const image = readNonEmptyEnv('PLATFORM_RELEASE_IMAGE')
++  const releaseId = readNonEmptyEnv('PLATFORM_RELEASE_ID')
++  const schemaDigest = readNonEmptyEnv('PLATFORM_RELEASE_SCHEMA_DIGEST')
++  const sourceRevision = readNonEmptyEnv('PLATFORM_RELEASE_SOURCE_REVISION')
++
++  if (
++    !contract ||
++    !environmentVersion ||
++    !rawGeneration ||
++    !image ||
++    !releaseId ||
++    !schemaDigest ||
++    !sourceRevision
++  ) {
++    return null
++  }
++  if (!/^(?:0|[1-9]\d*)$/.test(rawGeneration)) {
++    return null
++  }
++  const generation = Number.parseInt(rawGeneration, 10)
++  if (!Number.isSafeInteger(generation) || generation < 0) {
++    return null
++  }
++
++  return {
++    contract,
++    environmentVersion,
++    generation,
++    image,
++    releaseId,
++    schemaDigest,
++    sourceRevision,
++  }
++}
++
+ export async function handleReadinessProbe(): Promise<Response> {
+   // A prober in another place has no database and runs no workers: it is
+   // ready once it serves. Whether the app accepts it is in its log.
+@@ -281,6 +340,10 @@ export async function handleReadinessProbe(): Promise<Response> {
+   // `breakers` (probe Downs held). Reported, never a gate.
+   const { fleetStateRefusals } = await import('@/lib/server/domains/status/status.fleet-state')
+   for (const feature of fleetStateRefusals()) body[feature] = 'refused'
++  const platformRelease = readPlatformReleaseEnvelope()
++  if (platformRelease) {
++    body.platformRelease = platformRelease
++  }
+   return Response.json(body, { status: ready ? 200 : 503 })
+ }
+ 
+diff --git a/apps/web/src/routes/api/storage/$.ts b/apps/web/src/routes/api/storage/$.ts
+index 20a2d43e6..2cad08b07 100644
+--- a/apps/web/src/routes/api/storage/$.ts
++++ b/apps/web/src/routes/api/storage/$.ts
+@@ -411,8 +411,13 @@ async function serveStorageGet(request: Request): Promise<Response> {
+   // cannot read a cross-origin redirect target the bucket has no CORS grant for.
+   // Header logos too: one may be an SVG, which the redirect would make a
+   // download. And a portal font, fetched in CORS mode by @font-face.
++  // Explicit downloads also stay on this origin: an embedding host's frame-src
++  // policy can block a bucket redirect before its attachment header is read.
+   const forceProxy =
+-    url.searchParams.has('email') || url.searchParams.has('proxy') || forcesProxy(key)
++    downloadName !== null
++    || url.searchParams.has('email')
++    || url.searchParams.has('proxy')
++    || forcesProxy(key)
+   const requestedRange = request.headers.get('range')
+   if (requestedRange && !isSingleByteRange(requestedRange)) {
+     return new Response(null, { status: 416, headers: { 'Accept-Ranges': 'bytes' } })
+diff --git a/apps/web/src/routes/api/storage/__tests__/storage-download.test.ts b/apps/web/src/routes/api/storage/__tests__/storage-download.test.ts
+index 432906e9c..ac1bae1cd 100644
+--- a/apps/web/src/routes/api/storage/__tests__/storage-download.test.ts
++++ b/apps/web/src/routes/api/storage/__tests__/storage-download.test.ts
+@@ -1,7 +1,7 @@
+ /**
+  * Download mode: `?download=1[&filename=…]` on a read link always answers as
+  * an attachment, under the name asked for (made safe for a header) or the
+- * key's own, on the proxy path and through the presigned redirect. It never
++ * key's own, through the same-origin proxy even when redirects are enabled. It never
+  * stands in for the read capability.
+  */
+ import { beforeEach, describe, expect, it, vi } from 'vitest'
+@@ -138,17 +138,25 @@ describe('download mode on the proxy path', () => {
+   })
+ })
+ 
+-describe('download mode on the redirect path', () => {
+-  it('presigns the attachment with the name asked for', async () => {
++describe('download mode when storage normally redirects', () => {
++  it('serves the attachment on this origin so an embedded download survives frame-src CSP', async () => {
+     const res = await get(
+       `/api/storage/${KEY}?read=ok&download=1&filename=${encodeURIComponent('Q3 Réport.pdf')}`
+     )
+-    expect(res.status).toBe(302)
+-    expect(generatePresignedGetUrl).toHaveBeenCalledWith(
+-      KEY,
+-      172_800,
+-      'Q3 Réport.pdf',
+-      'application/pdf'
++    expect(res.status).toBe(200)
++    expect(res.headers.get('location')).toBeNull()
++    expect(res.headers.get('content-disposition')).toBe(
++      `attachment; filename="Q3 R_port.pdf"; filename*=UTF-8''Q3%20R%C3%A9port.pdf`
++    )
++    expect([...new Uint8Array(await res.arrayBuffer())]).toEqual([0x25, 0x50, 0x44, 0x46])
++    expect(generatePresignedGetUrl).not.toHaveBeenCalled()
++  })
++
++  it('serves under the key name without a requested filename', async () => {
++    const res = await get(`/api/storage/${KEY}?read=ok&download=1`)
++    expect(res.status).toBe(200)
++    expect(res.headers.get('content-disposition')).toBe(
++      `attachment; filename="report.pdf"; filename*=UTF-8''report.pdf`
+     )
+   })
+ 
+@@ -171,11 +179,17 @@ describe('download mode on the redirect path', () => {
+       'application/pdf'
+     )
+   })
++
++  it('keeps the normal read redirect without explicit download mode', async () => {
++    const res = await get(`/api/storage/${KEY}?read=ok`)
++    expect(res.status).toBe(302)
++    expect(res.headers.get('location')).toBe('https://s3.example.com/presigned')
++  })
+ })
+ 
+ describe('download mode needs the read capability', () => {
+   it('refuses a private key without a valid capability, download or not', async () => {
+-    const res = await get(`/api/storage/${KEY}?read=bad&proxy=1&download=1&filename=x.pdf`)
++    const res = await get(`/api/storage/${KEY}?read=bad&download=1&filename=x.pdf`)
+     expect(res.status).toBe(403)
+     expect(getS3Object).not.toHaveBeenCalled()
+   })
+diff --git a/packages/db/drizzle/0323_ipc_native_bridge.sql b/packages/db/drizzle/0323_ipc_native_bridge.sql
+new file mode 100644
+index 000000000..61a45e16c
+--- /dev/null
++++ b/packages/db/drizzle/0323_ipc_native_bridge.sql
+@@ -0,0 +1,34 @@
++CREATE TABLE IF NOT EXISTS ipc_native_redemption (
++  jti text PRIMARY KEY,
++  expires_at timestamptz NOT NULL,
++  redeemed_at timestamptz NOT NULL DEFAULT now()
++);
++--> statement-breakpoint
++CREATE INDEX IF NOT EXISTS ipc_native_redemption_expiry ON ipc_native_redemption(expires_at);
++--> statement-breakpoint
++CREATE TABLE IF NOT EXISTS ipc_native_submission (
++  principal_id text NOT NULL,
++  submission_id text NOT NULL,
++  body_digest text NOT NULL CHECK (body_digest ~ '^[a-f0-9]{64}$'),
++  ticket_id text NOT NULL,
++  created_at timestamptz NOT NULL DEFAULT now(),
++  PRIMARY KEY (principal_id, submission_id)
++);
++--> statement-breakpoint
++CREATE TABLE IF NOT EXISTS ipc_native_session_binding (
++  session_id text PRIMARY KEY REFERENCES session(id) ON DELETE CASCADE,
++  principal_id text NOT NULL,
++  host_origin text NOT NULL,
++  audience text NOT NULL,
++  jti text NOT NULL UNIQUE REFERENCES ipc_native_redemption(jti)
++);
++--> statement-breakpoint
++CREATE TABLE IF NOT EXISTS ipc_native_retirement (
++  token_sha256 text PRIMARY KEY CHECK (token_sha256 ~ '^[a-f0-9]{64}$'),
++  host_origin text NOT NULL,
++  audience text NOT NULL,
++  operation_id uuid NOT NULL,
++  expires_at timestamptz NOT NULL
++);
++--> statement-breakpoint
++CREATE INDEX IF NOT EXISTS ipc_native_retirement_expiry ON ipc_native_retirement(expires_at);
+diff --git a/packages/db/drizzle/0324_native_evidence.sql b/packages/db/drizzle/0324_native_evidence.sql
+new file mode 100644
+index 000000000..09b4a6754
+--- /dev/null
++++ b/packages/db/drizzle/0324_native_evidence.sql
+@@ -0,0 +1,31 @@
++-- Report issuance never becomes a public attachment. Native Ticket identity is
++-- rechecked in the binding transaction; these opaque TypeIDs are full app IDs.
++CREATE TABLE IF NOT EXISTS ipc_native_evidence_report (
++  report_id text PRIMARY KEY,
++  issuance_ref text NOT NULL UNIQUE,
++  principal_id text NOT NULL,
++  tenant_ref text NOT NULL,
++  session_id text NOT NULL,
++  allowed_kinds jsonb NOT NULL,
++  submission_id text,
++  body_digest text,
++  ticket_id text,
++  evidence_ids jsonb,
++  created_at timestamptz NOT NULL DEFAULT now(),
++  CHECK (report_id ~ '^brp_[0-9a-f-]{36}$'),
++  CHECK (issuance_ref ~ '^qbi_[0-9a-f]{32}$'),
++  CHECK (jsonb_typeof(allowed_kinds) = 'array'),
++  CHECK ((ticket_id IS NULL AND submission_id IS NULL AND body_digest IS NULL AND evidence_ids IS NULL)
++    OR (ticket_id IS NOT NULL AND submission_id IS NOT NULL AND body_digest IS NOT NULL
++      AND evidence_ids IS NOT NULL AND body_digest ~ '^[0-9a-f]{64}$'
++      AND jsonb_typeof(evidence_ids) = 'array' AND jsonb_array_length(evidence_ids) BETWEEN 1 AND 5))
++);
++--> statement-breakpoint
++CREATE INDEX IF NOT EXISTS ipc_native_evidence_ticket ON ipc_native_evidence_report(ticket_id, principal_id);
++--> statement-breakpoint
++-- One native submission cannot acquire competing report/evidence tuples.
++CREATE UNIQUE INDEX IF NOT EXISTS ipc_native_evidence_submission
++  ON ipc_native_evidence_report(principal_id, submission_id) WHERE submission_id IS NOT NULL;
++--> statement-breakpoint
++CREATE UNIQUE INDEX IF NOT EXISTS ipc_native_evidence_ticket_binding
++  ON ipc_native_evidence_report(ticket_id) WHERE ticket_id IS NOT NULL;
+diff --git a/packages/db/drizzle/0325_native_evidence_binding.sql b/packages/db/drizzle/0325_native_evidence_binding.sql
+new file mode 100644
+index 000000000..6947b90ad
+--- /dev/null
++++ b/packages/db/drizzle/0325_native_evidence_binding.sql
+@@ -0,0 +1,26 @@
++-- Additive saga authority. Full app TypeIDs stay text; the client submission is UUID.
++CREATE TABLE IF NOT EXISTS ipc_native_evidence_binding (
++ report_id text PRIMARY KEY REFERENCES ipc_native_evidence_report(report_id),
++ binding_ref text NOT NULL UNIQUE CHECK(binding_ref ~ '^qnb_[0-9a-f]{64}$'),
++ tuple_json text NOT NULL CHECK(jsonb_typeof(tuple_json::jsonb)='object'),
++ principal_id text GENERATED ALWAYS AS (tuple_json::jsonb->>'subjectRef') STORED NOT NULL,
++ ticket_id text GENERATED ALWAYS AS (tuple_json::jsonb->>'ticketId') STORED NOT NULL,
++ submission_id uuid GENERATED ALWAYS AS ((tuple_json::jsonb->>'submissionId')::uuid) STORED NOT NULL,
++ phase text NOT NULL CHECK(phase IN ('preparing','committed','confirmed','aborted')),
++ created_at timestamptz NOT NULL DEFAULT now(),
++ UNIQUE(principal_id,submission_id), UNIQUE(ticket_id)
++);
++--> statement-breakpoint
++CREATE OR REPLACE FUNCTION ipc_native_evidence_binding_transition() RETURNS trigger LANGUAGE plpgsql AS $$
++BEGIN
++ IF NEW.report_id IS DISTINCT FROM OLD.report_id OR NEW.binding_ref IS DISTINCT FROM OLD.binding_ref
++  OR NEW.tuple_json IS DISTINCT FROM OLD.tuple_json THEN RAISE EXCEPTION 'immutable evidence binding'; END IF;
++ IF NEW.phase IS DISTINCT FROM OLD.phase AND NOT (
++  OLD.phase='preparing' AND NEW.phase IN ('committed','aborted')
++  OR OLD.phase='committed' AND NEW.phase='confirmed'
++ ) THEN RAISE EXCEPTION 'invalid evidence binding transition'; END IF;
++ RETURN NEW;
++END $$;
++--> statement-breakpoint
++CREATE OR REPLACE TRIGGER ipc_native_evidence_binding_phase BEFORE UPDATE ON ipc_native_evidence_binding
++ FOR EACH ROW EXECUTE FUNCTION ipc_native_evidence_binding_transition();
+diff --git a/packages/db/drizzle/0326_ipc_help_center_native_private.sql b/packages/db/drizzle/0326_ipc_help_center_native_private.sql
+new file mode 100644
+index 000000000..1e7dd38ac
+--- /dev/null
++++ b/packages/db/drizzle/0326_ipc_help_center_native_private.sql
+@@ -0,0 +1,26 @@
++-- The migrator runs this entire transition in its migration transaction.
++-- LOCK excludes concurrent category inserts/reparenting during subtree conversion.
++LOCK TABLE kb_categories IN ACCESS EXCLUSIVE MODE;
++--> statement-breakpoint
++DROP TRIGGER IF EXISTS ipc_kb_category_inherit_tier ON kb_categories;
++DROP TRIGGER IF EXISTS ipc_kb_category_cascade_tier ON kb_categories;
++DROP FUNCTION IF EXISTS ipc_kb_category_inherit_tier();
++DROP FUNCTION IF EXISTS ipc_kb_category_cascade_tier();
++--> statement-breakpoint
++DO $$ BEGIN
++  IF EXISTS (SELECT 1 FROM information_schema.columns
++    WHERE table_schema = current_schema() AND table_name = 'kb_categories' AND column_name = 'admin_only') THEN
++    -- UNION terminates even if legacy category data contains a cycle. No
++    -- deleted_at filter: an undeleted descendant must remain native private.
++    WITH RECURSIVE protected AS (
++      SELECT id FROM kb_categories WHERE admin_only
++      UNION
++      SELECT c.id FROM kb_categories c JOIN protected p ON c.parent_id = p.id
++    )
++    UPDATE kb_categories SET is_public = false WHERE id IN (SELECT id FROM protected);
++    ALTER TABLE kb_categories DROP CONSTRAINT IF EXISTS kb_categories_admin_only_not_public;
++    -- The archive preserves the original values. Clear the inert column so
++    -- replay cannot override subsequent native category visibility edits.
++    UPDATE kb_categories SET admin_only = false WHERE admin_only;
++  END IF;
++END $$;
+diff --git a/packages/db/drizzle/0327_native_evidence_deletion.sql b/packages/db/drizzle/0327_native_evidence_deletion.sql
+new file mode 100644
+index 000000000..f4b4a309b
+--- /dev/null
++++ b/packages/db/drizzle/0327_native_evidence_deletion.sql
+@@ -0,0 +1,23 @@
++CREATE TABLE IF NOT EXISTS ipc_native_evidence_deletion (
++ report_id text PRIMARY KEY REFERENCES ipc_native_evidence_report(report_id),
++ binding_ref text NOT NULL REFERENCES ipc_native_evidence_binding(binding_ref),
++ phase text NOT NULL CHECK(phase IN ('deleting','deleted')),
++ requested_at timestamptz NOT NULL DEFAULT now(),
++ completed_at timestamptz,
++ CHECK((phase='deleting' AND completed_at IS NULL) OR (phase='deleted' AND completed_at IS NOT NULL))
++);
++--> statement-breakpoint
++CREATE OR REPLACE FUNCTION ipc_native_evidence_deletion_fence() RETURNS trigger LANGUAGE plpgsql AS $$
++BEGIN
++ IF TG_OP='INSERT' AND NOT EXISTS(SELECT 1 FROM ipc_native_evidence_binding b
++   WHERE b.report_id=NEW.report_id AND b.binding_ref=NEW.binding_ref AND b.phase='confirmed')
++ THEN RAISE EXCEPTION 'deletion requires confirmed binding'; END IF;
++ IF TG_OP='UPDATE' AND (NEW.report_id IS DISTINCT FROM OLD.report_id OR
++   NEW.binding_ref IS DISTINCT FROM OLD.binding_ref OR NEW.requested_at IS DISTINCT FROM OLD.requested_at OR
++   OLD.phase='deleted' AND NEW IS DISTINCT FROM OLD)
++ THEN RAISE EXCEPTION 'immutable evidence deletion'; END IF;
++ RETURN NEW;
++END $$;
++--> statement-breakpoint
++CREATE OR REPLACE TRIGGER ipc_native_evidence_deletion_intent BEFORE INSERT OR UPDATE ON ipc_native_evidence_deletion
++ FOR EACH ROW EXECUTE FUNCTION ipc_native_evidence_deletion_fence();
+diff --git a/packages/db/drizzle/0328_widget_identity_source.sql b/packages/db/drizzle/0328_widget_identity_source.sql
+new file mode 100644
+index 000000000..d3844b13f
+--- /dev/null
++++ b/packages/db/drizzle/0328_widget_identity_source.sql
+@@ -0,0 +1,22 @@
++-- Match the retained legacy provenance contract without rewriting any legacy row,
++-- default or constraint. Native databases derive their newly introduced field
++-- from the existing HMAC bit once, before the updated writer is started.
++LOCK TABLE widget_identified_session IN ACCESS EXCLUSIVE MODE;
++--> statement-breakpoint
++DO $$ BEGIN
++  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
++    WHERE table_schema = current_schema() AND table_name = 'widget_identified_session'
++      AND column_name = 'identity_source') THEN
++    ALTER TABLE widget_identified_session ADD COLUMN identity_source text;
++    UPDATE widget_identified_session SET identity_source = CASE
++      WHEN hmac_verified THEN 'hmac' ELSE 'unverified' END;
++    ALTER TABLE widget_identified_session
++      ALTER COLUMN identity_source SET DEFAULT 'unverified',
++      ALTER COLUMN identity_source SET NOT NULL;
++    ALTER TABLE widget_identified_session
++      ADD CONSTRAINT widget_identified_session_identity_source_check CHECK (
++        identity_source IN ('unverified', 'hmac', 'insforge_exchange')
++        AND (identity_source = 'hmac') = hmac_verified
++      );
++  END IF;
++END $$;
+diff --git a/packages/db/drizzle/0323_clear_legacy_header_settings.sql b/packages/db/drizzle/0329_clear_legacy_header_settings.sql
+similarity index 100%
+rename from packages/db/drizzle/0323_clear_legacy_header_settings.sql
+rename to packages/db/drizzle/0329_clear_legacy_header_settings.sql
+diff --git a/packages/db/drizzle/meta/_journal.json b/packages/db/drizzle/meta/_journal.json
+index e15276b76..046f081dc 100644
+--- a/packages/db/drizzle/meta/_journal.json
++++ b/packages/db/drizzle/meta/_journal.json
+@@ -2105,385 +2105,427 @@
+     {
+       "idx": 300,
+       "version": "7",
+-      "when": 1791006300000,
+-      "tag": "0323_clear_legacy_header_settings",
++      "when": 1791244800001,
++      "tag": "0323_ipc_native_bridge",
+       "breakpoints": true
+     },
+     {
+       "idx": 301,
+       "version": "7",
+-      "when": 1791006400000,
+-      "tag": "0324_changelog_announce_on_launcher",
++      "when": 1791244800002,
++      "tag": "0324_native_evidence",
+       "breakpoints": true
+     },
+     {
+       "idx": 302,
+       "version": "7",
+-      "when": 1791006500000,
+-      "tag": "0325_language_config",
++      "when": 1791244800003,
++      "tag": "0325_native_evidence_binding",
+       "breakpoints": true
+     },
+     {
+       "idx": 303,
+       "version": "7",
+-      "when": 1791006600000,
+-      "tag": "0326_kb_articles_locale",
++      "when": 1791244800004,
++      "tag": "0326_ipc_help_center_native_private",
+       "breakpoints": true
+     },
+     {
+       "idx": 304,
+       "version": "7",
+-      "when": 1791006700000,
+-      "tag": "0327_kb_categories_locale",
++      "when": 1791244800005,
++      "tag": "0327_native_evidence_deletion",
+       "breakpoints": true
+     },
+     {
+       "idx": 305,
+       "version": "7",
+-      "when": 1791006800000,
+-      "tag": "0328_user_detected_locale",
++      "when": 1791244800006,
++      "tag": "0328_widget_identity_source",
+       "breakpoints": true
+     },
+     {
+       "idx": 306,
+       "version": "7",
+-      "when": 1791006900000,
+-      "tag": "0329_kb_translation_versions",
++      "when": 1791244800007,
++      "tag": "0329_clear_legacy_header_settings",
+       "breakpoints": true
+     },
+     {
+       "idx": 307,
+       "version": "7",
+-      "when": 1791007000000,
+-      "tag": "0330_email_log_purpose",
++      "when": 1791244800008,
++      "tag": "0324_changelog_announce_on_launcher",
+       "breakpoints": true
+     },
+     {
+       "idx": 308,
+       "version": "7",
+-      "when": 1791007100000,
+-      "tag": "0331_assistant_knowledge_chunks",
++      "when": 1791244800009,
++      "tag": "0325_language_config",
+       "breakpoints": true
+     },
+     {
+       "idx": 309,
+       "version": "7",
+-      "when": 1791007200000,
+-      "tag": "0332_assistant_document_ingest",
++      "when": 1791244800010,
++      "tag": "0326_kb_articles_locale",
+       "breakpoints": true
+     },
+     {
+       "idx": 310,
+       "version": "7",
+-      "when": 1791007300000,
+-      "tag": "0333_assistant_knowledge_availability",
++      "when": 1791244800011,
++      "tag": "0327_kb_categories_locale",
+       "breakpoints": true
+     },
+     {
+       "idx": 311,
+       "version": "7",
+-      "when": 1791007400000,
+-      "tag": "0334_assistant_availability_legacy_writes",
++      "when": 1791244800012,
++      "tag": "0328_user_detected_locale",
+       "breakpoints": true
+     },
+     {
+       "idx": 312,
+       "version": "7",
+-      "when": 1791007500000,
+-      "tag": "0335_assistant_websites",
++      "when": 1791244800013,
++      "tag": "0329_kb_translation_versions",
+       "breakpoints": true
+     },
+     {
+       "idx": 313,
+       "version": "7",
+-      "when": 1791007600000,
+-      "tag": "0336_assistant_keyword_search",
++      "when": 1791244800014,
++      "tag": "0330_email_log_purpose",
+       "breakpoints": true
+     },
+     {
+       "idx": 314,
+       "version": "7",
+-      "when": 1791007700000,
+-      "tag": "0337_assistant_document_pending_replacement",
++      "when": 1791244800015,
++      "tag": "0331_assistant_knowledge_chunks",
+       "breakpoints": true
+     },
+     {
+       "idx": 315,
+       "version": "7",
+-      "when": 1791007800000,
+-      "tag": "0338_status_monitoring_schema",
++      "when": 1791244800016,
++      "tag": "0332_assistant_document_ingest",
+       "breakpoints": true
+     },
+     {
+       "idx": 316,
+       "version": "7",
+-      "when": 1791007900000,
+-      "tag": "0339_status_update_notified_at",
++      "when": 1791244800017,
++      "tag": "0333_assistant_knowledge_availability",
+       "breakpoints": true
+     },
+     {
+       "idx": 317,
+       "version": "7",
+-      "when": 1791008000000,
+-      "tag": "0340_status_downtime_end_reason",
++      "when": 1791244800018,
++      "tag": "0334_assistant_availability_legacy_writes",
+       "breakpoints": true
+     },
+     {
+       "idx": 318,
+       "version": "7",
+-      "when": 1791008100000,
+-      "tag": "0341_status_rollups_bucket_idx",
++      "when": 1791244800019,
++      "tag": "0335_assistant_websites",
+       "breakpoints": true
+     },
+     {
+       "idx": 319,
+       "version": "7",
+-      "when": 1791008200000,
+-      "tag": "0342_status_heartbeat",
++      "when": 1791244800020,
++      "tag": "0336_assistant_keyword_search",
+       "breakpoints": true
+     },
+     {
+       "idx": 320,
+       "version": "7",
+-      "when": 1791008300000,
+-      "tag": "0343_status_downtime_posting",
++      "when": 1791244800021,
++      "tag": "0337_assistant_document_pending_replacement",
+       "breakpoints": true
+     },
+     {
+       "idx": 321,
+       "version": "7",
+-      "when": 1791008400000,
+-      "tag": "0344_status_alert_recipients",
++      "when": 1791244800022,
++      "tag": "0338_status_monitoring_schema",
+       "breakpoints": true
+     },
+     {
+       "idx": 322,
+       "version": "7",
+-      "when": 1791008500000,
+-      "tag": "0345_status_cert_warnings",
++      "when": 1791244800023,
++      "tag": "0339_status_update_notified_at",
+       "breakpoints": true
+     },
+     {
+       "idx": 323,
+       "version": "7",
+-      "when": 1791008600000,
+-      "tag": "0346_status_fresh_check",
++      "when": 1791244800024,
++      "tag": "0340_status_downtime_end_reason",
+       "breakpoints": true
+     },
+     {
+       "idx": 324,
+       "version": "7",
+-      "when": 1791008700000,
+-      "tag": "0347_status_maintenance_windows",
++      "when": 1791244800025,
++      "tag": "0341_status_rollups_bucket_idx",
+       "breakpoints": true
+     },
+     {
+       "idx": 325,
+       "version": "7",
+-      "when": 1791008800000,
+-      "tag": "0348_status_email_subscribers",
++      "when": 1791244800026,
++      "tag": "0342_status_heartbeat",
+       "breakpoints": true
+     },
+     {
+       "idx": 326,
+       "version": "7",
+-      "when": 1791008900000,
+-      "tag": "0349_status_response_time_chart",
++      "when": 1791244800027,
++      "tag": "0343_status_downtime_posting",
+       "breakpoints": true
+     },
+     {
+       "idx": 327,
+       "version": "7",
+-      "when": 1791009000000,
+-      "tag": "0350_status_incident_conversations",
++      "when": 1791244800028,
++      "tag": "0344_status_alert_recipients",
+       "breakpoints": true
+     },
+     {
+       "idx": 328,
+       "version": "7",
+-      "when": 1791009100000,
+-      "tag": "0351_status_inbound_alerts",
++      "when": 1791244800029,
++      "tag": "0345_status_cert_warnings",
+       "breakpoints": true
+     },
+     {
+       "idx": 329,
+       "version": "7",
+-      "when": 1791009200000,
+-      "tag": "0352_status_group_drafts",
++      "when": 1791244800030,
++      "tag": "0346_status_fresh_check",
+       "breakpoints": true
+     },
+     {
+       "idx": 330,
+       "version": "7",
+-      "when": 1791009300000,
+-      "tag": "0353_status_hardening",
++      "when": 1791244800031,
++      "tag": "0347_status_maintenance_windows",
+       "breakpoints": true
+     },
+     {
+       "idx": 331,
+       "version": "7",
+-      "when": 1791009400000,
+-      "tag": "0354_status_prober_keys",
++      "when": 1791244800032,
++      "tag": "0348_status_email_subscribers",
+       "breakpoints": true
+     },
+     {
+       "idx": 332,
+       "version": "7",
+-      "when": 1791009500000,
+-      "tag": "0355_kb_translation_failures",
++      "when": 1791244800033,
++      "tag": "0349_status_response_time_chart",
+       "breakpoints": true
+     },
+     {
+       "idx": 333,
+       "version": "7",
+-      "when": 1791009600000,
+-      "tag": "0356_conversation_visitor_locale",
++      "when": 1791244800034,
++      "tag": "0350_status_incident_conversations",
+       "breakpoints": true
+     },
+     {
+       "idx": 334,
+       "version": "7",
+-      "when": 1791009700000,
+-      "tag": "0357_workflow_block_translations",
++      "when": 1791244800035,
++      "tag": "0351_status_inbound_alerts",
+       "breakpoints": true
+     },
+     {
+       "idx": 335,
+       "version": "7",
+-      "when": 1791009800000,
+-      "tag": "0358_post_translations",
++      "when": 1791244800036,
++      "tag": "0352_status_group_drafts",
+       "breakpoints": true
+     },
+     {
+       "idx": 336,
+       "version": "7",
+-      "when": 1791009900000,
+-      "tag": "0359_changelog_translations",
++      "when": 1791244800037,
++      "tag": "0353_status_hardening",
+       "breakpoints": true
+     },
+     {
+       "idx": 337,
+       "version": "7",
+-      "when": 1791010000000,
+-      "tag": "0360_kb_search_vector_v2",
++      "when": 1791244800038,
++      "tag": "0354_status_prober_keys",
+       "breakpoints": true
+     },
+     {
+       "idx": 338,
+       "version": "7",
+-      "when": 1791010100000,
+-      "tag": "0361_kb_search_vector_v2_trigger",
++      "when": 1791244800039,
++      "tag": "0355_kb_translation_failures",
+       "breakpoints": true
+     },
+     {
+       "idx": 339,
+       "version": "7",
+-      "when": 1791010200000,
+-      "tag": "0362_upgrade_state",
++      "when": 1791244800040,
++      "tag": "0356_conversation_visitor_locale",
+       "breakpoints": true
+     },
+     {
+       "idx": 340,
+       "version": "7",
+-      "when": 1791010300000,
+-      "tag": "0363_post_comment_attachments",
++      "when": 1791244800041,
++      "tag": "0357_workflow_block_translations",
+       "breakpoints": true
+     },
+     {
+       "idx": 341,
+       "version": "7",
+-      "when": 1791010400000,
+-      "tag": "0364_status_downtime_group",
++      "when": 1791244800042,
++      "tag": "0358_post_translations",
+       "breakpoints": true
+     },
+     {
+       "idx": 342,
+       "version": "7",
+-      "when": 1791010500000,
+-      "tag": "0365_status_notified_recipient_count",
++      "when": 1791244800043,
++      "tag": "0359_changelog_translations",
+       "breakpoints": true
+     },
+     {
+       "idx": 343,
+       "version": "7",
+-      "when": 1791010600000,
+-      "tag": "0366_status_legacy_manual_writes",
++      "when": 1791244800044,
++      "tag": "0360_kb_search_vector_v2",
+       "breakpoints": true
+     },
+     {
+       "idx": 344,
+       "version": "7",
+-      "when": 1791010700000,
+-      "tag": "0367_native_knowledge_passages",
++      "when": 1791244800045,
++      "tag": "0361_kb_search_vector_v2_trigger",
+       "breakpoints": true
+     },
+     {
+       "idx": 345,
+       "version": "7",
+-      "when": 1791010800000,
+-      "tag": "0368_tracker_link_assignees",
++      "when": 1791244800046,
++      "tag": "0362_upgrade_state",
+       "breakpoints": true
+     },
+     {
+       "idx": 346,
+       "version": "7",
+-      "when": 1791014400000,
+-      "tag": "0369_inbound_email_addresses",
++      "when": 1791244800047,
++      "tag": "0363_post_comment_attachments",
+       "breakpoints": true
+     },
+     {
+       "idx": 347,
+       "version": "7",
+-      "when": 1791014500000,
+-      "tag": "0370_changelog_notify_on_publish",
++      "when": 1791244800048,
++      "tag": "0364_status_downtime_group",
+       "breakpoints": true
+     },
+     {
+       "idx": 348,
+       "version": "7",
+-      "when": 1791014600000,
+-      "tag": "0371_reviewed_imports",
++      "when": 1791244800049,
++      "tag": "0365_status_notified_recipient_count",
+       "breakpoints": true
+     },
+     {
+       "idx": 349,
+       "version": "7",
+-      "when": 1791014700000,
+-      "tag": "0372_changelog_releases",
++      "when": 1791244800050,
++      "tag": "0366_status_legacy_manual_writes",
+       "breakpoints": true
+     },
+     {
+       "idx": 350,
+       "version": "7",
+-      "when": 1791014800000,
+-      "tag": "0373_export_checksum",
++      "when": 1791244800060,
++      "tag": "0367_native_knowledge_passages",
+       "breakpoints": true
+     },
+     {
+       "idx": 351,
+       "version": "7",
+-      "when": 1791014900000,
+-      "tag": "0374_notification_target_id",
++      "when": 1791244800070,
++      "tag": "0368_tracker_link_assignees",
+       "breakpoints": true
+     },
+     {
+       "idx": 352,
+       "version": "7",
+-      "when": 1791015000000,
+-      "tag": "0375_invitation_held_message",
++      "when": 1791244800080,
++      "tag": "0369_inbound_email_addresses",
+       "breakpoints": true
+     },
+     {
+       "idx": 353,
+       "version": "7",
+-      "when": 1791015001000,
+-      "tag": "0376_portal_invite_sends",
++      "when": 1791244800090,
++      "tag": "0370_changelog_notify_on_publish",
+       "breakpoints": true
+     },
+     {
+       "idx": 354,
+       "version": "7",
+-      "when": 1791015002000,
++      "when": 1791244800100,
++      "tag": "0371_reviewed_imports",
++      "breakpoints": true
++    },
++    {
++      "idx": 355,
++      "version": "7",
++      "when": 1791244800110,
++      "tag": "0372_changelog_releases",
++      "breakpoints": true
++    },
++    {
++      "idx": 356,
++      "version": "7",
++      "when": 1791244800120,
++      "tag": "0373_export_checksum",
++      "breakpoints": true
++    },
++    {
++      "idx": 357,
++      "version": "7",
++      "when": 1791244800130,
++      "tag": "0374_notification_target_id",
++      "breakpoints": true
++    },
++    {
++      "idx": 358,
++      "version": "7",
++      "when": 1791244800140,
++      "tag": "0375_invitation_held_message",
++      "breakpoints": true
++    },
++    {
++      "idx": 359,
++      "version": "7",
++      "when": 1791244800150,
++      "tag": "0376_portal_invite_sends",
++      "breakpoints": true
++    },
++    {
++      "idx": 360,
++      "version": "7",
++      "when": 1791244800160,
+       "tag": "0377_team_invite_sends",
+       "breakpoints": true
+     }
+diff --git a/packages/db/src/__tests__/migration-0323-clear-legacy-header-settings.test.ts b/packages/db/src/__tests__/migration-0323-clear-legacy-header-settings.test.ts
+index d2ac3af40..85c83c60e 100644
+--- a/packages/db/src/__tests__/migration-0323-clear-legacy-header-settings.test.ts
++++ b/packages/db/src/__tests__/migration-0323-clear-legacy-header-settings.test.ts
+@@ -10,7 +10,7 @@ import { createDb, type Database } from '../client'
+ // The rows are copied into a private schema inside a rolled-back transaction,
+ // so the migration sees only this test's rows.
+ const MIGRATION = readFileSync(
+-  join(__dirname, '../../drizzle/0323_clear_legacy_header_settings.sql'),
++  join(__dirname, '../../drizzle/0329_clear_legacy_header_settings.sql'),
+   'utf8'
+ )
+ 
+diff --git a/packages/db/src/migrate-runtime.ts b/packages/db/src/migrate-runtime.ts
+index 5c5b75bd5..153e2beeb 100644
+--- a/packages/db/src/migrate-runtime.ts
++++ b/packages/db/src/migrate-runtime.ts
+@@ -71,6 +71,7 @@ import { drizzle } from 'drizzle-orm/postgres-js'
+ import type postgres from 'postgres'
+ import type { IndexBuildEvent, InvalidIndex, PostconditionReport } from './schema-ops'
+ import { MIGRATIONS_DIR, type LedgerGap } from './schema-version'
++import { assertNativeLedgerPrefix } from './native-ledger-policy'
+ 
+ export { MigrationPreflightError } from './schema-ops'
+ export { AppBelowFloorError } from './upgrade-state'
+@@ -318,11 +319,31 @@ export async function planMigrations(
+     `SELECT to_regclass('drizzle.__drizzle_migrations')::text AS ledger`
+   )
+   let lastApplied: number | null = null
+-  if (ledger?.ledger) {
+-    const [row] = await sql.unsafe<{ created_at: string | null }[]>(
+-      `SELECT created_at FROM drizzle.__drizzle_migrations ORDER BY created_at DESC LIMIT 1`
++  const rows = ledger?.ledger
++    ? await sql.unsafe<{ id: number; hash: string; created_at: string }[]>(
++        `SELECT id, hash, created_at FROM drizzle.__drizzle_migrations ORDER BY created_at, id`
++      )
++    : []
++  if (rows.length === 276 && rows.slice(270).every((r, i) => Number(r.created_at) === 1791244800001 + i)) {
++    await sql.unsafe(`DELETE FROM drizzle.__drizzle_migrations WHERE created_at BETWEEN 1791244800001 AND 1791244800006`)
++    rows.splice(270, 6)
++  } else if (rows.length === 293 && rows.slice(287).every((r, i) => Number(r.created_at) === 1791244800001 + i)) {
++    await sql.unsafe(`DELETE FROM drizzle.__drizzle_migrations WHERE created_at BETWEEN 1791244800001 AND 1791244800006`)
++    rows.splice(287, 6)
++  } else if (rows.length === 300 && rows.slice(294).every((r, i) => Number(r.created_at) === 1791244800001 + i)) {
++    await sql.unsafe(`DELETE FROM drizzle.__drizzle_migrations WHERE created_at BETWEEN 1791244800001 AND 1791244800006`)
++    rows.splice(294, 6)
++  }
++  assertNativeLedgerPrefix(rows, migrations.map((m) => ({ hash: m.hash, when: m.folderMillis })))
++  if (rows.length === 0) {
++    const [existing] = await sql.unsafe<{ count: string }[]>(
++      `SELECT count(*)::text AS count FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
++       WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')`
+     )
+-    if (row?.created_at != null) lastApplied = Number(row.created_at)
++    if (Number(existing?.count ?? 0) !== 0)
++      throw new Error('Unledgered nonempty schema: refusing native migration startup')
++  } else {
++    lastApplied = Math.max(...rows.map((row) => Number(row.created_at)))
+   }
+   const isPending = (m: MigrationMeta) => lastApplied === null || lastApplied < m.folderMillis
+   const tagOf = (m: MigrationMeta) => tagByMillis.get(m.folderMillis) ?? String(m.folderMillis)
+diff --git a/packages/db/src/native-ledger-policy.ts b/packages/db/src/native-ledger-policy.ts
+new file mode 100644
+index 000000000..64e64a697
+--- /dev/null
++++ b/packages/db/src/native-ledger-policy.ts
+@@ -0,0 +1,54 @@
++/** Pure fail-closed lineage policy, shared by startup guard and rehearsal tool. */
++export interface MigrationSeal { hash: string; when: number; tag?: string }
++export interface LedgerRow { id: number; hash: string; created_at: string | number }
++export interface LegacyContract { commonPrefix: MigrationSeal[]; custom: MigrationSeal[] }
++
++function ordered(rows: LedgerRow[]): LedgerRow[] {
++  if (new Set(rows.map(r => r.id)).size !== rows.length || rows.some(r => !Number.isSafeInteger(r.id) || r.id < 1))
++    throw new Error('Migration lineage has invalid or duplicate row IDs')
++  if (rows.some(r => !Number.isSafeInteger(Number(r.created_at)) || Number(r.created_at) < 0))
++    throw new Error('Migration timestamp is invalid')
++  // Native 0052 has an earlier timestamp than 0051. Serial insertion IDs,
++  // rather than timestamps, preserve the journal's actual execution order.
++  return [...rows].sort((a, b) => a.id - b.id)
++}
++
++function prefix(rows: LedgerRow[], seals: MigrationSeal[]): boolean {
++  return rows.length <= seals.length && rows.every((r, i) =>
++    r.hash === seals[i].hash && Number(r.created_at) === seals[i].when)
++}
++
++/** Validate every row, rather than trusting Drizzle's newest timestamp. */
++export function assertNativeLedgerPrefix(rows: LedgerRow[], native: MigrationSeal[]): void {
++  const sorted = ordered(rows)
++  if (!prefix(sorted, native))
++    throw new Error('Migration lineage is not an exact native prefix; explicit disposable reconciliation required')
++  const highWater=sorted.length ? Math.max(...sorted.map(r=>Number(r.created_at))) : -1
++  if(native.slice(sorted.length).some(s=>s.when<=highWater))
++    throw new Error('Native migration lineage timestamp would skip unapplied SQL; refusing startup')
++}
++
++export function classifyLedger(rows: LedgerRow[], native: MigrationSeal[], legacy: LegacyContract):
++  { kind: 'fresh' | 'native' | 'legacy'; customRows: LedgerRow[] } {
++  const sorted = ordered(rows)
++  if (prefix(sorted, native)) {
++    assertNativeLedgerPrefix(sorted,native)
++    return { kind: sorted.length ? 'native' : 'fresh', customRows: [] }
++  }
++  const old = [...legacy.commonPrefix, ...legacy.custom]
++  if (sorted.length <= legacy.commonPrefix.length || !prefix(sorted, old))
++    throw new Error('Unknown, incomplete or mixed migration lineage')
++  if (!legacy.commonPrefix.every((s, i) => s.hash === native[i]?.hash && s.when === native[i]?.when))
++    throw new Error('Native/common-prefix migration lineage seal changed')
++  return { kind: 'legacy', customRows: sorted.slice(legacy.commonPrefix.length) }
++}
++
++/** This tool deliberately has no production/provider target override. */
++export function assertDisposableTarget(dsn: string, database: string, confirmed: boolean): void {
++  let url: URL
++  try { url = new URL(dsn) } catch { throw new Error('Invalid disposable database target') }
++  if (!confirmed || url.search || url.hash || !['postgres:', 'postgresql:'].includes(url.protocol) ||
++    !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) ||
++    !/^[a-z][a-z0-9_]*_test$/.test(database) || url.pathname !== `/${database}`)
++    throw new Error('Requires an explicitly confirmed matching loopback *_test disposable database')
++}
+diff --git a/packages/db/src/schema/auth.ts b/packages/db/src/schema/auth.ts
+index 36d235db8..1b7729200 100644
+--- a/packages/db/src/schema/auth.ts
++++ b/packages/db/src/schema/auth.ts
+@@ -1537,5 +1537,9 @@ export const widgetOriginSession = pgTable(
+ export const widgetIdentifiedSession = pgTable('widget_identified_session', {
+   sessionId: text('session_id').primaryKey(),
+   hmacVerified: boolean('hmac_verified').notNull(),
++  identitySource: text('identity_source')
++    .$type<'unverified' | 'hmac' | 'insforge_exchange'>()
++    .default('unverified')
++    .notNull(),
+   identifiedAt: timestamp('identified_at', { withTimezone: true }).defaultNow().notNull(),
+ })
+diff --git a/packages/db/src/schema/index.ts b/packages/db/src/schema/index.ts
+index a69d5d52a..7367ece18 100644
+--- a/packages/db/src/schema/index.ts
++++ b/packages/db/src/schema/index.ts
+@@ -84,3 +84,4 @@ export * from './workspace-assistant'
+ export * from './onboarding-emails'
+ 
+ export * from './upgrade-state'
++export * from './ipc-native'
+diff --git a/packages/db/src/schema/ipc-native.ts b/packages/db/src/schema/ipc-native.ts
+new file mode 100644
+index 000000000..c711f1fe8
+--- /dev/null
++++ b/packages/db/src/schema/ipc-native.ts
+@@ -0,0 +1,35 @@
++import { pgTable, text, timestamp, uuid, index, primaryKey, check } from 'drizzle-orm/pg-core'
++import { sql } from 'drizzle-orm'
++import { session } from './auth'
++
++export const ipcNativeRedemption = pgTable('ipc_native_redemption', {
++  jti: text('jti').primaryKey(),
++  expiresAt: timestamp('expires_at', {withTimezone: true}).notNull(),
++  redeemedAt: timestamp('redeemed_at', {withTimezone: true}).defaultNow().notNull(),
++}, (t) => [index('ipc_native_redemption_expiry').on(t.expiresAt)])
++
++export const ipcNativeSubmission = pgTable('ipc_native_submission', {
++  principalId: text('principal_id').notNull(),
++  submissionId: text('submission_id').notNull(),
++  bodyDigest: text('body_digest').notNull(),
++  ticketId: text('ticket_id').notNull(),
++  createdAt: timestamp('created_at', {withTimezone: true}).defaultNow().notNull(),
++}, (t) => [primaryKey({columns: [t.principalId, t.submissionId]}),
++  check('ipc_native_submission_body_digest_check', sql`${t.bodyDigest} ~ '^[a-f0-9]{64}$'`)])
++
++export const ipcNativeSessionBinding = pgTable('ipc_native_session_binding', {
++  sessionId: text('session_id').primaryKey().references(() => session.id, {onDelete: 'cascade'}),
++  principalId: text('principal_id').notNull(),
++  hostOrigin: text('host_origin').notNull(),
++  audience: text('audience').notNull(),
++  jti: text('jti').notNull().unique().references(() => ipcNativeRedemption.jti),
++})
++
++export const ipcNativeRetirement = pgTable('ipc_native_retirement', {
++  tokenSha256: text('token_sha256').primaryKey(),
++  hostOrigin: text('host_origin').notNull(),
++  audience: text('audience').notNull(),
++  operationId: uuid('operation_id').notNull(),
++  expiresAt: timestamp('expires_at', {withTimezone: true}).notNull(),
++}, t => [index('ipc_native_retirement_expiry').on(t.expiresAt),
++  check('ipc_native_retirement_token_sha256_check', sql`${t.tokenSha256} ~ '^[a-f0-9]{64}$'`)])
