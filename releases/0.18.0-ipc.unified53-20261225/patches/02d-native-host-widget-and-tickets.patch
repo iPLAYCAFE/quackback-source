@@ -2388,10 +2388,10 @@ index 000000000..30d79dc8e
 +}
 diff --git a/apps/web/src/lib/server/domains/tickets/__tests__/native-ticket-attachments.test.ts b/apps/web/src/lib/server/domains/tickets/__tests__/native-ticket-attachments.test.ts
 new file mode 100644
-index 000000000..816fb7bee
+index 000000000..5d682c289
 --- /dev/null
 +++ b/apps/web/src/lib/server/domains/tickets/__tests__/native-ticket-attachments.test.ts
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,294 @@
 +/**
 + * Real-DB witness for native upload-attachment + create-ticket: a file the
 + * identified requester stored through the widget pipeline is linked to the
@@ -2448,6 +2448,7 @@ index 000000000..816fb7bee
 +}))
 +vi.mock('../../conversation/conversation.webhooks', () => ({
 +  emitConversationCreated: vi.fn().mockResolvedValue(undefined),
++  recordVisitorEvents: vi.fn().mockResolvedValue(undefined),
 +  emitMessageCreated: vi.fn().mockResolvedValue(undefined),
 +  emitMessageNoteCreated: vi.fn().mockResolvedValue(undefined),
 +  emitMessageDeleted: vi.fn().mockResolvedValue(undefined),
@@ -2687,10 +2688,10 @@ index 000000000..816fb7bee
 +})
 diff --git a/apps/web/src/lib/server/domains/tickets/__tests__/native-ticket-core.concurrent.test.ts b/apps/web/src/lib/server/domains/tickets/__tests__/native-ticket-core.concurrent.test.ts
 new file mode 100644
-index 000000000..926d1a344
+index 000000000..c8d0d56e1
 --- /dev/null
 +++ b/apps/web/src/lib/server/domains/tickets/__tests__/native-ticket-core.concurrent.test.ts
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,223 @@
 +// @vitest-environment node
 +import {afterAll, describe, expect, it, vi} from 'vitest'
 +// oxlint-disable-next-line no-restricted-imports
@@ -2744,6 +2745,7 @@ index 000000000..926d1a344
 +// ride it); emitMessageCreated is the redirect pipeline's assertion point.
 +const convEmit = vi.hoisted(() => ({
 +  emitConversationCreated: vi.fn().mockResolvedValue(undefined),
++  recordVisitorEvents: vi.fn().mockResolvedValue(undefined),
 +  emitMessageCreated: vi.fn().mockResolvedValue(undefined),
 +  emitMessageNoteCreated: vi.fn().mockResolvedValue(undefined),
 +  emitMessageDeleted: vi.fn().mockResolvedValue(undefined),
@@ -2775,7 +2777,7 @@ index 000000000..926d1a344
 +// Fire-and-forget timeline is not the intake or opening-message write. Prevent
 +// it outliving the bounded request/cleanup; retain the actual subscription,
 +// pair, message redirect, DTO and all createTicketCore database queries.
-+vi.mock('../ticket-activity.service', () => ({recordTicketActivity: vi.fn()}))
++vi.mock('../ticket-activity.service', () => ({recordTicketActivity: vi.fn(), recordTicketActivityAwaited: vi.fn()}))
 +import {conversations, conversationMessages, principal, settings, tickets, ticketConversations,
 +  ticketStatuses, user, eq, and, isNull, sql} from '@/lib/server/db'
 +import {ANONYMOUS_ACTOR} from '@/lib/server/policy/types'

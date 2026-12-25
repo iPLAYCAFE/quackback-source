@@ -65,7 +65,7 @@
       "order": 5,
       "file": "patches/02d-native-host-widget-and-tickets.patch",
       "overlayId": "native-host-widget",
-      "sha256": "fed6d2c629e585ddac2cf6b5173080d99f22315d0091554697338c88c44f0462",
+      "sha256": "04f14b1a5975bf5e3b3752bdf5189b88877e7d568f00cbbf02580679a1ed564a",
       "summary": "Split from 02: native-host widget bridge v2, widget SDK postmessage/attachment contracts, and native ticket intake",
       "status": "public",
       "published": true
