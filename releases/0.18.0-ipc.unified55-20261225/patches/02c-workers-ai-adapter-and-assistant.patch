@@ -1,0 +1,2895 @@
+diff --git a/apps/web/src/lib/server/domains/ai/__tests__/classification-model-options.test.ts b/apps/web/src/lib/server/domains/ai/__tests__/classification-model-options.test.ts
+new file mode 100644
+index 000000000..406631f6e
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/ai/__tests__/classification-model-options.test.ts
+@@ -0,0 +1,31 @@
++import { describe, expect, it } from 'vitest'
++import { classificationModelOptions } from '../classification-model-options'
++
++describe('classificationModelOptions', () => {
++  it('keeps every non-Luna model option unchanged', () => {
++    const options = {
++      max_tokens: 100,
++      reasoning: { effort: 'high' },
++      provider: { require_parameters: true },
++    }
++    expect(classificationModelOptions('other-model', options)).toBe(options)
++  })
++
++  it('uses Luna Chat Completions fields and retains unrelated provider options', () => {
++    const result = classificationModelOptions('gpt-6-luna', {
++      max_tokens: 100,
++      reasoning: { effort: 'high' },
++      reasoning_effort: 'high',
++      response_format: { type: 'json_schema' },
++      provider: { require_parameters: true, data_collection: 'deny' },
++    })
++    expect(result).toEqual({
++      max_completion_tokens: 100,
++      reasoning_effort: 'none',
++      response_format: { type: 'json_schema' },
++      provider: { require_parameters: true, data_collection: 'deny' },
++    })
++    expect(result).not.toHaveProperty('max_tokens')
++    expect(result).not.toHaveProperty('reasoning')
++  })
++})
+diff --git a/apps/web/src/lib/server/domains/ai/__tests__/client-options.regression.node.ts b/apps/web/src/lib/server/domains/ai/__tests__/client-options.regression.node.ts
+new file mode 100644
+index 000000000..26116587b
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/ai/__tests__/client-options.regression.node.ts
+@@ -0,0 +1,62 @@
++import { test } from 'node:test'
++import assert from 'node:assert/strict'
++// @ts-expect-error Node strip-types execution requires explicit source extensions.
++import { getOpenAIClientOptions, parseOpenAIHeaders } from '../client-options.ts'
++
++test('accepts string/null headers and rejects malformed configuration without exposing values', () => {
++  assert.deepEqual(parseOpenAIHeaders(undefined), {})
++  assert.deepEqual(parseOpenAIHeaders('{"Authorization":null,"X-Gateway":"synthetic"}'), {
++    authorization: null,
++    'x-gateway': 'synthetic',
++  })
++  for (const value of [
++    'secret malformed',
++    'null',
++    '[]',
++    '{"x-secret":42}',
++    '{"x-secret":true}',
++    '{"x bad":"secret"}',
++    '{"x":"secret\\nvalue"}',
++    '{"X":"secret","x":null}',
++  ]) {
++    assert.throws(() => parseOpenAIHeaders(value), {
++      message:
++        'Invalid OPENAI_DEFAULT_HEADERS: expected unique HTTP header names with string or null values',
++    })
++  }
++})
++test('wire overrides remove SDK Authorization and arbitrary headers on both Request and URL inputs', async () => {
++  const original = globalThis.fetch
++  const seen: Request[] = []
++  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
++    seen.push(new Request(input, init))
++    return Response.json({})
++  }, { preconnect: original.preconnect })
++  try {
++    const options = getOpenAIClientOptions({
++      openaiApiKey: 'synthetic-key',
++      openaiBaseUrl: 'https://gateway.example/v1',
++      openaiDefaultHeaders:
++        '{"Authorization":null,"x-remove":null,"cf-aig-authorization":"Bearer synthetic-gateway"}',
++    })
++    for (const input of [
++      'https://gateway.example/v1/chat/completions',
++      new Request('https://gateway.example/v1/chat/completions'),
++    ]) {
++      await options.fetch(input, {
++        method: 'POST',
++        headers: { Authorization: 'Bearer synthetic-key', 'x-remove': 'old', 'x-keep': 'kept' },
++        body: '{}',
++      })
++    }
++    for (const request of seen) {
++      assert.equal(request.headers.has('authorization'), false)
++      assert.equal(request.headers.has('x-remove'), false)
++      assert.equal(request.headers.get('x-keep'), 'kept')
++      assert.equal(request.headers.get('cf-aig-authorization'), 'Bearer synthetic-gateway')
++    }
++    assert.equal(seen.length, 2)
++  } finally {
++    globalThis.fetch = original
++  }
++})
+diff --git a/apps/web/src/lib/server/domains/ai/__tests__/cloudflare-reasoning-wire.test.ts b/apps/web/src/lib/server/domains/ai/__tests__/cloudflare-reasoning-wire.test.ts
+new file mode 100644
+index 000000000..3506230a3
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/ai/__tests__/cloudflare-reasoning-wire.test.ts
+@@ -0,0 +1,340 @@
++// @vitest-environment node
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { z } from 'zod'
++import { maxIterations, toolDefinition } from '@tanstack/ai'
++
++const settings = vi.hoisted(() => ({
++  openaiApiKey: 'synthetic-local-wire-test-only',
++  openaiBaseUrl: 'https://gateway.ai.cloudflare.com/v1/test-account/test-gateway/workers-ai/v1',
++  aiReasoningEffort: 'low' as string | undefined,
++  aiRequireParameters: undefined as boolean | undefined,
++  openaiDefaultHeaders: '{"cf-aig-authorization":"Bearer synthetic-global-gateway"}',
++  aiCustomerAgentBaseUrl:
++    'https://api.cloudflare.com/client/v4/accounts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ai/v1',
++  aiCustomerAgentApiKey: 'synthetic-customer-workers-key',
++  aiCustomerAgentDefaultHeaders: '{"cf-aig-gateway-id":"customer"}',
++  aiCustomerAgentModel: 'synthetic-customer-model' as string | undefined,
++  aiCustomerAgentReasoningEffort: 'low',
++}))
++vi.mock('@/lib/server/config', () => ({ config: settings }))
++vi.mock('@/lib/server/logger', () => ({
++  logger: { child: () => ({ warn: vi.fn() }) },
++}))
++vi.mock('@/lib/server/domains/ai/usage-log', () => ({
++  withUsageLogging: async (_params: unknown, run: () => Promise<{ result: unknown }>) =>
++    (await run()).result,
++}))
++
++import { reasoningEffortProviderOptions } from '../config'
++import { resetStructuredFallbackMemory, structuredChat } from '../structured-chat'
++import { runSynthesis } from '../../assistant/synthesis-core'
++
++type WireBody = Record<string, unknown>
++
++function completion(stream: unknown) {
++  if (stream === true) {
++    const common = {
++      id: 'synthetic-completion',
++      object: 'chat.completion.chunk',
++      created: 1,
++      model: 'synthetic-model',
++    }
++    const chunks = [
++      {
++        ...common,
++        choices: [
++          { index: 0, delta: { role: 'assistant', content: '{"ok":true}' }, finish_reason: null },
++        ],
++      },
++      { ...common, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
++      {
++        ...common,
++        choices: [],
++        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
++      },
++    ]
++    return new Response(
++      chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join('') + 'data: [DONE]\n\n',
++      {
++        headers: { 'Content-Type': 'text/event-stream' },
++      }
++    )
++  }
++  return Response.json({
++    id: 'synthetic-completion',
++    object: 'chat.completion',
++    created: 1,
++    model: 'synthetic-model',
++    choices: [
++      { index: 0, finish_reason: 'stop', message: { role: 'assistant', content: '{"ok":true}' } },
++    ],
++    usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
++  })
++}
++
++function rejectFormat(message: string) {
++  return Response.json(
++    { error: { message, param: 'response_format', type: 'invalid_request_error' } },
++    { status: 400 }
++  )
++}
++
++async function runWire(rejections: string[]) {
++  const bodies: WireBody[] = []
++  vi.stubGlobal(
++    'fetch',
++    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
++      const request = new Request(input, init)
++      expect(new URL(request.url).origin).toBe('https://gateway.ai.cloudflare.com')
++      expect(request.method).toBe('POST')
++      bodies.push(JSON.parse(await request.text()))
++      expect(bodies.length).toBeLessThanOrEqual(rejections.length + 1)
++      return bodies.length <= rejections.length
++        ? rejectFormat(rejections[bodies.length - 1])
++        : completion(bodies.at(-1)?.stream)
++    })
++  )
++  const result = await structuredChat({
++    model: 'synthetic-model',
++    systemPrompts: ['Return the requested synthetic JSON.'],
++    messages: [{ role: 'user', content: 'Synthetic fixture.' }],
++    schema: z.object({ ok: z.boolean() }),
++    maxTokens: 128,
++  })
++  expect(result).toEqual({ ok: true })
++  return bodies
++}
++
++describe('Cloudflare explicit reasoning through the installed TanStack/OpenAI SDK', () => {
++  beforeEach(() => {
++    settings.openaiBaseUrl =
++      'https://gateway.ai.cloudflare.com/v1/test-account/test-gateway/workers-ai/v1'
++    settings.aiReasoningEffort = 'low'
++    settings.aiCustomerAgentModel = 'synthetic-customer-model'
++    resetStructuredFallbackMemory()
++  })
++  afterEach(() => {
++    vi.unstubAllGlobals()
++  })
++
++  it('serializes explicit low with the primary strict schema request', async () => {
++    const bodies = await runWire([])
++    expect(bodies).toHaveLength(1)
++    expect(bodies[0]).toMatchObject({ reasoning_effort: 'low', max_tokens: 128 })
++    expect(bodies[0].response_format).toMatchObject({ type: 'json_schema' })
++    expect(bodies[0]).not.toHaveProperty('reasoning')
++    expect(bodies[0]).not.toHaveProperty('provider')
++  })
++
++  it.each([false, true])(
++    'isolates customer credentials and low effort through the real SDK (tools=%s)',
++    async (tools) => {
++      // Synthetic transport captures the installed SDK serialization. This is
++      // deliberately not evidence of Workers AI model or schema acceptance.
++      settings.openaiBaseUrl = 'https://openrouter.ai/api/v1'
++      settings.aiReasoningEffort = 'high'
++      const bodies: WireBody[] = []
++      vi.stubGlobal(
++        'fetch',
++        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
++          const request = new Request(input, init)
++          expect(request.url).toBe(settings.aiCustomerAgentBaseUrl + '/chat/completions')
++          expect(request.redirect).toBe('error')
++          expect(request.headers.get('authorization')).toBe('Bearer synthetic-customer-workers-key')
++          expect(request.headers.get('cf-aig-gateway-id')).toBe('customer')
++          expect(request.headers.has('cf-aig-authorization')).toBe(false)
++          const body = JSON.parse(await request.text())
++          bodies.push(body)
++          expect(bodies.length).toBeLessThanOrEqual(tools ? 2 : 1)
++          return completion(body.stream)
++        })
++      )
++      const outcome = await runSynthesis({
++        customerAgentRoute: true,
++        model: 'synthetic-customer-model',
++        systemPrompts: ['Return synthetic JSON.'],
++        messages: [{ role: 'user', content: 'Synthetic fixture.' }],
++        outputSchema: z.object({ ok: z.boolean() }),
++        deltaField: 'ok',
++        salvageMode: 'strict',
++        salvage: () => null,
++        onFailure: 'throw',
++        retries: 0,
++        transportRetries: 0,
++        maxOutputTokens: 128,
++        ...(tools
++          ? {
++              tools: {
++                specs: [
++                  toolDefinition({
++                    name: 'synthetic_read',
++                    description: 'Unused synthetic read.',
++                    inputSchema: z.object({}),
++                  }).server(async () => {
++                    throw new Error('UNEXPECTED_TOOL_EXECUTION')
++                  }),
++                ],
++                context: {},
++                names: new Set(['synthetic_read']),
++                agentLoopStrategy: maxIterations(1),
++              },
++            }
++          : {}),
++        usageLogParams: {
++          pipelineStep: 'synthetic-customer-wire',
++          callType: 'chat_completion',
++          model: 'synthetic-customer-model',
++        },
++        deriveAnswerKind: () => 'answered',
++      })
++      expect(outcome).toMatchObject({ outcome: 'success', final: { ok: true } })
++      expect(bodies).toHaveLength(tools ? 2 : 1)
++      for (const body of bodies) {
++        expect(body).toMatchObject({
++          model: 'synthetic-customer-model',
++          reasoning_effort: 'low',
++          max_tokens: 128,
++        })
++        expect(body).not.toHaveProperty('reasoning')
++        expect(body).not.toHaveProperty('provider')
++      }
++    }
++  )
++
++  it('never dials the global client for an incomplete customer route', async () => {
++    settings.aiCustomerAgentModel = undefined
++    const fetchSpy = vi.fn(() => {
++      throw new Error('UNEXPECTED_NETWORK')
++    })
++    vi.stubGlobal('fetch', fetchSpy)
++    await expect(
++      runSynthesis({
++        customerAgentRoute: true,
++        model: 'global-model',
++        systemPrompts: [],
++        messages: [],
++        outputSchema: z.object({ ok: z.boolean() }),
++        deltaField: 'ok',
++        salvageMode: 'strict',
++        salvage: () => null,
++        onFailure: 'throw',
++        retries: 0,
++        transportRetries: 0,
++        usageLogParams: {
++          pipelineStep: 'synthetic-customer-off',
++          callType: 'chat_completion',
++          model: 'global-model',
++        },
++        deriveAnswerKind: () => 'answered',
++      })
++    ).rejects.toThrow('Customer agent is not configured')
++    expect(fetchSpy).not.toHaveBeenCalled()
++  })
++
++  it('retains low on the json_object fallback without adding requests', async () => {
++    const bodies = await runWire(['json_schema is not supported'])
++    expect(bodies).toHaveLength(2)
++    expect(bodies.map((body) => body.reasoning_effort)).toEqual(['low', 'low'])
++    expect(bodies[1].response_format).toMatchObject({ type: 'json_object' })
++  })
++
++  it('retains low on the prompt-only fallback without adding requests', async () => {
++    const bodies = await runWire([
++      'json_schema is not supported',
++      'response_format is not supported',
++    ])
++    expect(bodies).toHaveLength(3)
++    expect(bodies.map((body) => body.reasoning_effort)).toEqual(['low', 'low', 'low'])
++    expect(bodies[2]).not.toHaveProperty('response_format')
++  })
++
++  it('preserves the existing OpenRouter nested option and ignores unrelated endpoints', () => {
++    settings.openaiBaseUrl = 'https://openrouter.ai/api/v1'
++    expect(reasoningEffortProviderOptions()).toEqual({ reasoning: { effort: 'low' } })
++    settings.openaiBaseUrl = 'https://api.openai.com/v1'
++    expect(reasoningEffortProviderOptions()).toEqual({})
++    settings.openaiBaseUrl = 'https://gateway.ai.cloudflare.com.evil.invalid/v1'
++    expect(reasoningEffortProviderOptions()).toEqual({})
++  })
++
++  it('accepts direct Workers AI and fails before inference for misleading effort aliases', () => {
++    settings.openaiBaseUrl = 'https://api.cloudflare.com/client/v4/accounts/synthetic/ai/v1'
++    expect(reasoningEffortProviderOptions()).toEqual({ reasoning_effort: 'low' })
++    for (const effort of ['none', 'minimal', 'medium', 'xhigh', 'invalid']) {
++      settings.aiReasoningEffort = effort
++      expect(() => reasoningEffortProviderOptions()).toThrow(
++        'Cloudflare AI_REASONING_EFFORT must be low, high or max'
++      )
++    }
++    settings.aiReasoningEffort = undefined
++    expect(reasoningEffortProviderOptions()).toEqual({})
++  })
++
++  it.each([false, true])(
++    'serializes low on public assistant synthesis (tools=%s)',
++    async (tools) => {
++      const bodies: WireBody[] = []
++      vi.stubGlobal(
++        'fetch',
++        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
++          const request = new Request(input, init)
++          expect(new URL(request.url).origin).toBe('https://gateway.ai.cloudflare.com')
++          expect(request.method).toBe('POST')
++          const body = JSON.parse(await request.text())
++          bodies.push(body)
++          expect(bodies.length).toBeLessThanOrEqual(tools ? 2 : 1)
++          return completion(body.stream)
++        })
++      )
++      const result = await runSynthesis({
++        model: 'synthetic-model',
++        systemPrompts: ['Return the requested synthetic JSON.'],
++        messages: [{ role: 'user', content: 'Synthetic fixture.' }],
++        outputSchema: z.object({ ok: z.boolean() }),
++        deltaField: 'ok',
++        salvageMode: 'strict',
++        salvage: () => null,
++        onFailure: 'throw',
++        retries: 0,
++        transportRetries: 0,
++        maxOutputTokens: 128,
++        ...(tools
++          ? {
++              tools: {
++                specs: [
++                  toolDefinition({
++                    name: 'synthetic_read',
++                    description: 'Synthetic unused read.',
++                    inputSchema: z.object({}),
++                  }).server(async () => {
++                    throw new Error('UNEXPECTED_TOOL_EXECUTION')
++                  }),
++                ],
++                context: {},
++                names: new Set(['synthetic_read']),
++                agentLoopStrategy: maxIterations(1),
++              },
++            }
++          : {}),
++        usageLogParams: {
++          pipelineStep: 'synthetic-wire',
++          callType: 'chat_completion',
++          model: 'synthetic-model',
++        },
++        deriveAnswerKind: () => 'answered',
++      })
++      expect(result).toMatchObject({ outcome: 'success', final: { ok: true } })
++      expect(bodies).toHaveLength(tools ? 2 : 1)
++      for (const body of bodies) {
++        expect(body).toMatchObject({ reasoning_effort: 'low', max_tokens: 128 })
++        expect(body).not.toHaveProperty('reasoning')
++      }
++      expect(bodies[0].stream).toBe(true)
++      if (tools) {
++        expect(bodies[0].tools).toHaveLength(1)
++        expect(bodies[0]).not.toHaveProperty('response_format')
++        expect(bodies[1].response_format).toMatchObject({ type: 'json_schema' })
++      }
++    }
++  )
++})
+diff --git a/apps/web/src/lib/server/domains/ai/__tests__/customer-agent-route.regression.node.ts b/apps/web/src/lib/server/domains/ai/__tests__/customer-agent-route.regression.node.ts
+new file mode 100644
+index 000000000..e29ee7529
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/ai/__tests__/customer-agent-route.regression.node.ts
+@@ -0,0 +1,270 @@
++import { test } from 'node:test'
++import assert from 'node:assert/strict'
++// @ts-expect-error Node strip-types execution requires explicit source extensions.
++import * as routeModule from '../customer-agent-route.ts'
++
++const complete = {
++  aiCustomerAgentBaseUrl:
++    'https://gateway.ai.cloudflare.com/v1/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/customer/workers-ai/v1',
++  aiCustomerAgentApiKey: 'synthetic-workers-read-only',
++  aiCustomerAgentDefaultHeaders: '{"cf-aig-authorization":"Bearer synthetic-customer-gateway"}',
++  aiCustomerAgentModel: 'synthetic-customer-model',
++  aiCustomerAgentReasoningEffort: 'low',
++}
++
++test('customer route must exist independently of the global AI client', () => {
++  assert.equal(typeof routeModule.resolveCustomerAgentRoute, 'function')
++  const route = routeModule.resolveCustomerAgentRoute(complete)
++  assert.equal(route?.model, complete.aiCustomerAgentModel)
++  assert.equal(route?.openaiApiKey, complete.aiCustomerAgentApiKey)
++  assert.equal(route?.reasoningEffort, 'low')
++  for (const key of Object.keys(complete)) {
++    assert.equal(routeModule.resolveCustomerAgentRoute({ ...complete, [key]: undefined }), null)
++    assert.equal(routeModule.resolveCustomerAgentRoute({ ...complete, [key]: ' ' }), null)
++  }
++  assert.equal(routeModule.resolveCustomerAgentRoute({}), null)
++})
++
++test('invalid endpoint, headers, model or reasoning leaves the customer route off', () => {
++  for (const url of [
++    'https://api.openai.com/v1',
++    complete.aiCustomerAgentBaseUrl.replace('/workers-ai/v1', '/openai'),
++    complete.aiCustomerAgentBaseUrl.replace('cloudflare.com/', 'cloudflare.com.evil.invalid/'),
++    complete.aiCustomerAgentBaseUrl + '?secret=synthetic',
++    complete.aiCustomerAgentBaseUrl + '#fragment',
++  ])
++    assert.equal(
++      routeModule.resolveCustomerAgentRoute({ ...complete, aiCustomerAgentBaseUrl: url }),
++      null
++    )
++  for (const value of ['none', 'minimal', 'medium', 'xhigh'])
++    assert.equal(
++      routeModule.resolveCustomerAgentRoute({ ...complete, aiCustomerAgentReasoningEffort: value }),
++      null
++    )
++  for (const value of ['off', 'none', 'false'])
++    assert.equal(
++      routeModule.resolveCustomerAgentRoute({ ...complete, aiCustomerAgentModel: value }),
++      null
++    )
++  for (const value of [
++    'null',
++    '[]',
++    '{"Authorization":null}',
++    '{"authorization":"Bearer other"}',
++    '{"x-extra":"synthetic"}',
++  ])
++    assert.equal(
++      routeModule.resolveCustomerAgentRoute({ ...complete, aiCustomerAgentDefaultHeaders: value }),
++      null
++    )
++})
++
++test('direct Workers AI requires an explicit Gateway budget binding', () => {
++  const direct = {
++    ...complete,
++    aiCustomerAgentBaseUrl:
++      'https://api.cloudflare.com/client/v4/accounts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ai/v1',
++  }
++  assert.equal(routeModule.resolveCustomerAgentRoute(direct), null)
++  assert.equal(
++    routeModule.resolveCustomerAgentRoute({
++      ...direct,
++      aiCustomerAgentDefaultHeaders: '{"cf-aig-gateway-id":"customer"}',
++    })?.model,
++    complete.aiCustomerAgentModel
++  )
++  for (const value of [null, '', '../other', 42]) {
++    assert.equal(
++      routeModule.resolveCustomerAgentRoute({
++        ...direct,
++        aiCustomerAgentDefaultHeaders: JSON.stringify({ 'cf-aig-gateway-id': value }),
++      }),
++      null
++    )
++  }
++  assert.equal(
++    routeModule.resolveCustomerAgentRoute({
++      ...complete,
++      aiCustomerAgentDefaultHeaders: '{"cf-aig-gateway-id":"different-gateway"}',
++    }),
++    null
++  )
++})
++
++test('customer transport refuses another endpoint or model before forwarding and blocks redirects', async () => {
++  const route = routeModule.resolveCustomerAgentRoute(complete)!
++  const seen: Request[] = []
++  const transport = routeModule.customerAgentFetch(route, async (request: Request) => {
++    seen.push(request)
++    return Response.json({ synthetic: true })
++  })
++  const init = { method: 'POST', body: JSON.stringify({ model: complete.aiCustomerAgentModel }) }
++  for (const url of [
++    'https://api.openai.com/v1/chat/completions',
++    route.openaiBaseUrl + '/embeddings',
++  ])
++    await assert.rejects(() => transport(url, init), {
++      message: 'Customer agent transport refused',
++    })
++  await assert.rejects(
++    () =>
++      transport(route.openaiBaseUrl + '/chat/completions', {
++        ...init,
++        body: JSON.stringify({ model: 'global-model' }),
++      }),
++    { message: 'Customer agent transport refused' }
++  )
++  assert.equal(seen.length, 0)
++  await transport(route.openaiBaseUrl + '/chat/completions', init)
++  assert.equal(seen.length, 1)
++  assert.equal(seen[0].redirect, 'error')
++})
++
++test('same-origin /__ipc-ai/v1 proxy resolves with empty headers and enforces strict origin/header checks', async () => {
++  const sameOrigin = {
++    baseUrl: 'https://feedback.rerolla.store',
++    aiCustomerAgentBaseUrl: 'https://feedback.rerolla.store/__ipc-ai/v1',
++    aiCustomerAgentApiKey: 'synthetic-proxy-hmac',
++    aiCustomerAgentDefaultHeaders: '{}',
++    aiCustomerAgentModel: '@cf/deepseek-ai/deepseek-v4.1-flash-1017',
++    aiCustomerAgentReasoningEffort: 'low',
++  }
++  const route = routeModule.resolveCustomerAgentRoute(sameOrigin)
++  assert.equal(route?.openaiBaseUrl, 'https://feedback.rerolla.store/__ipc-ai/v1')
++  assert.equal(route?.openaiApiKey, sameOrigin.aiCustomerAgentApiKey)
++  assert.equal(route?.model, sameOrigin.aiCustomerAgentModel)
++  assert.equal(route?.reasoningEffort, 'low')
++
++  const trailingSlash = routeModule.resolveCustomerAgentRoute({
++    ...sameOrigin,
++    aiCustomerAgentBaseUrl: 'https://feedback.rerolla.store/__ipc-ai/v1/',
++  })
++  assert.equal(trailingSlash?.openaiBaseUrl, 'https://feedback.rerolla.store/__ipc-ai/v1')
++
++  for (const invalid of [
++    { ...sameOrigin, baseUrl: undefined },
++    { ...sameOrigin, baseUrl: 'https://other.example.com' },
++    { ...sameOrigin, baseUrl: 'http://feedback.rerolla.store' },
++    { ...sameOrigin, aiCustomerAgentBaseUrl: 'http://feedback.rerolla.store/__ipc-ai/v1' },
++    { ...sameOrigin, aiCustomerAgentBaseUrl: 'https://feedback.rerolla.store/__ipc-ai/v2' },
++    { ...sameOrigin, aiCustomerAgentBaseUrl: 'https://feedback.rerolla.store/__ipc-ai/v1/extra' },
++    { ...sameOrigin, aiCustomerAgentBaseUrl: 'https://feedback.rerolla.store/__ipc-ai/v1?x=1' },
++    { ...sameOrigin, aiCustomerAgentDefaultHeaders: '{"Authorization":"Bearer bad"}' },
++    { ...sameOrigin, aiCustomerAgentDefaultHeaders: '{"cf-aig-authorization":"Bearer x"}' },
++    { ...sameOrigin, aiCustomerAgentDefaultHeaders: '{"cf-aig-gateway-id":"gw"}' },
++    { ...sameOrigin, aiCustomerAgentDefaultHeaders: '{"x-custom":"nope"}' },
++  ]) {
++    assert.equal(routeModule.resolveCustomerAgentRoute(invalid), null)
++  }
++
++  const seen: Request[] = []
++  const transport = routeModule.customerAgentFetch(route!, async (request: Request) => {
++    seen.push(request)
++    return Response.json({ synthetic: true })
++  })
++  const init = { method: 'POST', body: JSON.stringify({ model: sameOrigin.aiCustomerAgentModel }) }
++  await assert.rejects(
++    () => transport('https://other.example.com/__ipc-ai/v1/chat/completions', init),
++    { message: 'Customer agent transport refused' }
++  )
++  await assert.rejects(
++    () =>
++      transport(route!.openaiBaseUrl + '/chat/completions', {
++        ...init,
++        body: JSON.stringify({ model: 'other-model' }),
++      }),
++    { message: 'Customer agent transport refused' }
++  )
++  assert.equal(seen.length, 0)
++  await transport(route!.openaiBaseUrl + '/chat/completions', init)
++  assert.equal(seen.length, 1)
++  assert.equal(seen[0].redirect, 'error')
++})
++
++test('AI_TRUSTED_PROXY_ORIGINS admits explicit https sidecar origins matching /__ipc-ai/v1 and rejects unsafe origins', async () => {
++  const sidecar = {
++    baseUrl: 'https://feedback.iplaycafe.app',
++    aiCustomerAgentBaseUrl: 'https://fb-sidecar.iplaycafe.dev/__ipc-ai/v1',
++    aiCustomerAgentApiKey: 'synthetic-sidecar-hmac',
++    aiCustomerAgentDefaultHeaders: '{}',
++    aiCustomerAgentModel: '@cf/deepseek-ai/deepseek-v4.1-flash-1017',
++    aiCustomerAgentReasoningEffort: 'low',
++    aiTrustedProxyOrigins:
++      'https://fb-sidecar.iplaycafe.dev, https://fb-pkn-sidecar.paikaan.app/',
++  }
++
++  const route = routeModule.resolveCustomerAgentRoute(sidecar)
++  assert.equal(route?.openaiBaseUrl, 'https://fb-sidecar.iplaycafe.dev/__ipc-ai/v1')
++  assert.equal(route?.openaiApiKey, sidecar.aiCustomerAgentApiKey)
++
++  const secondOrigin = routeModule.resolveCustomerAgentRoute({
++    ...sidecar,
++    baseUrl: undefined,
++    aiCustomerAgentBaseUrl: 'https://fb-pkn-sidecar.paikaan.app/__ipc-ai/v1/',
++  })
++  assert.equal(secondOrigin?.openaiBaseUrl, 'https://fb-pkn-sidecar.paikaan.app/__ipc-ai/v1')
++
++  for (const invalid of [
++    { ...sidecar, aiTrustedProxyOrigins: undefined },
++    { ...sidecar, aiTrustedProxyOrigins: '' },
++    { ...sidecar, aiTrustedProxyOrigins: 'https://other-sidecar.iplaycafe.dev' },
++    { ...sidecar, aiTrustedProxyOrigins: 'http://fb-sidecar.iplaycafe.dev' },
++    { ...sidecar, aiTrustedProxyOrigins: 'https://user:pass@fb-sidecar.iplaycafe.dev' },
++    { ...sidecar, aiTrustedProxyOrigins: 'https://fb-sidecar.iplaycafe.dev/subpath' },
++    {
++      ...sidecar,
++      aiTrustedProxyOrigins: 'https://127.0.0.1',
++      aiCustomerAgentBaseUrl: 'https://127.0.0.1/__ipc-ai/v1',
++    },
++    {
++      ...sidecar,
++      aiTrustedProxyOrigins: 'https://[::1]',
++      aiCustomerAgentBaseUrl: 'https://[::1]/__ipc-ai/v1',
++    },
++    {
++      ...sidecar,
++      baseUrl: 'https://127.0.0.1',
++      aiTrustedProxyOrigins: undefined,
++      aiCustomerAgentBaseUrl: 'https://127.0.0.1/__ipc-ai/v1',
++    },
++    {
++      ...sidecar,
++      aiCustomerAgentBaseUrl: 'https://user:pass@fb-sidecar.iplaycafe.dev/__ipc-ai/v1',
++    },
++    {
++      ...sidecar,
++      aiCustomerAgentBaseUrl: 'http://fb-sidecar.iplaycafe.dev/__ipc-ai/v1',
++    },
++    {
++      ...sidecar,
++      aiCustomerAgentBaseUrl: 'https://fb-sidecar.iplaycafe.dev/__ipc-ai/v2',
++    },
++    {
++      ...sidecar,
++      aiCustomerAgentDefaultHeaders: '{"Authorization":"Bearer bad"}',
++    },
++  ]) {
++    assert.equal(routeModule.resolveCustomerAgentRoute(invalid), null)
++  }
++
++  const seen: Request[] = []
++  const transport = routeModule.customerAgentFetch(route!, async (request: Request) => {
++    seen.push(request)
++    return Response.json({ synthetic: true })
++  })
++  await assert.rejects(
++    () =>
++      transport('https://evil.example/__ipc-ai/v1/chat/completions', {
++        method: 'POST',
++        body: JSON.stringify({ model: sidecar.aiCustomerAgentModel }),
++      }),
++    { message: 'Customer agent transport refused' }
++  )
++  await transport(route!.openaiBaseUrl + '/chat/completions', {
++    method: 'POST',
++    body: JSON.stringify({ model: sidecar.aiCustomerAgentModel }),
++  })
++  assert.equal(seen.length, 1)
++  assert.equal(seen[0].redirect, 'error')
++})
+diff --git a/apps/web/src/lib/server/domains/ai/__tests__/logging-wire.regression.node.mjs b/apps/web/src/lib/server/domains/ai/__tests__/logging-wire.regression.node.mjs
+new file mode 100644
+index 000000000..782922fa1
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/ai/__tests__/logging-wire.regression.node.mjs
+@@ -0,0 +1,139 @@
++// Fake provider only, with the application's exact installed SDK dependencies.
++// node logging-wire.regression.node.mjs EXACT_APP_DEPENDENCY_DIR
++import assert from 'node:assert/strict'
++import { readFileSync, readdirSync } from 'node:fs'
++import { resolve } from 'node:path'
++import { createRequire } from 'node:module'
++import { pathToFileURL } from 'node:url'
++import { getAIChatOptions, getOpenAIClientOptions, safeAIError } from '../client-options.ts'
++
++const deps = resolve(process.argv[2])
++for (const [name, version] of Object.entries({
++  openai: '7.15.0',
++  '@tanstack/ai': '0.54.0',
++  '@tanstack/ai-openai': '0.22.6',
++})) {
++  assert.equal(
++    JSON.parse(readFileSync(resolve(deps, 'node_modules', name, 'package.json'))).version,
++    version
++  )
++}
++const require = createRequire(resolve(deps, 'package.json'))
++const { default: OpenAI } = await import(pathToFileURL(require.resolve('openai')))
++const { chat } = await import(
++  pathToFileURL(resolve(deps, 'node_modules/@tanstack/ai/dist/esm/index.js'))
++)
++const { openaiCompatibleText } = await import(
++  pathToFileURL(resolve(deps, 'node_modules/@tanstack/ai-openai/dist/esm/compatible/index.js'))
++)
++const { z } = await import(pathToFileURL(require.resolve('zod')))
++
++function files(folder) {
++  return readdirSync(folder, { withFileTypes: true }).flatMap((entry) =>
++    entry.name === '__tests__'
++      ? []
++      : entry.isDirectory()
++        ? files(resolve(folder, entry.name))
++        : entry.name.endsWith('.ts')
++          ? [resolve(folder, entry.name)]
++          : []
++  )
++}
++let calls = 0
++for (const file of files(resolve(import.meta.dirname, '../..'))) {
++  const source = readFileSync(file, 'utf8')
++  const chatCalls = [...source.matchAll(/^\s*[^\n]*\bchat\(\{\n/gm)].length
++  if (!chatCalls) continue
++  assert.equal(
++    [...source.matchAll(/^\s*[^\n]*\bchat\(\{\n\s*\.\.\.getAIChatOptions\(\),/gm)].length,
++    chatCalls
++  )
++  calls += chatCalls
++}
++assert.equal(calls, 12)
++const CANARY = 'synthetic-provider-secret-canary'
++const options = getOpenAIClientOptions({
++  openaiApiKey: 'synthetic-unused-key',
++  openaiBaseUrl: 'https://gateway.example/v1',
++  openaiDefaultHeaders: '{"Authorization":null,"cf-aig-authorization":"Bearer synthetic-gateway"}',
++})
++const originalFetch = globalThis.fetch
++const originalLogLevel = process.env.OPENAI_LOG
++const methods = ['error', 'warn', 'info', 'debug', 'log', 'dir']
++const originalConsole = Object.fromEntries(methods.map((method) => [method, console[method]]))
++const logs = []
++let requests = 0
++process.env.OPENAI_LOG = 'debug'
++for (const method of methods) console[method] = (...args) => logs.push(args)
++globalThis.fetch = async (input, init) => {
++  const request = new Request(input, init)
++  assert.equal(request.headers.has('authorization'), false)
++  requests++
++  return Response.json(
++    { error: { message: CANARY, code: CANARY, type: 'authentication_error' } },
++    { status: 401, headers: { 'x-provider-private': CANARY } }
++  )
++}
++try {
++  const sdk = new OpenAI(options)
++  await assert.rejects(
++    sdk.chat.completions.create({ model: 'synthetic', messages: [] }),
++    (error) => {
++      assert.equal(
++        error.message.includes(CANARY),
++        true,
++        'Internal provider error remains available for classification'
++      )
++      assert.deepEqual(safeAIError(error), { httpStatus: 401 })
++      return true
++    }
++  )
++  await assert.rejects(sdk.embeddings.create({ model: 'synthetic', input: 'synthetic' }))
++  const adapter = openaiCompatibleText('synthetic', options)
++  for (const stream of [false, true]) {
++    try {
++      const response = chat({
++        ...getAIChatOptions(),
++        adapter,
++        messages: [{ role: 'user', content: 'synthetic' }],
++        stream,
++      })
++      if (stream) {
++        for await (const _chunk of response) {
++        }
++      } else await response
++    } catch (error) {
++      assert.equal(error.message.includes(CANARY), true)
++    }
++  }
++  await assert.rejects(
++    chat({
++      ...getAIChatOptions(),
++      adapter,
++      messages: [{ role: 'user', content: 'synthetic' }],
++      stream: false,
++      outputSchema: z.object({ ok: z.boolean() }),
++    })
++  )
++  assert.equal(requests, 5)
++  assert.equal(logs.length, 0)
++  const malformed = Object.defineProperty({}, 'status', {
++    get() {
++      throw new Error(CANARY)
++    },
++  })
++  assert.deepEqual(safeAIError(malformed), { httpStatus: null })
++  const cycle = { message: CANARY }
++  cycle.cause = cycle
++  assert.deepEqual(safeAIError(cycle), { httpStatus: null })
++  for (const status of [0, 99, 600, '401', NaN])
++    assert.deepEqual(safeAIError({ status, body: CANARY }), { httpStatus: null })
++  process.stdout.write(
++    'AI production logging: exact SDK/adapter errors,12 chat policies, closed status and canaries PASS; no remote fetch\n'
++  )
++} finally {
++  globalThis.fetch = originalFetch
++  for (const method of methods) console[method] = originalConsole[method]
++  if (originalLogLevel === undefined) delete process.env.OPENAI_LOG
++  else process.env.OPENAI_LOG = originalLogLevel
++}
+diff --git a/apps/web/src/lib/server/domains/ai/__tests__/no-train.regression.node.ts b/apps/web/src/lib/server/domains/ai/__tests__/no-train.regression.node.ts
+new file mode 100644
+index 000000000..5bc248782
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/ai/__tests__/no-train.regression.node.ts
+@@ -0,0 +1,45 @@
++import { test } from 'node:test'
++import assert from 'node:assert/strict'
++// @ts-expect-error Node strip-types execution requires explicit source extensions.
++import { noTrainRequest } from '../client-options.ts'
++
++for (const endpoint of ['chat/completions', 'embeddings', 'responses']) {
++  test(`forces deny while preserving routing for ${endpoint}`, async () => {
++    const req = await noTrainRequest(`https://openrouter.ai/api/v1/${endpoint}`, {
++      method: 'POST',
++      headers: { 'content-length': '1' },
++      body: JSON.stringify({
++        model: 'fake',
++        provider: { data_collection: 'allow', require_parameters: true, order: ['fake'] },
++      }),
++    })
++    assert.deepEqual((await req.json()).provider, {
++      data_collection: 'deny',
++      require_parameters: true,
++      order: ['fake'],
++    })
++    assert.equal(req.headers.has('content-length'), false)
++  })
++}
++test('handles Request bodies and adds deny to unconfigured routing', async () => {
++  const req = await noTrainRequest(
++    new Request('https://openrouter.ai/api/v1/chat/completions', { method: 'POST', body: '{}' })
++  )
++  assert.deepEqual((await req.json()).provider, { data_collection: 'deny' })
++})
++test('fails closed on unsupported bodies and provider shapes', async () => {
++  for (const body of ['bad', '[]', '{"provider":null}', '{"provider":"allow"}']) {
++    await assert.rejects(
++      noTrainRequest('https://openrouter.ai/api/v1/chat/completions', { method: 'POST', body })
++    )
++  }
++})
++test('does not change non-OpenRouter or lookalike hosts', async () => {
++  for (const host of ['api.openai.com', 'openrouter.ai.invalid']) {
++    const req = await noTrainRequest(`https://${host}/v1/chat/completions`, {
++      method: 'POST',
++      body: '{}',
++    })
++    assert.equal(await req.text(), '{}')
++  }
++})
+diff --git a/apps/web/src/lib/server/domains/ai/__tests__/retry.test.ts b/apps/web/src/lib/server/domains/ai/__tests__/retry.test.ts
+index 7b1b99261..b6c178fb6 100644
+--- a/apps/web/src/lib/server/domains/ai/__tests__/retry.test.ts
++++ b/apps/web/src/lib/server/domains/ai/__tests__/retry.test.ts
+@@ -1,9 +1,18 @@
++// @vitest-environment node
+ /**
+  * Tests for retry utility with exponential backoff.
+  */
+ 
+ import { describe, it, expect, vi, beforeEach } from 'vitest'
+ import { withRetry, isRetryableError } from '../retry'
++import OpenAI from 'openai'
++import { getOpenAIClientOptions } from '../client-options'
++
++const diagnostic = vi.hoisted(() => ({ warn: vi.fn() }))
++vi.mock('@/lib/server/logger', () => {
++  const log = { warn: diagnostic.warn, child: () => log }
++  return { logger: log }
++})
+ 
+ describe('retry', () => {
+   beforeEach(() => {
+@@ -11,6 +20,97 @@ describe('retry', () => {
+   })
+ 
+   describe('withRetry', () => {
++    it.each([429, 503])('closes diagnostics on the actual SDK %s retry path', async (status) => {
++      const canary = 'synthetic-provider-secret-canary'
++      const requests: Request[] = []
++      const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
++        requests.push(new Request(input, init))
++        return Response.json(
++          { error: { message: `${status} ${canary}`, code: canary } },
++          { status, headers: { 'x-private-provider': canary } }
++        )
++      })
++      const errors: unknown[] = []
++      const sdk = new OpenAI({
++        ...getOpenAIClientOptions({
++          openaiApiKey: 'synthetic-unused-key',
++          openaiBaseUrl: 'https://gateway.example/v1',
++          openaiDefaultHeaders:
++            '{"Authorization":null,"cf-aig-authorization":"Bearer synthetic-gateway"}',
++        }),
++        maxRetries: 0,
++      })
++      try {
++        let escaped: unknown
++        try {
++          await withRetry(
++            async () => {
++              try {
++                return await sdk.chat.completions.create({ model: 'synthetic', messages: [] })
++              } catch (error) {
++                errors.push(error)
++                throw error
++              }
++            },
++            { maxRetries: 1, baseDelayMs: 1, maxDelayMs: 1 }
++          )
++        } catch (error) {
++          escaped = error
++        }
++        expect(escaped).toBe(errors[1])
++        expect(escaped).toMatchObject({ status, retryCount: 1 })
++        expect(requests).toHaveLength(2)
++        expect(requests.every((request) => !request.headers.has('authorization'))).toBe(true)
++        expect(diagnostic.warn).toHaveBeenCalledExactlyOnceWith(
++          {
++            attempt: 1,
++            max_retries: 1,
++            delay_ms: 1,
++            ai_error: { httpStatus: status },
++          },
++          'retrying ai call'
++        )
++        expect(JSON.stringify(diagnostic.warn.mock.calls)).not.toContain(canary)
++      } finally {
++        fetch.mockRestore()
++      }
++    })
++
++    it.each([429, 503])(
++      'keeps %s retry errors internally and exports no credential/body canary',
++      async (status) => {
++        const canary = 'synthetic-provider-secret-canary'
++        const error = Object.assign(new Error(`${status} upstream ${canary}`), {
++          status,
++          headers: { authorization: `Bearer ${canary}` },
++          error: { message: canary, token: canary },
++          body: canary,
++        })
++        const fn = vi.fn().mockRejectedValue(error)
++
++        await expect(withRetry(fn, { maxRetries: 1, baseDelayMs: 1, maxDelayMs: 1 })).rejects.toBe(
++          error
++        )
++
++        expect(fn).toHaveBeenCalledTimes(2)
++        expect(error).toMatchObject({
++          retryCount: 1,
++          headers: { authorization: `Bearer ${canary}` },
++          body: canary,
++        })
++        expect(diagnostic.warn).toHaveBeenCalledExactlyOnceWith(
++          {
++            attempt: 1,
++            max_retries: 1,
++            delay_ms: 1,
++            ai_error: { httpStatus: status },
++          },
++          'retrying ai call'
++        )
++        expect(JSON.stringify(diagnostic.warn.mock.calls)).not.toContain(canary)
++      }
++    )
++
+     it('should return { result, retryCount: 0 } on first success', async () => {
+       const fn = vi.fn().mockResolvedValue('hello')
+ 
+diff --git a/apps/web/src/lib/server/domains/ai/__tests__/structured-chat.test.ts b/apps/web/src/lib/server/domains/ai/__tests__/structured-chat.test.ts
+index 9290ccdeb..0f4bceb39 100644
+--- a/apps/web/src/lib/server/domains/ai/__tests__/structured-chat.test.ts
++++ b/apps/web/src/lib/server/domains/ai/__tests__/structured-chat.test.ts
+@@ -9,9 +9,11 @@ import { z } from 'zod'
+ 
+ const hoisted = vi.hoisted(() => ({
+   chat: vi.fn(),
++  warn: vi.fn(),
+   cfg: {
+     openaiBaseUrl: 'https://llm.internal/v1' as string | null,
+     aiRequireParameters: undefined,
++    aiReasoningEffort: undefined as string | undefined,
+   },
+ }))
+ 
+@@ -31,10 +33,19 @@ vi.mock('@/lib/server/config', () => ({
+     get aiRequireParameters() {
+       return hoisted.cfg.aiRequireParameters
+     },
++    get aiReasoningEffort() {
++      return hoisted.cfg.aiReasoningEffort
++    },
+   },
+ }))
+ vi.mock('@/lib/server/logger', () => {
+-  const log = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {}, child: () => log }
++  const log = {
++    info: () => {},
++    warn: hoisted.warn,
++    error: () => {},
++    debug: () => {},
++    child: () => log,
++  }
+   return { logger: log }
+ })
+ 
+@@ -69,12 +80,32 @@ function rejection(message: string, param?: string) {
+ 
+ beforeEach(() => {
+   hoisted.chat.mockReset()
++  hoisted.warn.mockReset()
+   hoisted.cfg.openaiBaseUrl = 'https://llm.internal/v1'
+   hoisted.cfg.aiRequireParameters = undefined
++  hoisted.cfg.aiReasoningEffort = undefined
+   resetStructuredFallbackMemory()
+ })
+ 
+ describe('structuredChat', () => {
++  it('preserves schema fallback while logging no provider body or endpoint canary', async () => {
++    const canary = 'synthetic-provider-secret-canary'
++    hoisted.cfg.openaiBaseUrl = `https://llm.internal/v1?private=${canary}`
++    hoisted.chat
++      .mockRejectedValueOnce(rejection(`json_schema is unsupported ${canary}`))
++      .mockRejectedValueOnce(rejection(`json_object is unsupported ${canary}`, 'response_format'))
++      .mockResolvedValueOnce('{"sentiment":"positive","confidence":1}')
++
++    expect(await structuredChat(base)).toEqual({ sentiment: 'positive', confidence: 1 })
++    expect(hoisted.chat).toHaveBeenCalledTimes(3)
++    expect(hoisted.chat.mock.calls.every(([options]) => options.debug === false)).toBe(true)
++    expect(hoisted.warn.mock.calls.map(([fields]) => fields)).toEqual([
++      { model: 'm', fallback: 'json_object', ai_error: { httpStatus: 400 } },
++      { model: 'm', fallback: 'none', ai_error: { httpStatus: 400 } },
++    ])
++    expect(JSON.stringify(hoisted.warn.mock.calls)).not.toContain(canary)
++  })
++
+   it('sends json_schema through outputSchema first', async () => {
+     hoisted.chat.mockResolvedValueOnce({ sentiment: 'positive', confidence: 0.9 })
+     const out = await structuredChat(base)
+@@ -221,6 +252,33 @@ describe('structuredChat', () => {
+     })
+   })
+ 
++  it('uses Luna options on the schema, json_object, and prompt-only paths', async () => {
++    hoisted.cfg.openaiBaseUrl = 'https://openrouter.ai/api/v1'
++    hoisted.cfg.aiReasoningEffort = 'high'
++    hoisted.chat
++      .mockRejectedValueOnce(rejection('response_format json_schema not supported'))
++      .mockRejectedValueOnce(rejection('response_format json_object not supported'))
++      .mockResolvedValueOnce('{"sentiment":"positive","confidence":1}')
++
++    await expect(structuredChat({ ...base, model: 'gpt-6-luna' })).resolves.toEqual({
++      sentiment: 'positive',
++      confidence: 1,
++    })
++
++    const requests = hoisted.chat.mock.calls.map(([request]) => request)
++    expect(requests).toHaveLength(3)
++    for (const request of requests) {
++      expect(request.modelOptions).toHaveProperty('max_completion_tokens', 500)
++      expect(request.modelOptions).toHaveProperty('reasoning_effort', 'none')
++      expect(request.modelOptions).not.toHaveProperty('max_tokens')
++      expect(request.modelOptions).not.toHaveProperty('reasoning')
++      expect(request.modelOptions.provider).toEqual({ require_parameters: true })
++    }
++    expect(requests[0].modelOptions).not.toHaveProperty('response_format')
++    expect(requests[1].modelOptions.response_format).toEqual({ type: 'json_object' })
++    expect(requests[2].modelOptions).not.toHaveProperty('response_format')
++  })
++
+   it('passes middleware to both attempts', async () => {
+     const mw = [{ name: 'usage' }]
+     hoisted.chat
+diff --git a/apps/web/src/lib/server/domains/ai/__tests__/tracing-middleware.test.ts b/apps/web/src/lib/server/domains/ai/__tests__/tracing-middleware.test.ts
+index d94ae5fa6..9cc9f6fca 100644
+--- a/apps/web/src/lib/server/domains/ai/__tests__/tracing-middleware.test.ts
++++ b/apps/web/src/lib/server/domains/ai/__tests__/tracing-middleware.test.ts
+@@ -223,7 +223,7 @@ describe('createAssistantTracingMiddleware', () => {
+     }
+   })
+ 
+-  it('marks the root span errored and records the infra exception on onError', () => {
++  it('marks the root span errored without exporting the provider exception', () => {
+     const { tracer, spans } = makeTestTracer()
+     const mw = createAssistantTracingMiddleware(ATTRS, tracer)
+     const c = ctx()
+@@ -235,7 +235,9 @@ describe('createAssistantTracingMiddleware', () => {
+     const root = spans.find((s) => s.name === 'assistant.turn')!
+     expect(root.ended).toBe(true)
+     expect(root.status?.code).toBe(2) // SpanStatusCode.ERROR
+-    expect(root.exceptions).toContain(err)
++    expect(root.exceptions).toEqual([])
++    expect(root.attributes['quackback.assistant.http_status']).toBe(0)
++    expect(JSON.stringify(root)).not.toContain(err.message)
+   })
+ 
+   it('closes an open tool span if the turn ends before onAfterToolCall', () => {
+diff --git a/apps/web/src/lib/server/domains/ai/__tests__/usage-log.test.ts b/apps/web/src/lib/server/domains/ai/__tests__/usage-log.test.ts
+index e585e2cf8..8e118591d 100644
+--- a/apps/web/src/lib/server/domains/ai/__tests__/usage-log.test.ts
++++ b/apps/web/src/lib/server/domains/ai/__tests__/usage-log.test.ts
+@@ -127,7 +127,7 @@ describe('usage-log', () => {
+     it('should log error row and rethrow on failure', async () => {
+       const { withUsageLogging } = await import('../usage-log')
+ 
+-      const error = new Error('API failure') as Error & { retryCount?: number }
++      const error = new Error('synthetic-provider-secret-canary') as Error & { retryCount?: number }
+       error.retryCount = 3
+ 
+       await expect(
+@@ -141,13 +141,13 @@ describe('usage-log', () => {
+           () => Promise.reject(error),
+           () => ({ inputTokens: 0, totalTokens: 0 })
+         )
+-      ).rejects.toThrow('API failure')
++      ).rejects.toBe(error)
+ 
+       expect(mockValues).toHaveBeenCalledWith(
+         expect.objectContaining({
+           pipelineStep: 'sentiment',
+           status: 'error',
+-          error: 'API failure',
++          error: '{"httpStatus":null}',
+           retryCount: 3,
+           inputTokens: 0,
+           totalTokens: 0,
+diff --git a/apps/web/src/lib/server/domains/ai/__tests__/usage-middleware.test.ts b/apps/web/src/lib/server/domains/ai/__tests__/usage-middleware.test.ts
+index ec0c02f3c..e477fe442 100644
+--- a/apps/web/src/lib/server/domains/ai/__tests__/usage-middleware.test.ts
++++ b/apps/web/src/lib/server/domains/ai/__tests__/usage-middleware.test.ts
+@@ -55,15 +55,20 @@ describe('createUsageLoggingMiddleware', () => {
+     )
+   })
+ 
+-  it('logs an error row with the error message', async () => {
++  it('logs an error row with only closed status', async () => {
+     const mw = createUsageLoggingMiddleware({ pipelineStep: 'extraction', model: 'm' })
+     const c = ctx('req-err')
+     mw.onStart?.(c)
+-    mw.onError?.(c, { error: new Error('boom') } as ErrorInfo)
++    mw.onError?.(c, { error: new Error('synthetic-provider-secret-canary') } as ErrorInfo)
+     await flush()
+ 
+     expect(logAiUsage).toHaveBeenCalledWith(
+-      expect.objectContaining({ status: 'error', error: 'boom', inputTokens: 0, totalTokens: 0 })
++      expect.objectContaining({
++        status: 'error',
++        error: '{"httpStatus":null}',
++        inputTokens: 0,
++        totalTokens: 0,
++      })
+     )
+   })
+ 
+diff --git a/apps/web/src/lib/server/domains/ai/classification-model-options.ts b/apps/web/src/lib/server/domains/ai/classification-model-options.ts
+new file mode 100644
+index 000000000..6476a3262
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/ai/classification-model-options.ts
+@@ -0,0 +1,19 @@
++/**
++ * Preserve the existing classification option object for every model except
++ * the measured Chat Completions model that rejects `max_tokens`.
++ */
++export function classificationModelOptions(
++  model: string,
++  options: Record<string, unknown>
++): Record<string, unknown> {
++  if (model !== 'gpt-6-luna') return options
++
++  const providerOptions = { ...options }
++  delete providerOptions.max_tokens
++  delete providerOptions.reasoning
++  if (typeof options.max_tokens === 'number') {
++    providerOptions.max_completion_tokens = options.max_tokens
++  }
++  providerOptions.reasoning_effort = 'none'
++  return providerOptions
++}
+diff --git a/apps/web/src/lib/server/domains/ai/client-options.ts b/apps/web/src/lib/server/domains/ai/client-options.ts
+new file mode 100644
+index 000000000..eeb54c81b
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/ai/client-options.ts
+@@ -0,0 +1,106 @@
++/** Enforce routing at the wire boundary for every OpenRouter AI lane. */
++export async function noTrainRequest(
++  input: string | URL | Request,
++  init?: RequestInit
++): Promise<Request> {
++  const request = new Request(input, init)
++  const url = new URL(request.url)
++  if (url.hostname !== 'openrouter.ai' || request.method !== 'POST') return request
++  if (
++    !['/chat/completions', '/embeddings', '/responses'].some((path) => url.pathname.endsWith(path))
++  ) {
++    throw new Error('Unsupported OpenRouter AI endpoint')
++  }
++  const body: unknown = await request.clone().json()
++  if (!body || typeof body !== 'object' || Array.isArray(body))
++    throw new Error('Invalid AI request body')
++  const data = body as Record<string, unknown>
++  if (
++    data.provider !== undefined &&
++    (!data.provider || typeof data.provider !== 'object' || Array.isArray(data.provider))
++  ) {
++    throw new Error('Invalid AI provider routing')
++  }
++  data.provider = {
++    ...(data.provider as Record<string, unknown> | undefined),
++    data_collection: 'deny',
++  }
++  const headers = new Headers(request.headers)
++  headers.delete('content-length')
++  return new Request(request, { headers, body: JSON.stringify(data) })
++}
++
++export const noTrainFetch = async (
++  input: string | URL | Request,
++  init?: RequestInit
++): Promise<Response> => fetch(await noTrainRequest(input, init))
++
++type ClientConfig = {
++  openaiApiKey?: string
++  openaiBaseUrl?: string
++  openaiDefaultHeaders?: string
++}
++
++/** Server-only gateway options; errors never include configured header values. */
++export function parseOpenAIHeaders(value?: string): Record<string, string | null> {
++  if (!value) return {}
++  const message =
++    'Invalid OPENAI_DEFAULT_HEADERS: expected unique HTTP header names with string or null values'
++  try {
++    const parsed: unknown = JSON.parse(value)
++    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(message)
++    const headers: Record<string, string | null> = Object.create(null)
++    for (const [name, entry] of Object.entries(parsed)) {
++      const key = name.toLowerCase()
++      if (
++        !/^[!#$%&'*+\-.^_`|~0-9a-z]+$/.test(key) ||
++        Object.hasOwn(headers, key) ||
++        (entry !== null && typeof entry !== 'string')
++      )
++        throw new Error(message)
++      if (entry !== null) new Headers([[key, entry]])
++      headers[key] = entry
++    }
++    return { ...headers }
++  } catch {
++    throw new Error(message)
++  }
++}
++
++/** All OpenAI SDK and TanStack clients share the same transport policy. */
++export function getOpenAIClientOptions(config: ClientConfig) {
++  const defaultHeaders = parseOpenAIHeaders(config.openaiDefaultHeaders)
++  return {
++    logLevel: 'off' as const,
++    apiKey: config.openaiApiKey!,
++    baseURL: config.openaiBaseUrl!,
++    defaultHeaders,
++    fetch: async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
++      const request = await noTrainRequest(input, init)
++      const headers = new Headers(request.headers)
++      // Apply at the wire boundary as well: adapters may reconstruct SDK defaults.
++      for (const [name, value] of Object.entries(defaultHeaders)) {
++        if (value === null) headers.delete(name)
++        else headers.set(name, value)
++      }
++      return fetch(new Request(request, { headers }))
++    },
++  }
++}
++
++/** Disable library diagnostics that can render provider bodies before callers catch. */
++export function getAIChatOptions() {
++  return { debug: false as const }
++}
++
++/** Logging-only projection: preserve the original error for internal classification. */
++export function safeAIError(error: unknown): { httpStatus: number | null } {
++  try {
++    const status = Object.getOwnPropertyDescriptor(error, 'status')?.value
++    return {
++      httpStatus: Number.isInteger(status) && status >= 100 && status <= 599 ? status : null,
++    }
++  } catch {
++    return { httpStatus: null }
++  }
++}
+diff --git a/apps/web/src/lib/server/domains/ai/config.ts b/apps/web/src/lib/server/domains/ai/config.ts
+index fb0a1d553..339f0e430 100644
+--- a/apps/web/src/lib/server/domains/ai/config.ts
++++ b/apps/web/src/lib/server/domains/ai/config.ts
+@@ -1,3 +1,4 @@
++import { getOpenAIClientOptions } from '@/lib/server/domains/ai/client-options'
+ /**
+  * AI configuration and client management.
+  *
+@@ -45,10 +46,7 @@ export function isAiClientConfigured(
+ export function getOpenAI(): OpenAI | null {
+   if (!isAiClientConfigured(config.openaiApiKey, config.openaiBaseUrl)) return null
+   if (!openai) {
+-    openai = new OpenAI({
+-      apiKey: config.openaiApiKey,
+-      baseURL: config.openaiBaseUrl,
+-    })
++    openai = new OpenAI(getOpenAIClientOptions(config))
+   }
+   return openai
+ }
+@@ -149,14 +147,44 @@ export function reasoningExcludeProviderOptions(): { reasoning?: { exclude: true
+ }
+ 
+ const REASONING_EFFORTS = new Set(['low', 'high', 'max', 'medium', 'minimal'])
++const CLOUDFLARE_REASONING_EFFORTS = new Set(['low', 'high', 'max'])
++
++function isWorkersAiEndpoint(baseUrl: string | undefined): boolean {
++  if (!baseUrl) return false
++  try {
++    const url = new URL(baseUrl)
++    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash)
++      return false
++    return (
++      (url.origin === 'https://gateway.ai.cloudflare.com' &&
++        /^\/v1\/[^/]+\/[^/]+\/workers-ai\/v1\/?$/.test(url.pathname)) ||
++      (url.origin === 'https://api.cloudflare.com' &&
++        /^\/client\/v4\/accounts\/[^/]+\/ai\/v1\/?$/.test(url.pathname))
++    )
++  } catch {
++    return false
++  }
++}
+ 
+ /**
+- * OpenRouter `reasoning.effort` for models that cannot disable thinking.
+- * Unset leaves the provider default.
++ * Explicit provider reasoning effort. Workers AI uses the top-level
++ * `reasoning_effort`; OpenRouter retains its nested `reasoning.effort`.
++ * Unset leaves the provider default. Reject Workers AI aliases which GLM
++ * silently maps to max rather than the requested lower reasoning budget.
+  */
+-export function reasoningEffortProviderOptions(): { reasoning?: { effort: string } } {
++export function reasoningEffortProviderOptions(): {
++  reasoning?: { effort: string }
++  reasoning_effort?: string
++} {
+   const effort = config.aiReasoningEffort?.trim().toLowerCase()
+-  if (!effort || !REASONING_EFFORTS.has(effort) || !config.openaiBaseUrl?.includes('openrouter.ai'))
+-    return {}
+-  return { reasoning: { effort } }
++  if (!effort) return {}
++  if (isWorkersAiEndpoint(config.openaiBaseUrl)) {
++    if (!CLOUDFLARE_REASONING_EFFORTS.has(effort)) {
++      throw new Error('Cloudflare AI_REASONING_EFFORT must be low, high or max')
++    }
++    return { reasoning_effort: effort }
++  }
++  return REASONING_EFFORTS.has(effort) && config.openaiBaseUrl?.includes('openrouter.ai')
++    ? { reasoning: { effort } }
++    : {}
+ }
+diff --git a/apps/web/src/lib/server/domains/ai/customer-agent-route.ts b/apps/web/src/lib/server/domains/ai/customer-agent-route.ts
+new file mode 100644
+index 000000000..aeef34fcf
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/ai/customer-agent-route.ts
+@@ -0,0 +1,149 @@
++/** Customer support has no implicit provider, credential, model or global fallback. */
++export interface CustomerAgentConfig {
++  baseUrl?: string
++  aiCustomerAgentBaseUrl?: string
++  aiCustomerAgentApiKey?: string
++  aiCustomerAgentDefaultHeaders?: string
++  aiCustomerAgentModel?: string
++  aiCustomerAgentReasoningEffort?: string
++  aiTrustedProxyOrigins?: string
++}
++
++export interface CustomerAgentRoute {
++  openaiBaseUrl: string
++  openaiApiKey: string
++  openaiDefaultHeaders: string
++  model: string
++  reasoningEffort: 'low' | 'high' | 'max'
++}
++
++function isIpLiteralHostname(hostname: string): boolean {
++  const h = hostname.trim()
++  return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(h) || h.startsWith('[') || h.includes(':')
++}
++
++function isValidHttpsOriginUrl(url: URL): boolean {
++  return (
++    url.protocol === 'https:' &&
++    !url.username &&
++    !url.password &&
++    !url.search &&
++    !url.hash &&
++    !isIpLiteralHostname(url.hostname)
++  )
++}
++
++function parseTrustedProxyOrigins(raw?: string): Set<string> {
++  const origins = new Set<string>()
++  if (!raw) return origins
++  for (const part of raw.split(',')) {
++    const trimmed = part.trim()
++    if (!trimmed) continue
++    try {
++      const parsed = new URL(trimmed)
++      if (!isValidHttpsOriginUrl(parsed) || (parsed.pathname !== '/' && parsed.pathname !== '')) {
++        continue
++      }
++      origins.add(parsed.origin)
++    } catch {
++      continue
++    }
++  }
++  return origins
++}
++
++function isTrustedAiProxyUrl(url: URL, config: CustomerAgentConfig): boolean {
++  if (!/^\/__ipc-ai\/v1\/?$/.test(url.pathname) || !isValidHttpsOriginUrl(url)) return false
++
++  const trimmedBaseUrl = config.baseUrl?.trim()
++  if (trimmedBaseUrl) {
++    try {
++      const expected = new URL(trimmedBaseUrl)
++      if (isValidHttpsOriginUrl(expected) && url.origin === expected.origin) {
++        return true
++      }
++    } catch {
++      // Ignore malformed BASE_URL and check AI_TRUSTED_PROXY_ORIGINS below.
++    }
++  }
++
++  return parseTrustedProxyOrigins(config.aiTrustedProxyOrigins).has(url.origin)
++}
++
++export function resolveCustomerAgentRoute(config: CustomerAgentConfig): CustomerAgentRoute | null {
++  const baseURL = config.aiCustomerAgentBaseUrl?.trim()
++  const apiKey = config.aiCustomerAgentApiKey?.trim()
++  const rawHeaders = config.aiCustomerAgentDefaultHeaders?.trim()
++  const model = config.aiCustomerAgentModel?.trim()
++  const effort = config.aiCustomerAgentReasoningEffort?.trim().toLowerCase()
++  if (!baseURL || !apiKey || !rawHeaders || !model || !effort) return null
++  if (['off', 'none', 'false'].includes(model.toLowerCase())) return null
++  if (effort !== 'low' && effort !== 'high' && effort !== 'max') return null
++  try {
++    const url = new URL(baseURL)
++    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash)
++      return null
++    const isTrustedProxy = isTrustedAiProxyUrl(url, config)
++    if (!(
++      isTrustedProxy ||
++      (url.origin === 'https://gateway.ai.cloudflare.com' &&
++        /^\/v1\/[a-f0-9]{32}\/[A-Za-z0-9_-]+\/workers-ai\/v1\/?$/.test(url.pathname)) ||
++      (url.origin === 'https://api.cloudflare.com' &&
++        /^\/client\/v4\/accounts\/[a-f0-9]{32}\/ai\/v1\/?$/.test(url.pathname))
++    ))
++      return null
++    // Dedicated API key supplies Workers AI authorization. Never permit headers
++    // to replace/remove it or inherit global gateway credentials.
++    const headers: unknown = JSON.parse(rawHeaders)
++    if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return null
++    const seen = new Set<string>()
++    const allowedHeaders = isTrustedProxy
++      ? ['x-stainless-lang']
++      : ['cf-aig-authorization', 'cf-aig-gateway-id', 'x-stainless-lang']
++    let gatewayId: unknown
++    for (const [name, value] of Object.entries(headers)) {
++      const key = name.toLowerCase()
++      if (seen.has(key) || !allowedHeaders.includes(key))
++        return null
++      if (value !== null && typeof value !== 'string') return null
++      if (value !== null) new Headers([[key, value]])
++      if (key === 'cf-aig-gateway-id') gatewayId = value
++      seen.add(key)
++    }
++    if (!isTrustedProxy) {
++      if (url.origin === 'https://api.cloudflare.com') {
++        if (typeof gatewayId !== 'string' || !/^[A-Za-z0-9_-]+$/.test(gatewayId)) return null
++      } else if (gatewayId !== undefined && gatewayId !== url.pathname.split('/')[3]) return null
++    }
++    return {
++      openaiBaseUrl: baseURL.replace(/\/$/, ''),
++      openaiApiKey: apiKey,
++      openaiDefaultHeaders: rawHeaders,
++      model,
++      reasoningEffort: effort,
++    }
++  } catch {
++    return null
++  }
++}
++
++/** Only chat completions for the admitted customer model may carry this credential. */
++export function customerAgentFetch(
++  route: CustomerAgentRoute,
++  transport: (input: Request) => Promise<Response>
++) {
++  return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
++    const request = new Request(input, init)
++    if (request.method !== 'POST' || request.url !== route.openaiBaseUrl + '/chat/completions')
++      throw new Error('Customer agent transport refused')
++    let body: unknown
++    try {
++      body = await request.clone().json()
++    } catch {
++      throw new Error('Customer agent transport refused')
++    }
++    if (!body || typeof body !== 'object' || (body as { model?: unknown }).model !== route.model)
++      throw new Error('Customer agent transport refused')
++    return transport(new Request(request, { redirect: 'error' }))
++  }
++}
+diff --git a/apps/web/src/lib/server/domains/ai/retry.ts b/apps/web/src/lib/server/domains/ai/retry.ts
+index 3506c5a07..a6213cd02 100644
+--- a/apps/web/src/lib/server/domains/ai/retry.ts
++++ b/apps/web/src/lib/server/domains/ai/retry.ts
+@@ -6,6 +6,7 @@
+  */
+ 
+ import { logger } from '@/lib/server/logger'
++import { safeAIError } from '@/lib/server/domains/ai/client-options'
+ 
+ const log = logger.child({ component: 'ai-retry' })
+ 
+@@ -59,7 +60,7 @@ export async function withRetry<T>(
+           attempt: attempt + 1,
+           max_retries: maxRetries,
+           delay_ms: Math.round(delay),
+-          err: lastError,
++          ai_error: safeAIError(lastError),
+         },
+         'retrying ai call'
+       )
+diff --git a/apps/web/src/lib/server/domains/ai/structured-chat.ts b/apps/web/src/lib/server/domains/ai/structured-chat.ts
+index 9ab76c487..6510d37c8 100644
+--- a/apps/web/src/lib/server/domains/ai/structured-chat.ts
++++ b/apps/web/src/lib/server/domains/ai/structured-chat.ts
+@@ -1,3 +1,8 @@
++import {
++  getAIChatOptions,
++  getOpenAIClientOptions,
++  safeAIError,
++} from '@/lib/server/domains/ai/client-options'
+ /**
+  * Structured (schema-validated) chat requests.
+  *
+@@ -20,8 +25,13 @@ import { openaiCompatibleText } from '@tanstack/ai-openai/compatible'
+ import { z } from 'zod'
+ import { config } from '@/lib/server/config'
+ import { logger } from '@/lib/server/logger'
+-import { stripCodeFences, structuredOutputProviderOptions } from './config'
++import {
++  reasoningEffortProviderOptions,
++  stripCodeFences,
++  structuredOutputProviderOptions,
++} from './config'
+ import { outputBudgetOptions } from './output-budget'
++import { classificationModelOptions } from './classification-model-options'
+ import { oneShotThreadId } from './thread-id'
+ 
+ const log = logger.child({ component: 'ai-structured-chat' })
+@@ -99,7 +109,7 @@ export async function structuredChat<S extends z.ZodType>(
+   input: StructuredChatInput<S>
+ ): Promise<z.infer<S>> {
+   const baseURL = config.openaiBaseUrl!
+-  const adapter = openaiCompatibleText(input.model, { baseURL, apiKey: config.openaiApiKey! })
++  const adapter = openaiCompatibleText(input.model, getOpenAIClientOptions(config))
+   const common = {
+     adapter,
+     messages: input.messages,
+@@ -114,37 +124,41 @@ export async function structuredChat<S extends z.ZodType>(
+     try {
+       return (await chat({
+         threadId: oneShotThreadId(),
++        ...getAIChatOptions(),
+         ...common,
+         systemPrompts: input.systemPrompts,
+         outputSchema: input.schema,
+-        modelOptions: {
++        modelOptions: classificationModelOptions(input.model, {
+           ...outputBudgetOptions(input.maxTokens),
+           ...structuredOutputProviderOptions(),
+-        },
++          ...reasoningEffortProviderOptions(),
++        }),
+       } as never)) as z.infer<S>
+     } catch (err) {
+       if (!isResponseFormatRejection(err)) throw err
+       level = rejectsResponseFormatEntirely(err) ? 'none' : 'json_object'
+       fallbackLevels.set(key, level)
+       log.warn(
+-        { base_url: baseURL, model: input.model, fallback: level, err },
++        { model: input.model, fallback: level, ai_error: safeAIError(err) },
+         'provider rejected response_format json_schema; describing the schema in the prompt instead'
+       )
+     }
+   }
+ 
+-  // A plain `stream: false` chat() resolves to `{ text, chunks }` since 1.0.
++  // A plain `stream: false` chat() resolves to `{ text, chunks }` since @tanstack/ai 1.0.
+   const promptOnly = async (lvl: FallbackLevel): Promise<string> => {
+-    const { text } = await chat({
++    const { text } = (await chat({
+       threadId: oneShotThreadId(),
++      ...getAIChatOptions(),
+       ...common,
+       systemPrompts: [...input.systemPrompts, describeSchema(input.schema)],
+-      modelOptions: {
++      modelOptions: classificationModelOptions(input.model, {
+         ...outputBudgetOptions(input.maxTokens),
+         ...(lvl === 'json_object' ? { response_format: { type: 'json_object' } } : {}),
+         ...structuredOutputProviderOptions(),
+-      },
+-    })
++        ...reasoningEffortProviderOptions(),
++      }),
++    } as never)) as unknown as { text: string }
+     return text
+   }
+ 
+@@ -158,7 +172,7 @@ export async function structuredChat<S extends z.ZodType>(
+     level = 'none'
+     fallbackLevels.set(key, level)
+     log.warn(
+-      { base_url: baseURL, model: input.model, fallback: level, err },
++      { model: input.model, fallback: level, ai_error: safeAIError(err) },
+       'provider rejected response_format json_object; asking for JSON in the prompt alone'
+     )
+     text = await promptOnly(level)
+diff --git a/apps/web/src/lib/server/domains/ai/tracing-middleware.ts b/apps/web/src/lib/server/domains/ai/tracing-middleware.ts
+index af7ab8944..b6e9fc952 100644
+--- a/apps/web/src/lib/server/domains/ai/tracing-middleware.ts
++++ b/apps/web/src/lib/server/domains/ai/tracing-middleware.ts
+@@ -1,3 +1,4 @@
++import { safeAIError } from '@/lib/server/domains/ai/client-options'
+ /**
+  * OpenTelemetry tracing for the agentic assistant turn, hung off TanStack AI's
+  * `ChatMiddleware` lifecycle hooks. One span per `chat()` invocation (the turn),
+@@ -174,12 +175,14 @@ export function createAssistantTracingMiddleware(
+     onError(ctx: ChatMiddlewareContext, info: ErrorInfo) {
+       endTurn(ctx, (state) => {
+         state.root.setAttribute('quackback.assistant.tool_call_count', state.toolCallCount)
+-        // Record the infra error (message/stack only — an infra failure, not
+-        // customer text). Deliberately does not attach any run content.
+-        if (info.error instanceof Error) state.root.recordException(info.error)
++        // Provider errors may echo prompts or credentials. Export closed status only.
++        state.root.setAttribute(
++          'quackback.assistant.http_status',
++          safeAIError(info.error).httpStatus ?? 0
++        )
+         state.root.setStatus({
+           code: SpanStatusCode.ERROR,
+-          message: info.error instanceof Error ? info.error.message : 'assistant turn failed',
++          message: 'assistant turn failed',
+         })
+       })
+     },
+diff --git a/apps/web/src/lib/server/domains/ai/translate-call.ts b/apps/web/src/lib/server/domains/ai/translate-call.ts
+index b3f9bc91f..bb0730ce8 100644
+--- a/apps/web/src/lib/server/domains/ai/translate-call.ts
++++ b/apps/web/src/lib/server/domains/ai/translate-call.ts
+@@ -19,6 +19,7 @@ import { chat } from '@tanstack/ai'
+ import { openaiCompatibleText } from '@tanstack/ai-openai/compatible'
+ import type { z } from 'zod'
+ import { config } from '@/lib/server/config'
++import { getAIChatOptions, getOpenAIClientOptions } from './client-options'
+ import { isAiClientConfigured, structuredOutputProviderOptions } from './config'
+ import { createUsageLoggingMiddleware } from './usage-middleware'
+ import { getAiBudgetStatus } from './ai-budget'
+@@ -132,10 +133,8 @@ export async function callTranslationModel<T>(input: TranslateCallInput<T>): Pro
+   // is the T contract.
+   const result = await chat({
+     threadId: oneShotThreadId(),
+-    adapter: openaiCompatibleText(model, {
+-      baseURL: config.openaiBaseUrl!,
+-      apiKey: config.openaiApiKey!,
+-    }),
++    ...getAIChatOptions(),
++    adapter: openaiCompatibleText(model, getOpenAIClientOptions(config)),
+     systemPrompts: [input.system],
+     messages: [{ role: 'user', content: input.user }],
+     outputSchema: input.outputSchema,
+diff --git a/apps/web/src/lib/server/domains/ai/usage-log.ts b/apps/web/src/lib/server/domains/ai/usage-log.ts
+index ccde0fbfb..b25dab400 100644
+--- a/apps/web/src/lib/server/domains/ai/usage-log.ts
++++ b/apps/web/src/lib/server/domains/ai/usage-log.ts
+@@ -1,3 +1,4 @@
++import { safeAIError } from '@/lib/server/domains/ai/client-options'
+ /**
+  * AI usage logging — records token usage, timing, and retry counts
+  * for every AI API call.
+@@ -132,7 +133,7 @@ export async function withUsageLogging<T>(
+     return result
+   } catch (error) {
+     const durationMs = Date.now() - start
+-    const errorMessage = error instanceof Error ? error.message : String(error)
++    const errorMessage = JSON.stringify(safeAIError(error))
+ 
+     // Extract retryCount from withRetry's error context if available
+     const retryCount =
+diff --git a/apps/web/src/lib/server/domains/ai/usage-middleware.ts b/apps/web/src/lib/server/domains/ai/usage-middleware.ts
+index b6c03c03b..1d22ead3b 100644
+--- a/apps/web/src/lib/server/domains/ai/usage-middleware.ts
++++ b/apps/web/src/lib/server/domains/ai/usage-middleware.ts
+@@ -1,3 +1,4 @@
++import { safeAIError } from '@/lib/server/domains/ai/client-options'
+ /**
+  * ai_usage_log accounting hung off TanStack AI's `ChatMiddleware` lifecycle —
+  * the `chat()`-native counterpart of `withUsageLogging` for callers that have
+@@ -101,7 +102,7 @@ export function createUsageLoggingMiddleware(
+     onError(ctx: ChatMiddlewareContext, info: ErrorInfo) {
+       finalize(ctx, {
+         status: 'error',
+-        error: info.error instanceof Error ? info.error.message : String(info.error),
++        error: JSON.stringify(safeAIError(info.error)),
+       })
+     },
+ 
+diff --git a/apps/web/src/lib/server/domains/assistant/__tests__/assistant-liveness.test.ts b/apps/web/src/lib/server/domains/assistant/__tests__/assistant-liveness.test.ts
+index b580b4863..e1a44a64c 100644
+--- a/apps/web/src/lib/server/domains/assistant/__tests__/assistant-liveness.test.ts
++++ b/apps/web/src/lib/server/domains/assistant/__tests__/assistant-liveness.test.ts
+@@ -33,6 +33,14 @@ describe('assistantLiveness', () => {
+     expect(await assistantLiveness(responding)).toBe('live')
+   })
+ 
++  it('asks for the customer agent, which has its own route and no global fallback', async () => {
++    await assistantLiveness(responding)
++    expect(isAssistantConfigured).toHaveBeenCalledWith('customer_support')
++    // A global AI client alone must not make the customer agent live.
++    isAssistantConfigured.mockImplementation((role?: string) => role !== 'customer_support')
++    expect(await assistantLiveness(responding)).toBe('no_ai')
++  })
++
+   it('is not live without an AI client, whatever the deployment says', async () => {
+     isAssistantConfigured.mockReturnValue(false)
+     expect(await assistantLiveness(responding)).toBe('no_ai')
+diff --git a/apps/web/src/lib/server/domains/assistant/__tests__/assistant.runtime.test.ts b/apps/web/src/lib/server/domains/assistant/__tests__/assistant.runtime.test.ts
+index caf42eb3c..2651b65ab 100644
+--- a/apps/web/src/lib/server/domains/assistant/__tests__/assistant.runtime.test.ts
++++ b/apps/web/src/lib/server/domains/assistant/__tests__/assistant.runtime.test.ts
+@@ -7,6 +7,12 @@ import { makeKbArticle } from './kb-fixtures'
+ const mockConfig = vi.hoisted(() => ({
+   openaiApiKey: 'test-key' as string | undefined,
+   openaiBaseUrl: 'http://localhost:9999/v1' as string | undefined,
++  aiCustomerAgentBaseUrl:
++    'https://api.cloudflare.com/client/v4/accounts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ai/v1',
++  aiCustomerAgentApiKey: 'synthetic-customer-key',
++  aiCustomerAgentDefaultHeaders: '{"cf-aig-gateway-id":"customer"}',
++  aiCustomerAgentModel: 'test-model' as string | undefined,
++  aiCustomerAgentReasoningEffort: 'low',
+   aiChatModel: 'test-model' as string | undefined,
+   aiSummaryModel: undefined,
+   aiSentimentModel: undefined,
+@@ -353,6 +359,7 @@ beforeEach(() => {
+   mockConfig.openaiApiKey = 'test-key'
+   mockConfig.openaiBaseUrl = 'http://localhost:9999/v1'
+   mockConfig.aiChatModel = 'test-model'
++  mockConfig.aiCustomerAgentModel = 'test-model'
+   mockConfig.aiHelpCenterModel = undefined
+   mockConversationLookupLimit.mockResolvedValue([])
+   mockListMessages.mockResolvedValue({ messages: [], hasMore: false, nextCursor: null })
+@@ -630,6 +637,19 @@ describe('structural completion check', () => {
+ })
+ 
+ describe('isAssistantConfigured', () => {
++  it('customer support requires its dedicated route while Copilot retains the global route', () => {
++    expect(isAssistantConfigured('customer_support')).toBe(true)
++    mockConfig.aiCustomerAgentModel = undefined
++    expect(isAssistantConfigured('customer_support')).toBe(false)
++    expect(isAssistantConfigured('copilot_qa')).toBe(true)
++    expect(isAssistantConfigured('workspace_assistant')).toBe(true)
++  })
++  it('customer support does not depend on global chat credentials', () => {
++    mockConfig.openaiBaseUrl = undefined
++    mockConfig.aiChatModel = undefined
++    expect(isAssistantConfigured('customer_support')).toBe(true)
++    expect(isAssistantConfigured('copilot_qa')).toBe(false)
++  })
+   it('is true with a client and chat model', () => {
+     expect(isAssistantConfigured()).toBe(true)
+   })
+@@ -645,7 +665,7 @@ describe('isAssistantConfigured', () => {
+ 
+ describe('runAssistantTurn', () => {
+   it('throws when not configured', async () => {
+-    mockConfig.aiChatModel = undefined
++    mockConfig.aiCustomerAgentModel = undefined
+     await expect(
+       runAssistantTurn({ ...baseInput, messages: customerAsks('hi') })
+     ).rejects.toBeInstanceOf(AssistantNotConfiguredError)
+@@ -3263,7 +3283,7 @@ describe('streamAssistantTurn (AG-UI wire shape)', () => {
+   })
+ 
+   it('terminates with a coded RUN_ERROR (and no RUN_FINISHED) when the turn fails', async () => {
+-    mockConfig.aiChatModel = undefined
++    mockConfig.aiCustomerAgentModel = undefined
+ 
+     const chunks = await collect({
+       input: { ...baseInput, messages: customerAsks('hi') },
+diff --git a/apps/web/src/lib/server/domains/assistant/assistant-liveness.ts b/apps/web/src/lib/server/domains/assistant/assistant-liveness.ts
+index fec8f1b5e..587e5ee21 100644
+--- a/apps/web/src/lib/server/domains/assistant/assistant-liveness.ts
++++ b/apps/web/src/lib/server/domains/assistant/assistant-liveness.ts
+@@ -19,7 +19,8 @@ import { isAssistantConfigured } from '.'
+ 
+ export type AssistantLiveness =
+   | 'live'
+-  /** No AI provider or chat model is set up on this install. */
++  /** The customer agent has no usable AI route on this install (the fork gates on the
++   *  customer-agent route, not on the global AI client). */
+   | 'no_ai'
+   /** The agent is switched off for the widget. */
+   | 'off'
+@@ -68,7 +69,9 @@ export async function assistantLiveness(
+   messenger?: Pick<MessengerConfig, 'assistant'>,
+   opts: AssistantLivenessOptions = {}
+ ): Promise<AssistantLiveness> {
+-  if (!isAssistantConfigured()) return 'no_ai'
++  // Liveness decides whether the customer-facing agent answers, so it asks the customer
++  // role: that agent runs on its own route and never falls back to the global AI client.
++  if (!isAssistantConfigured('customer_support')) return 'no_ai'
+ 
+   let deployment = messenger?.assistant
+   if (!messenger) {
+diff --git a/apps/web/src/lib/server/domains/assistant/assistant.orchestrator.ts b/apps/web/src/lib/server/domains/assistant/assistant.orchestrator.ts
+index 27b4be52a..577c51652 100644
+--- a/apps/web/src/lib/server/domains/assistant/assistant.orchestrator.ts
++++ b/apps/web/src/lib/server/domains/assistant/assistant.orchestrator.ts
+@@ -1,3 +1,4 @@
++import { safeAIError } from '@/lib/server/domains/ai/client-options'
+ /**
+  * Quackback AI turn orchestration — the assistant side of the conversation<->assistant
+  * cycle. `runAssistantTurnForConversation` runs one out-of-band turn for a widget
+@@ -109,6 +110,18 @@ async function triggerLiveAttributeRecheck(conversationId: ConversationId): Prom
+   }
+ }
+ 
++/**
++ * The customer agent has no usable AI route: every visitor chat goes unanswered, so
++ * this is a warning with a reason, never a silent return (a missing symbol here once
++ * muted every answer for a day and logged only a generic turn failure).
++ */
++function warnNoCustomerAgentRoute(conversationId: ConversationId): void {
++  log.warn(
++    { conversationId, liveness: 'no_ai', reason: 'customer_agent_route_not_configured' },
++    'assistant turn skipped: the customer agent has no usable AI route'
++  )
++}
++
+ /**
+  * Run one out-of-band assistant turn for a widget conversation. Gated on
+  * {@link assistantLiveness} (AI client, deployment, plan, allowance); the silence rule
+@@ -135,7 +148,11 @@ export async function previewAssistantTurnForConversation(
+   conversationId: ConversationId,
+   opts?: { surface?: 'widget' | 'workflow_step' }
+ ): Promise<AssistantTurnEligibility> {
+-  if ((await assistantLiveness()) !== 'live') return 'declined'
++  const liveness = await assistantLiveness()
++  if (liveness !== 'live') {
++    if (liveness === 'no_ai') warnNoCustomerAgentRoute(conversationId)
++    return 'declined'
++  }
+ 
+   const [assistantPrincipalId, threadRows] = await Promise.all([
+     ensureAssistantPrincipalId(),
+@@ -165,6 +182,7 @@ export async function runAssistantTurnForConversation(
+   // conversation stays with the team.
+   const liveness = await assistantLiveness()
+   if (liveness !== 'live') {
++    if (liveness === 'no_ai') warnNoCustomerAgentRoute(conversationId)
+     if (liveness === 'not_on_plan' || liveness === 'budget_used_up') {
+       log.info({ conversationId, liveness }, 'assistant turn skipped')
+     }
+@@ -473,7 +491,10 @@ export async function runAssistantTurnForConversation(
+     if (err instanceof InternalSourcedReplyError) {
+       log.error({ conversationId }, 'internal-sourced reply blocked; escalating to a human')
+     } else {
+-      log.error({ err, conversationId }, 'assistant turn failed; escalating to a human')
++      log.error(
++        { ai_error: safeAIError(err), conversationId },
++        'assistant turn failed; escalating to a human'
++      )
+     }
+     await endActivityTrace()
+     try {
+diff --git a/apps/web/src/lib/server/domains/assistant/assistant.runtime.ts b/apps/web/src/lib/server/domains/assistant/assistant.runtime.ts
+index 8bd51033c..68ba78457 100644
+--- a/apps/web/src/lib/server/domains/assistant/assistant.runtime.ts
++++ b/apps/web/src/lib/server/domains/assistant/assistant.runtime.ts
+@@ -1,3 +1,4 @@
++import { safeAIError } from '@/lib/server/domains/ai/client-options'
+ import type { Actor } from '@/lib/server/policy/types'
+ /**
+  * Quackback AI runtime seam.
+@@ -23,6 +24,7 @@ import { config } from '@/lib/server/config'
+ import { db, conversations, principal, eq } from '@/lib/server/db'
+ import type { Executor } from '@/lib/server/domains/principals/principal.factory'
+ import { isAiClientConfigured, stripCodeFences } from '@/lib/server/domains/ai/config'
++import { resolveCustomerAgentRoute } from '@/lib/server/domains/ai/customer-agent-route'
+ import { getChatModel, isVisionCapableModel } from '@/lib/server/domains/ai/models'
+ import { createAssistantTracingMiddleware } from '@/lib/server/domains/ai/tracing-middleware'
+ import type { AiAnswerKind } from '@/lib/server/domains/ai/usage-log'
+@@ -356,7 +358,8 @@ export class AssistantNotConfiguredError extends Error {
+ }
+ 
+ /** Whether Quackback AI can run: AI client plus an effective chat model. */
+-export function isAssistantConfigured(): boolean {
++export function isAssistantConfigured(role?: AssistantRole): boolean {
++  if (role === 'customer_support') return resolveCustomerAgentRoute(config) !== null
+   return (
+     isAiClientConfigured(config.openaiApiKey, config.openaiBaseUrl) &&
+     getChatModel('assistant') !== null
+@@ -874,11 +877,14 @@ export async function runAssistantTurn(input: AssistantTurnInput): Promise<Assis
+     return { status: 'suppressed', reason: 'silence' }
+   }
+ 
+-  if (!isAssistantConfigured()) {
++  if (!isAssistantConfigured(role)) {
+     throw new AssistantNotConfiguredError()
+   }
+   // isAssistantConfigured() guarantees an effective chat model above.
+-  const model = getChatModel('assistant')!
++  const model =
++    role === 'customer_support'
++      ? resolveCustomerAgentRoute(config)!.model
++      : getChatModel('assistant')!
+ 
+   const audience = resolveContentAudience(surface)
+   if (audience !== rolePolicy.contentAudience) {
+@@ -1304,6 +1310,7 @@ ${runtimeConfig.config.agents.workspace.instructions}`)
+     let sendText = input.onTextDelta
+     const outcome = await runSynthesis<never, AssistantToolContext>({
+       model,
++      ...(role === 'customer_support' ? { customerAgentRoute: true as const } : {}),
+       systemPrompts,
+       messages: modelMessages,
+       outputSchema: assistantOutputSchema,
+@@ -1431,7 +1438,7 @@ ${runtimeConfig.config.agents.workspace.instructions}`)
+         ) {
+           systemPrompts.push(ASSISTANT_STRUCTURAL_REPAIR_PROMPT)
+         }
+-        log.warn({ err: error }, 'assistant turn attempt failed, retrying once')
++        log.warn({ ai_error: safeAIError(error) }, 'assistant turn attempt failed, retrying once')
+       },
+     })
+ 
+@@ -1610,7 +1617,7 @@ export function streamAssistantTurn(
+       queue.end()
+     })
+     .catch((error: unknown) => {
+-      log.warn({ err: error }, 'assistant wire turn failed')
++      log.warn({ ai_error: safeAIError(error) }, 'assistant wire turn failed')
+       pairing.closeOpen()
+       closeOpenStep()
+       const { code, message } = mapError(error)
+diff --git a/apps/web/src/lib/server/domains/assistant/assistant.toolspec.ts b/apps/web/src/lib/server/domains/assistant/assistant.toolspec.ts
+index 73351da89..393cfcb4a 100644
+--- a/apps/web/src/lib/server/domains/assistant/assistant.toolspec.ts
++++ b/apps/web/src/lib/server/domains/assistant/assistant.toolspec.ts
+@@ -1,3 +1,4 @@
++import { safeAIError } from '@/lib/server/domains/ai/client-options'
+ import { assistantGateEnvelopeSchema, withGateEnvelope } from './tool-output'
+ 
+ /**
+@@ -1087,7 +1088,10 @@ async function executeEndConversation(
+   try {
+     await classifyConversationAttributes(conversationId, { trigger: 'assistant_closed' })
+   } catch (err) {
+-    log.warn({ err, conversationId }, 'post-close attribute classification failed')
++    log.warn(
++      { ai_error: safeAIError(err), conversationId },
++      'post-close attribute classification failed'
++    )
+   }
+   return { closed: true }
+ }
+diff --git a/apps/web/src/lib/server/domains/assistant/conversation-summary.service.ts b/apps/web/src/lib/server/domains/assistant/conversation-summary.service.ts
+index 7b96449ee..48fecb875 100644
+--- a/apps/web/src/lib/server/domains/assistant/conversation-summary.service.ts
++++ b/apps/web/src/lib/server/domains/assistant/conversation-summary.service.ts
+@@ -1,3 +1,8 @@
++import {
++  getAIChatOptions,
++  getOpenAIClientOptions,
++  safeAIError,
++} from '@/lib/server/domains/ai/client-options'
+ /**
+  * Conversation summary service (Quackback AI P2-A.4: past-conversation grounding).
+  *
+@@ -143,10 +148,8 @@ export async function summarizeConversationOnClose(
+     // must meter against aiTokensPerMonth without inflating that report.
+     const object = await chat({
+       threadId: oneShotThreadId(),
+-      adapter: openaiCompatibleText(model, {
+-        baseURL: config.openaiBaseUrl!,
+-        apiKey: config.openaiApiKey!,
+-      }),
++      ...getAIChatOptions(),
++      adapter: openaiCompatibleText(model, getOpenAIClientOptions(config)),
+       systemPrompts: [SYSTEM_PROMPT],
+       messages: [{ role: 'user', content: transcript }],
+       outputSchema: ConversationSummarySchema,
+@@ -208,6 +211,9 @@ export async function summarizeConversationOnClose(
+     )
+     if (written) log.info({ conversation_id: conversationId }, 'conversation summary generated')
+   } catch (err) {
+-    log.error({ err, conversation_id: conversationId }, 'conversation summary generation failed')
++    log.error(
++      { ai_error: safeAIError(err), conversation_id: conversationId },
++      'conversation summary generation failed'
++    )
+   }
+ }
+diff --git a/apps/web/src/lib/server/domains/assistant/document-ingest.ts b/apps/web/src/lib/server/domains/assistant/document-ingest.ts
+index 369d6f340..41d08e706 100644
+--- a/apps/web/src/lib/server/domains/assistant/document-ingest.ts
++++ b/apps/web/src/lib/server/domains/assistant/document-ingest.ts
+@@ -45,6 +45,7 @@ import { isValidTypeId, type AssistantDocumentId } from '@quackback/ids'
+ import type { JobHandler } from '@/lib/server/jobs/definitions'
+ import { getS3Object } from '@/lib/server/storage/s3'
+ import { generateEmbedding } from '@/lib/server/domains/embeddings/embedding.service'
++import { safeAIError } from '@/lib/server/domains/ai/client-options'
+ import { getEmbeddingModel } from '@/lib/server/domains/ai/models'
+ import { readDocx } from '@/lib/server/content/docx-text'
+ import { logger } from '@/lib/server/logger'
+@@ -299,7 +300,7 @@ async function embedWholeDocument(id: AssistantDocumentId, title: string, conten
+       // version is not the guard; a replacement that took over has new text.
+       .where(and(eq(assistantDocuments.id, id), eq(assistantDocuments.content, content)))
+   } catch (err) {
+-    log.error({ err, assistant_document_id: id }, 'assistant document embedding failed')
++    log.error({ ai_error: safeAIError(err), assistant_document_id: id }, 'assistant document embedding failed')
+   }
+ }
+ 
+diff --git a/apps/web/src/lib/server/domains/assistant/retrieval-sources.ts b/apps/web/src/lib/server/domains/assistant/retrieval-sources.ts
+index 45564f728..e7277b628 100644
+--- a/apps/web/src/lib/server/domains/assistant/retrieval-sources.ts
++++ b/apps/web/src/lib/server/domains/assistant/retrieval-sources.ts
+@@ -1,4 +1,5 @@
+ import { rerankKnowledge } from './knowledge-rerank'
++import { safeAIError } from '@/lib/server/domains/ai/client-options'
+ import { can } from '@/lib/server/policy/authorize'
+ import { PERMISSIONS, type PermissionKey } from '@/lib/shared/permissions'
+ import type { Actor } from '@/lib/server/policy/types'
+@@ -431,7 +432,7 @@ export async function retrieveKnowledge(
+         })
+         .catch((error: unknown): RetrievedItem[] => {
+           log.warn(
+-            { err: error, sourceType: source.sourceType },
++            { ai_error: safeAIError(error), sourceType: source.sourceType },
+             'knowledge source retrieval failed; continuing without it'
+           )
+           return []
+diff --git a/apps/web/src/lib/server/domains/assistant/snippet.service.ts b/apps/web/src/lib/server/domains/assistant/snippet.service.ts
+index 69b0ee878..bed11c974 100644
+--- a/apps/web/src/lib/server/domains/assistant/snippet.service.ts
++++ b/apps/web/src/lib/server/domains/assistant/snippet.service.ts
+@@ -1,3 +1,4 @@
++import { safeAIError } from '@/lib/server/domains/ai/client-options'
+ /**
+  * Snippets — short, private facts an admin curates for Quackback AI to ground
+  * answers on, alongside the knowledge base and (when enabled) feedback
+@@ -112,7 +113,10 @@ async function embedSnippet(
+       .returning()
+     return row ?? null
+   } catch (error) {
+-    log.error({ err: error, snippet_id: id }, 'snippet embedding generation failed')
++    log.error(
++      { ai_error: safeAIError(error), snippet_id: id },
++      'snippet embedding generation failed'
++    )
+     return null
+   }
+ }
+diff --git a/apps/web/src/lib/server/domains/assistant/synthesis-core.ts b/apps/web/src/lib/server/domains/assistant/synthesis-core.ts
+index e43cf730f..33d053c56 100644
+--- a/apps/web/src/lib/server/domains/assistant/synthesis-core.ts
++++ b/apps/web/src/lib/server/domains/assistant/synthesis-core.ts
+@@ -1,3 +1,4 @@
++import { getAIChatOptions, getOpenAIClientOptions } from '@/lib/server/domains/ai/client-options'
+ /**
+  * Shared synthesis engine behind Quackback AI's tool-using turn (assistant.runtime.ts)
+  * and Ask AI's one-shot answer (synthesis.ts). Both are thin wrappers around
+@@ -30,6 +31,10 @@ import { openaiCompatibleText } from '@tanstack/ai-openai/compatible'
+ import { jsonrepair } from 'jsonrepair'
+ import type { z } from 'zod'
+ import { config } from '@/lib/server/config'
++import {
++  customerAgentFetch,
++  resolveCustomerAgentRoute,
++} from '@/lib/server/domains/ai/customer-agent-route'
+ import {
+   stripCodeFences,
+   structuredOutputProviderOptions,
+@@ -104,6 +109,8 @@ export type SynthesisActivity = { kind: 'thinking' } | { kind: 'tool'; tool: str
+ 
+ interface RunAttemptOptions<TContext> {
+   model: string
++  /** Customer support opts into its isolated route; other callers retain global transport. */
++  customerAgentRoute?: true
+   systemPrompts: string[]
+   messages: SynthesisMessage[]
+   outputSchema: z.ZodTypeAny
+@@ -241,10 +248,16 @@ async function streamOnce<TContext>(
+   opts: RunAttemptOptions<TContext>,
+   controller: AbortController
+ ): Promise<AttemptOutcome> {
+-  const adapter = openaiCompatibleText(opts.model, {
+-    baseURL: config.openaiBaseUrl!,
+-    apiKey: config.openaiApiKey!,
+-  })
++  const customerRoute = opts.customerAgentRoute ? resolveCustomerAgentRoute(config) : null
++  if (opts.customerAgentRoute && (!customerRoute || customerRoute.model !== opts.model))
++    throw new Error('Customer agent is not configured')
++  const clientOptions = getOpenAIClientOptions(customerRoute ?? config)
++  const adapter = openaiCompatibleText(
++    opts.model,
++    customerRoute
++      ? { ...clientOptions, fetch: customerAgentFetch(customerRoute, clientOptions.fetch) }
++      : clientOptions
++  )
+   // TOOLS AND response_format MUST NOT SHARE A REQUEST. The compatible
+   // adapter reports combined tools+schema support (the API accepts it), but
+   // under constrained decoding models stop CALLING tools: generation is
+@@ -268,7 +281,7 @@ async function streamOnce<TContext>(
+     // request (require_parameters), so a param many providers don't
+     // advertise silently shrinks the pool to none and the turn dies with no
+     // output.
+-    ...structuredOutputProviderOptions(),
++    ...(customerRoute ? {} : structuredOutputProviderOptions()),
+     // Tool-less only: Quackback AI's tool loop still needs reasoning_details on the
+     // wire. AI_REASONING_EXCLUDE is opt-in because require_parameters 404s
+     // models whose providers do not advertise `reasoning`.
+@@ -276,9 +289,13 @@ async function streamOnce<TContext>(
+     // strip reasoning_details. GLM-5.3-Flash cannot disable thinking and
+     // defaults to `max` (~30s Slack turns) unless AI_REASONING_EFFORT is set.
+     ...(() => {
+-      const effort = reasoningEffortProviderOptions().reasoning
++      if (customerRoute) return { reasoning_effort: customerRoute.reasoningEffort }
++      const { reasoning: effort, ...providerEffort } = reasoningEffortProviderOptions()
+       const exclude = opts.tools ? undefined : reasoningExcludeProviderOptions().reasoning
+-      return effort || exclude ? { reasoning: { ...effort, ...exclude } } : {}
++      return {
++        ...providerEffort,
++        ...(effort || exclude ? { reasoning: { ...effort, ...exclude } } : {}),
++      }
+     })(),
+   }
+ 
+@@ -286,6 +303,7 @@ async function streamOnce<TContext>(
+   const stream = tools
+     ? chat({
+         threadId: oneShotThreadId(),
++        ...getAIChatOptions(),
+         adapter,
+         messages: opts.messages,
+         systemPrompts: opts.systemPrompts,
+@@ -300,6 +318,7 @@ async function streamOnce<TContext>(
+       })
+     : chat({
+         threadId: oneShotThreadId(),
++        ...getAIChatOptions(),
+         adapter,
+         messages: opts.messages,
+         systemPrompts: opts.systemPrompts,
+diff --git a/apps/web/src/lib/server/domains/assistant/synthesis.ts b/apps/web/src/lib/server/domains/assistant/synthesis.ts
+index 401d6433e..9dd62bda7 100644
+--- a/apps/web/src/lib/server/domains/assistant/synthesis.ts
++++ b/apps/web/src/lib/server/domains/assistant/synthesis.ts
+@@ -1,3 +1,4 @@
++import { safeAIError } from '@/lib/server/domains/ai/client-options'
+ /**
+  * Ask AI synthesis seam.
+  *
+@@ -194,7 +195,7 @@ export async function synthesizeAnswer(params: SynthesizeAnswerParams): Promise<
+           : 'no_answer'
+     },
+     onRetry: (_attempt, error) => {
+-      log.warn({ err: error }, 'ask ai attempt failed, retrying once')
++      log.warn({ ai_error: safeAIError(error) }, 'ask ai attempt failed, retrying once')
+     },
+   })
+ 
+diff --git a/apps/web/src/lib/server/domains/assistant/ticket-field-suggestion.service.ts b/apps/web/src/lib/server/domains/assistant/ticket-field-suggestion.service.ts
+index 0f1779f05..576667699 100644
+--- a/apps/web/src/lib/server/domains/assistant/ticket-field-suggestion.service.ts
++++ b/apps/web/src/lib/server/domains/assistant/ticket-field-suggestion.service.ts
+@@ -1,3 +1,8 @@
++import {
++  getAIChatOptions,
++  getOpenAIClientOptions,
++  safeAIError,
++} from '@/lib/server/domains/ai/client-options'
+ /**
+  * Copilot auto-fill on conversion (convergence Phase 5,
+  * scratchpad/convergence-design.md): suggest values for a ticket type's
+@@ -242,10 +247,8 @@ export async function suggestTicketFieldValues(
+   try {
+     output = (await chat({
+       threadId: oneShotThreadId(),
+-      adapter: openaiCompatibleText(model, {
+-        baseURL: config.openaiBaseUrl!,
+-        apiKey: config.openaiApiKey!,
+-      }),
++      ...getAIChatOptions(),
++      adapter: openaiCompatibleText(model, getOpenAIClientOptions(config)),
+       systemPrompts: [SYSTEM_PROMPT],
+       messages: [
+         {
+@@ -276,7 +279,10 @@ export async function suggestTicketFieldValues(
+   } catch (err) {
+     // The strict-json_schema path is known-flaky on OpenRouter: an error,
+     // timeout, or unparseable response is "unavailable", NEVER partials.
+-    log.warn({ err, conversationId, ticketTypeId }, 'ticket field suggestion completion failed')
++    log.warn(
++      { ai_error: safeAIError(err), conversationId, ticketTypeId },
++      'ticket field suggestion completion failed'
++    )
+     return { unavailable: true }
+   }
+ 
+diff --git a/apps/web/src/lib/server/domains/assistant/ticket-summary.service.ts b/apps/web/src/lib/server/domains/assistant/ticket-summary.service.ts
+index 4f0f6e864..7d7427ef4 100644
+--- a/apps/web/src/lib/server/domains/assistant/ticket-summary.service.ts
++++ b/apps/web/src/lib/server/domains/assistant/ticket-summary.service.ts
+@@ -1,3 +1,8 @@
++import {
++  getAIChatOptions,
++  getOpenAIClientOptions,
++  safeAIError,
++} from '@/lib/server/domains/ai/client-options'
+ /**
+  * Ticket resolution-summary service (Quackback AI Phase 4: ticket grounding).
+  *
+@@ -129,10 +134,8 @@ export async function summarizeTicketOnClose(
+     // latter), matching how the conversation on-close path stays off that report.
+     const object = await chat({
+       threadId: oneShotThreadId(),
+-      adapter: openaiCompatibleText(model, {
+-        baseURL: config.openaiBaseUrl!,
+-        apiKey: config.openaiApiKey!,
+-      }),
++      ...getAIChatOptions(),
++      adapter: openaiCompatibleText(model, getOpenAIClientOptions(config)),
+       systemPrompts: [SYSTEM_PROMPT],
+       messages: [{ role: 'user', content: truncated }],
+       outputSchema: TicketSummarySchema,
+@@ -194,6 +197,9 @@ export async function summarizeTicketOnClose(
+     )
+     if (written) log.info({ ticket_id: ticketId }, 'ticket summary generated')
+   } catch (err) {
+-    log.error({ err, ticket_id: ticketId }, 'ticket summary generation failed')
++    log.error(
++      { ai_error: safeAIError(err), ticket_id: ticketId },
++      'ticket summary generation failed'
++    )
+   }
+ }
+diff --git a/apps/web/src/lib/server/domains/conversation-attributes/__tests__/ai-classification.service.test.ts b/apps/web/src/lib/server/domains/conversation-attributes/__tests__/ai-classification.service.test.ts
+index 5584cdd94..3d996ced2 100644
+--- a/apps/web/src/lib/server/domains/conversation-attributes/__tests__/ai-classification.service.test.ts
++++ b/apps/web/src/lib/server/domains/conversation-attributes/__tests__/ai-classification.service.test.ts
+@@ -466,4 +466,16 @@ describe('classifyConversationAttributes: happy path', () => {
+     const insertedValues = mockInsertValues.mock.calls[0][0]
+     expect(insertedValues.principalId).toBe('principal_quinn')
+   })
++
++  it('uses Luna completion options in the shared attribute-classification core', async () => {
++    mockGetChatModel.mockReturnValue('gpt-6-luna')
++    mockChat.mockResolvedValue({ results: [] })
++
++    await classifyConversationAttributes(conversationId, { trigger: 'handoff' })
++
++    expect(mockChat.mock.calls[0]?.[0].modelOptions).toEqual({
++      max_completion_tokens: 1500,
++      reasoning_effort: 'none',
++    })
++  })
+ })
+diff --git a/apps/web/src/lib/server/domains/conversation-attributes/__tests__/attribute-description-draft.service.test.ts b/apps/web/src/lib/server/domains/conversation-attributes/__tests__/attribute-description-draft.service.test.ts
+index 2e90b3758..742d24333 100644
+--- a/apps/web/src/lib/server/domains/conversation-attributes/__tests__/attribute-description-draft.service.test.ts
++++ b/apps/web/src/lib/server/domains/conversation-attributes/__tests__/attribute-description-draft.service.test.ts
+@@ -78,6 +78,16 @@ describe('draftAttributeDescriptions: gating', () => {
+ })
+ 
+ describe('draftAttributeDescriptions: happy path', () => {
++  it('uses Luna completion options for the classification-model draft call', async () => {
++    mockGetChatModel.mockReturnValue('gpt-6-luna')
++    mockChat.mockResolvedValue({ attributeDescription: 'desc', options: [{ label: 'Billing' }] })
++    await draftAttributeDescriptions({ label: 'Issue type', optionLabels: ['Billing'] })
++    expect(mockChat.mock.calls[0]?.[0].modelOptions).toEqual({
++      max_completion_tokens: 1500,
++      reasoning_effort: 'none',
++    })
++  })
++
+   it('returns an attribute description and one description per option, in the given order', async () => {
+     mockChat.mockResolvedValue({
+       attributeDescription: 'What kind of issue the customer has.',
+diff --git a/apps/web/src/lib/server/domains/conversation-attributes/ai-classification.service.ts b/apps/web/src/lib/server/domains/conversation-attributes/ai-classification.service.ts
+index 95a71f4b9..ca25c0aa7 100644
+--- a/apps/web/src/lib/server/domains/conversation-attributes/ai-classification.service.ts
++++ b/apps/web/src/lib/server/domains/conversation-attributes/ai-classification.service.ts
+@@ -1,3 +1,4 @@
++import { safeAIError } from '@/lib/server/domains/ai/client-options'
+ /**
+  * Deterministic AI attribute classification (AI-ATTRIBUTES-PARITY-SPEC.md
+  * Phase 1). Unlike Quackback AI's `set_attribute` tool (best-effort, only fires when
+@@ -269,7 +270,10 @@ export async function classifyConversationAttributes(
+ 
+     return outcomes
+   } catch (err) {
+-    log.error({ err, conversationId, trigger: opts.trigger }, 'attribute classification failed')
++    log.error(
++      { ai_error: safeAIError(err), conversationId, trigger: opts.trigger },
++      'attribute classification failed'
++    )
+     return []
+   }
+ }
+diff --git a/apps/web/src/lib/server/domains/conversation-attributes/attribute-description-draft.service.ts b/apps/web/src/lib/server/domains/conversation-attributes/attribute-description-draft.service.ts
+index a1133c44c..998e3a559 100644
+--- a/apps/web/src/lib/server/domains/conversation-attributes/attribute-description-draft.service.ts
++++ b/apps/web/src/lib/server/domains/conversation-attributes/attribute-description-draft.service.ts
+@@ -1,3 +1,4 @@
++import { getAIChatOptions, getOpenAIClientOptions } from '@/lib/server/domains/ai/client-options'
+ /**
+  * "Draft descriptions" authoring assist (AI-ATTRIBUTES-PARITY-SPEC.md Phase
+  * 3): one chat call that turns an attribute label + its option labels into
+@@ -22,6 +23,7 @@ import { chat } from '@tanstack/ai'
+ import { openaiCompatibleText } from '@tanstack/ai-openai/compatible'
+ import { z } from 'zod'
+ import { config } from '@/lib/server/config'
++import { classificationModelOptions } from '@/lib/server/domains/ai/classification-model-options'
+ import {
+   isAiClientConfigured,
+   structuredOutputProviderOptions,
+@@ -108,15 +110,16 @@ export async function draftAttributeDescriptions(
+ 
+   const object = await chat({
+     threadId: oneShotThreadId(),
+-    adapter: openaiCompatibleText(model, {
+-      baseURL: config.openaiBaseUrl!,
+-      apiKey: config.openaiApiKey!,
+-    }),
++    ...getAIChatOptions(),
++    adapter: openaiCompatibleText(model, getOpenAIClientOptions(config)),
+     systemPrompts: [DRAFT_SYSTEM_PROMPT],
+     messages: [{ role: 'user', content: userContent }],
+     outputSchema: DraftDescriptionsSchema,
+     stream: false,
+-    modelOptions: { ...outputBudgetOptions(1500), ...structuredOutputProviderOptions() },
++    modelOptions: classificationModelOptions(model, {
++      ...outputBudgetOptions(1500),
++      ...structuredOutputProviderOptions(),
++    }),
+     middleware: [
+       createUsageLoggingMiddleware({
+         pipelineStep: 'classification',
+diff --git a/apps/web/src/lib/server/domains/conversation-attributes/classification-core.ts b/apps/web/src/lib/server/domains/conversation-attributes/classification-core.ts
+index cb1c008e1..88bb27900 100644
+--- a/apps/web/src/lib/server/domains/conversation-attributes/classification-core.ts
++++ b/apps/web/src/lib/server/domains/conversation-attributes/classification-core.ts
+@@ -1,3 +1,4 @@
++import { getAIChatOptions, getOpenAIClientOptions } from '@/lib/server/domains/ai/client-options'
+ /**
+  * Shared classification core (AI-ATTRIBUTES-PARITY-SPEC.md Phase 3): the one
+  * structured-output model call + response parsing/validation used by BOTH the
+@@ -18,6 +19,7 @@ import { chat } from '@tanstack/ai'
+ import { openaiCompatibleText } from '@tanstack/ai-openai/compatible'
+ import { z } from 'zod'
+ import { config } from '@/lib/server/config'
++import { classificationModelOptions } from '@/lib/server/domains/ai/classification-model-options'
+ import { structuredOutputProviderOptions } from '@/lib/server/domains/ai/config'
+ import { outputBudgetOptions } from '@/lib/server/domains/ai/output-budget'
+ import { createUsageLoggingMiddleware } from '@/lib/server/domains/ai/usage-middleware'
+@@ -151,15 +153,16 @@ export async function runClassificationCall(
+ 
+   const object = await chat({
+     threadId: oneShotThreadId(),
+-    adapter: openaiCompatibleText(model, {
+-      baseURL: config.openaiBaseUrl!,
+-      apiKey: config.openaiApiKey!,
+-    }),
++    ...getAIChatOptions(),
++    adapter: openaiCompatibleText(model, getOpenAIClientOptions(config)),
+     systemPrompts: [CLASSIFICATION_SYSTEM_PROMPT],
+     messages: [{ role: 'user', content: userContent }],
+     outputSchema: ClassificationResponseSchema,
+     stream: false,
+-    modelOptions: { ...outputBudgetOptions(1500), ...structuredOutputProviderOptions() },
++    modelOptions: classificationModelOptions(model, {
++      ...outputBudgetOptions(1500),
++      ...structuredOutputProviderOptions(),
++    }),
+     middleware: [
+       createUsageLoggingMiddleware({
+         pipelineStep: 'classification',
+diff --git a/apps/web/src/lib/server/domains/conversation/__tests__/conversation-spam-filter.luna-wire.test.ts b/apps/web/src/lib/server/domains/conversation/__tests__/conversation-spam-filter.luna-wire.test.ts
+new file mode 100644
+index 000000000..e8f465b53
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/conversation/__tests__/conversation-spam-filter.luna-wire.test.ts
+@@ -0,0 +1,107 @@
++// @vitest-environment node
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++
++const fixture = vi.hoisted(() => ({
++  config: {
++    openaiApiKey: 'synthetic-classification-key',
++    openaiBaseUrl: 'https://openrouter.ai/api/v1',
++    openaiDefaultHeaders: '{"x-classification-test":"synthetic-classification-header"}',
++    aiRequireParameters: undefined as boolean | undefined,
++  },
++  model: 'gpt-6-luna',
++  log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
++}))
++
++vi.mock('@/lib/server/config', () => ({ config: fixture.config }))
++vi.mock('@/lib/server/domains/ai/models', () => ({
++  getChatModel: () => fixture.model,
++}))
++vi.mock('@/lib/server/domains/settings/tier-enforce', () => ({
++  enforceAiTokenBudget: async () => {},
++}))
++vi.mock('@/lib/server/domains/settings/settings.spam', () => ({
++  getSpamFilterConfig: async () => ({ trustedSenders: [], aiClassifier: true }),
++  isTrustedSender: () => false,
++}))
++vi.mock('@/lib/server/domains/ai/usage-middleware', () => ({
++  createUsageLoggingMiddleware: () => ({ name: 'synthetic-usage-middleware' }),
++}))
++vi.mock('@/lib/server/logger', () => ({
++  logger: { child: () => fixture.log },
++}))
++
++import { classifyInboundAsSpam } from '../conversation.spam-filter'
++
++const input = {
++  senderEmail: 'synthetic@example.test',
++  trustedSenderEmail: null,
++  subject: 'Synthetic classification request',
++  content: 'Synthetic request body for the installed SDK wire test.',
++}
++
++beforeEach(() => {
++  fixture.config.openaiApiKey = 'synthetic-classification-key'
++  fixture.config.openaiBaseUrl = 'https://openrouter.ai/api/v1'
++  fixture.config.openaiDefaultHeaders =
++    '{"x-classification-test":"synthetic-classification-header"}'
++  fixture.config.aiRequireParameters = undefined
++})
++
++describe('classification request options on the installed OpenAI-compatible SDK', () => {
++  afterEach(() => vi.restoreAllMocks())
++
++  it('uses Luna completion options while retaining schema, gateway headers, and no-train routing', async () => {
++    fixture.model = 'gpt-6-luna'
++    const originalFetch = globalThis.fetch
++    const observed: Array<{ request: Request; body: Record<string, unknown> }> = []
++    globalThis.fetch = Object.assign(
++      async (input: string | URL | Request, init?: RequestInit) => {
++        const request = new Request(input, init)
++        observed.push({ request, body: await request.clone().json() })
++        return Response.json({ error: { message: 'synthetic transport stop' } }, { status: 400 })
++      },
++      { preconnect: originalFetch.preconnect }
++    )
++    try {
++      await expect(classifyInboundAsSpam(input)).resolves.toBe(false)
++    } finally {
++      globalThis.fetch = originalFetch
++    }
++
++    expect(observed).toHaveLength(1)
++    const { request, body } = observed[0]!
++    expect(request.url).toBe('https://openrouter.ai/api/v1/chat/completions')
++    expect(request.headers.get('authorization')).toBe('Bearer synthetic-classification-key')
++    expect(request.headers.get('x-classification-test')).toBe('synthetic-classification-header')
++    expect(body).toHaveProperty('max_completion_tokens', 100)
++    expect(body).not.toHaveProperty('max_tokens')
++    expect(body).toHaveProperty('reasoning_effort', 'none')
++    expect(body.response_format).toMatchObject({ type: 'json_schema' })
++    expect(body.provider).toEqual({ require_parameters: true, data_collection: 'deny' })
++  })
++
++  it('leaves other classification models on their existing max_tokens wire shape', async () => {
++    fixture.model = 'synthetic-legacy-classifier'
++    const originalFetch = globalThis.fetch
++    const observed: Array<Record<string, unknown>> = []
++    globalThis.fetch = Object.assign(
++      async (input: string | URL | Request, init?: RequestInit) => {
++        const request = new Request(input, init)
++        observed.push(await request.clone().json())
++        return Response.json({ error: { message: 'synthetic transport stop' } }, { status: 400 })
++      },
++      { preconnect: originalFetch.preconnect }
++    )
++    try {
++      await expect(classifyInboundAsSpam(input)).resolves.toBe(false)
++    } finally {
++      globalThis.fetch = originalFetch
++    }
++
++    expect(observed).toHaveLength(1)
++    expect(observed[0]).toHaveProperty('max_tokens', 100)
++    expect(observed[0]).not.toHaveProperty('max_completion_tokens')
++    expect(observed[0]).not.toHaveProperty('reasoning_effort')
++    expect(observed[0]?.provider).toEqual({ require_parameters: true, data_collection: 'deny' })
++  })
++})
+diff --git a/apps/web/src/lib/server/domains/conversation/__tests__/conversation-spam-filter.test.ts b/apps/web/src/lib/server/domains/conversation/__tests__/conversation-spam-filter.test.ts
+index b08d73684..bf9f06024 100644
+--- a/apps/web/src/lib/server/domains/conversation/__tests__/conversation-spam-filter.test.ts
++++ b/apps/web/src/lib/server/domains/conversation/__tests__/conversation-spam-filter.test.ts
+@@ -106,6 +106,22 @@ describe('classifyInboundAsSpam', () => {
+     await expect(classifyInboundAsSpam(input)).resolves.toBe(false)
+   })
+ 
++  it('uses measured Luna request options only for the exact Luna model', async () => {
++    mockGetChatModel.mockReturnValue('gpt-6-luna')
++    await classifyInboundAsSpam(input)
++    expect(mockChat.mock.calls[0]?.[0].modelOptions).toEqual({
++      max_completion_tokens: 100,
++      reasoning_effort: 'none',
++    })
++    expect(mockChat.mock.calls[0]?.[0].modelOptions).not.toHaveProperty('max_tokens')
++  })
++
++  it('leaves non-Luna classification request options unchanged', async () => {
++    mockGetChatModel.mockReturnValue('other-classification-model')
++    await classifyInboundAsSpam(input)
++    expect(mockChat.mock.calls[0]?.[0].modelOptions).toEqual({ max_tokens: 100 })
++  })
++
+   it('bypasses classification entirely for a trusted sender', async () => {
+     mockGetSpamFilterConfig.mockResolvedValue({
+       trustedSenders: ['example.com'],
+diff --git a/apps/web/src/lib/server/domains/conversation/conversation-translation.service.ts b/apps/web/src/lib/server/domains/conversation/conversation-translation.service.ts
+index 5a5cc5842..561ed6e33 100644
+--- a/apps/web/src/lib/server/domains/conversation/conversation-translation.service.ts
++++ b/apps/web/src/lib/server/domains/conversation/conversation-translation.service.ts
+@@ -1,3 +1,4 @@
++import { safeAIError } from '@/lib/server/domains/ai/client-options'
+ /**
+  * Two-way inbox translation (P2-D.1).
+  *
+@@ -277,7 +278,10 @@ async function detectCustomerLanguage(conversation: Conversation): Promise<Conve
+     if (language !== UNDETERMINED_LANGUAGE) await publishDetectedLanguage(updated)
+     return updated
+   } catch (err) {
+-    log.error({ err, conversation_id: conversation.id }, 'customer language detection failed')
++    log.error(
++      { ai_error: safeAIError(err), conversation_id: conversation.id },
++      'customer language detection failed'
++    )
+     return conversation
+   }
+ }
+@@ -369,7 +373,10 @@ async function translateIncoming(
+     // response (as well as on a network/provider failure) where the old
+     // hand-parse code had a separate JSON.parse catch branch — both collapse
+     // to the same BLOCK-the-send outcome here.
+-    log.error({ err, message_id: message.id }, 'inbox translation: unparseable AI response')
++    log.error(
++      { ai_error: safeAIError(err), message_id: message.id },
++      'inbox translation: unparseable AI response'
++    )
+     await cacheSet(failedKey, true, CALL_FAILED_TTL_SECONDS)
+     throw new TranslationUnavailableError()
+   }
+@@ -427,7 +434,10 @@ export async function translateOutgoingContent(
+       InboxTranslationSchema
+     )
+   } catch (err) {
+-    log.error({ err }, 'inbox translation: unparseable AI response (outgoing)')
++    log.error(
++      { ai_error: safeAIError(err) },
++      'inbox translation: unparseable AI response (outgoing)'
++    )
+     throw new TranslationUnavailableError()
+   }
+   if (!result) throw new TranslationUnavailableError()
+diff --git a/apps/web/src/lib/server/domains/conversation/conversation.spam-filter.ts b/apps/web/src/lib/server/domains/conversation/conversation.spam-filter.ts
+index 8600f9a2e..0b46f3be5 100644
+--- a/apps/web/src/lib/server/domains/conversation/conversation.spam-filter.ts
++++ b/apps/web/src/lib/server/domains/conversation/conversation.spam-filter.ts
+@@ -1,3 +1,8 @@
++import {
++  getAIChatOptions,
++  getOpenAIClientOptions,
++  safeAIError,
++} from '@/lib/server/domains/ai/client-options'
+ /**
+  * Inbound spam classification for new conversations.
+  *
+@@ -28,6 +33,7 @@ import { openaiCompatibleText } from '@tanstack/ai-openai/compatible'
+ import { z } from 'zod'
+ import type { ConversationId } from '@quackback/ids'
+ import { config } from '@/lib/server/config'
++import { classificationModelOptions } from '@/lib/server/domains/ai/classification-model-options'
+ import {
+   isAiClientConfigured,
+   structuredOutputProviderOptions,
+@@ -147,10 +153,8 @@ export async function classifyInboundAsSpam(input: ClassifyInboundSpamInput): Pr
+   try {
+     verdict = await chat({
+       threadId: oneShotThreadId(),
+-      adapter: openaiCompatibleText(model, {
+-        baseURL: config.openaiBaseUrl!,
+-        apiKey: config.openaiApiKey!,
+-      }),
++      ...getAIChatOptions(),
++      adapter: openaiCompatibleText(model, getOpenAIClientOptions(config)),
+       systemPrompts: [SYSTEM_PROMPT],
+       messages: [
+         {
+@@ -164,7 +168,10 @@ export async function classifyInboundAsSpam(input: ClassifyInboundSpamInput): Pr
+       ],
+       outputSchema: VerdictSchema,
+       stream: false,
+-      modelOptions: { ...outputBudgetOptions(100), ...structuredOutputProviderOptions() },
++      modelOptions: classificationModelOptions(model, {
++        ...outputBudgetOptions(100),
++        ...structuredOutputProviderOptions(),
++      }),
+       middleware: [
+         createUsageLoggingMiddleware({
+           pipelineStep: 'spam_classification',
+@@ -174,7 +181,7 @@ export async function classifyInboundAsSpam(input: ClassifyInboundSpamInput): Pr
+       ],
+     })
+   } catch (err) {
+-    log.warn({ err }, 'spam classification completion failed')
++    log.warn({ ai_error: safeAIError(err) }, 'spam classification completion failed')
+     return false
+   }
+ 
+diff --git a/apps/web/src/lib/server/domains/embeddings/embedding.service.ts b/apps/web/src/lib/server/domains/embeddings/embedding.service.ts
+index 1688a1e64..37bd74647 100644
+--- a/apps/web/src/lib/server/domains/embeddings/embedding.service.ts
++++ b/apps/web/src/lib/server/domains/embeddings/embedding.service.ts
+@@ -1,3 +1,4 @@
++import { safeAIError } from '@/lib/server/domains/ai/client-options'
+ /**
+  * Embedding service for semantic similarity search.
+  *
+@@ -73,7 +74,11 @@ export async function generateEmbedding(
+       return null
+     }
+     log.error(
+-      { pipeline_step: logContext?.pipelineStep, post_id: logContext?.postId, err: error },
++      {
++        pipeline_step: logContext?.pipelineStep,
++        post_id: logContext?.postId,
++        ai_error: safeAIError(error),
++      },
+       'embedding generation failed'
+     )
+     return null
+@@ -130,9 +135,12 @@ export async function generatePostEmbedding(
+     .then(({ checkPostForMergeCandidates }) => checkPostForMergeCandidates(postId))
+     .catch((err) => {
+       if (err instanceof TierLimitError) {
+-        log.info({ post_id: postId, err }, 'merge check skipped: ai budget unavailable')
++        log.info(
++          { post_id: postId, ai_error: safeAIError(err) },
++          'merge check skipped: ai budget unavailable'
++        )
+       } else {
+-        log.error({ post_id: postId, err }, 'merge check failed')
++        log.error({ post_id: postId, ai_error: safeAIError(err) }, 'merge check failed')
+       }
+     })
+ 
+diff --git a/apps/web/src/lib/server/domains/help-center/help-center-auto-translate.service.ts b/apps/web/src/lib/server/domains/help-center/help-center-auto-translate.service.ts
+index 4d01321e6..079381c2c 100644
+--- a/apps/web/src/lib/server/domains/help-center/help-center-auto-translate.service.ts
++++ b/apps/web/src/lib/server/domains/help-center/help-center-auto-translate.service.ts
+@@ -1,3 +1,8 @@
++import {
++  getAIChatOptions,
++  getOpenAIClientOptions,
++  safeAIError,
++} from '@/lib/server/domains/ai/client-options'
+ /**
+  * AI translation of one article into one language. A missing language gets a
+  * new draft; an existing translation that is behind its article gets an
+@@ -288,10 +293,8 @@ export async function runArticleTranslation(
+   try {
+     parsed = await chat({
+       threadId: oneShotThreadId(),
+-      adapter: openaiCompatibleText(model, {
+-        baseURL: config.openaiBaseUrl!,
+-        apiKey: config.openaiApiKey!,
+-      }),
++      ...getAIChatOptions(),
++      adapter: openaiCompatibleText(model, getOpenAIClientOptions(config)),
+       systemPrompts: [system],
+       messages: [{ role: 'user', content: user }],
+       outputSchema: TranslationResultSchema,
+@@ -306,7 +309,10 @@ export async function runArticleTranslation(
+       ],
+     })
+   } catch (err) {
+-    log.error({ err, article_id: articleId, locale }, 'auto-translate: unparseable AI response')
++    log.error(
++      { ai_error: safeAIError(err), article_id: articleId, locale },
++      'auto-translate: unparseable AI response'
++    )
+     return failed()
+   }
+   if (!parsed.title || !parsed.content) {
+diff --git a/apps/web/src/lib/server/domains/merge-suggestions/merge-assessment.service.ts b/apps/web/src/lib/server/domains/merge-suggestions/merge-assessment.service.ts
+index 00cacb402..835e63721 100644
+--- a/apps/web/src/lib/server/domains/merge-suggestions/merge-assessment.service.ts
++++ b/apps/web/src/lib/server/domains/merge-suggestions/merge-assessment.service.ts
+@@ -1,3 +1,4 @@
++import { safeAIError } from '@/lib/server/domains/ai/client-options'
+ /**
+  * Merge assessment service — LLM verification of merge candidates.
+  *
+@@ -126,7 +127,7 @@ export async function assessMergeCandidates(
+     })
+   } catch (err) {
+     if (!isStructuredOutputError(err)) throw err
+-    log.error({ err }, 'failed to parse llm json')
++    log.error({ ai_error: safeAIError(err) }, 'failed to parse llm json')
+     return []
+   }
+ 
+diff --git a/apps/web/src/lib/server/domains/merge-suggestions/merge-check.service.ts b/apps/web/src/lib/server/domains/merge-suggestions/merge-check.service.ts
+index 6662a16a5..f7f3b8e20 100644
+--- a/apps/web/src/lib/server/domains/merge-suggestions/merge-check.service.ts
++++ b/apps/web/src/lib/server/domains/merge-suggestions/merge-check.service.ts
+@@ -1,3 +1,4 @@
++import { safeAIError } from '@/lib/server/domains/ai/client-options'
+ /**
+  * Merge check orchestrator — per-post checking and periodic sweep.
+  *
+@@ -199,7 +200,7 @@ async function _doSweep(): Promise<void> {
+           break
+         }
+         totalFailed++
+-        log.error({ err, post_id: id }, 'failed to check post')
++        log.error({ ai_error: safeAIError(err), post_id: id }, 'failed to check post')
+       }
+     }
+     if (stoppedByBudget) break
+diff --git a/apps/web/src/lib/server/domains/posts/post.autotag.ts b/apps/web/src/lib/server/domains/posts/post.autotag.ts
+index 389168f51..e5ad172ff 100644
+--- a/apps/web/src/lib/server/domains/posts/post.autotag.ts
++++ b/apps/web/src/lib/server/domains/posts/post.autotag.ts
+@@ -1,3 +1,4 @@
++import { safeAIError } from '@/lib/server/domains/ai/client-options'
+ /**
+  * AI auto-tagging of new posts.
+  *
+@@ -136,7 +137,7 @@ async function evaluatePostAgainstTags(
+       ],
+     })
+   } catch (err) {
+-    log.warn({ err, post_id: postId }, 'auto-tag completion failed')
++    log.warn({ ai_error: safeAIError(err), post_id: postId }, 'auto-tag completion failed')
+     return []
+   }
+ 
+diff --git a/apps/web/src/lib/server/domains/sentiment/sentiment.service.ts b/apps/web/src/lib/server/domains/sentiment/sentiment.service.ts
+index 21ed6421b..fa11dafa0 100644
+--- a/apps/web/src/lib/server/domains/sentiment/sentiment.service.ts
++++ b/apps/web/src/lib/server/domains/sentiment/sentiment.service.ts
+@@ -1,3 +1,4 @@
++import { safeAIError } from '@/lib/server/domains/ai/client-options'
+ /**
+  * Sentiment analysis service.
+  *
+@@ -119,7 +120,7 @@ export async function analyzeSentiment(
+     // schema-invalid one (chat() throws on either with outputSchema set) —
+     // both collapse to the same best-effort null the old parse-and-validate
+     // branch returned.
+-    log.error({ err: error }, 'sentiment generation failed')
++    log.error({ ai_error: safeAIError(error) }, 'sentiment generation failed')
+     return null
+   }
+ }
+diff --git a/apps/web/src/lib/server/domains/summary/summary.service.ts b/apps/web/src/lib/server/domains/summary/summary.service.ts
+index c38f2f8f4..5442b7017 100644
+--- a/apps/web/src/lib/server/domains/summary/summary.service.ts
++++ b/apps/web/src/lib/server/domains/summary/summary.service.ts
+@@ -1,3 +1,4 @@
++import { safeAIError } from '@/lib/server/domains/ai/client-options'
+ /**
+  * Post summary service.
+  *
+@@ -214,7 +215,7 @@ export async function generateAndSavePostSummary(postId: PostId): Promise<void>
+     })
+   } catch (err) {
+     if (!isStructuredOutputError(err)) throw err
+-    log.error({ post_id: postId, err }, 'failed to parse summary json')
++    log.error({ post_id: postId, ai_error: safeAIError(err) }, 'failed to parse summary json')
+     return
+   }
+ 
+@@ -333,7 +334,7 @@ async function _doSweep(): Promise<void> {
+           break
+         }
+         totalFailed++
+-        log.error({ post_id: id, err }, 'failed to refresh post summary')
++        log.error({ post_id: id, ai_error: safeAIError(err) }, 'failed to refresh post summary')
+       }
+     }
+     if (stoppedByBudget) break

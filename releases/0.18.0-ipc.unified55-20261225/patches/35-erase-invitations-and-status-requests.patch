@@ -1,0 +1,412 @@
+diff --git a/apps/web/src/lib/server/auth/magic-link-mint.ts b/apps/web/src/lib/server/auth/magic-link-mint.ts
+index d999ba59c56ad806dfa4bdc12ba3c855301a5268..ea15a997f88610a53fa05cfd797ab9a67898da32 100644
+--- a/apps/web/src/lib/server/auth/magic-link-mint.ts
++++ b/apps/web/src/lib/server/auth/magic-link-mint.ts
+@@ -1,6 +1,8 @@
+ import { generateRandomString } from 'better-auth/crypto'
+-import { db, verification, inArray } from '@/lib/server/db'
+ import { getAuth } from './index'
++import { magicLinkIdentifier } from './magic-link-revoke'
++
++export { magicLinkIdentifier, revokeMagicLinkToken, revokeMagicLinkTokens } from './magic-link-revoke'
+ 
+ interface MintOptions {
+   email: string
+@@ -55,27 +57,6 @@ export function isRecoveryToken(token: unknown): boolean {
+ 
+ const DEFAULT_EXPIRES_IN_SECONDS = 10 * 60
+ 
+-/**
+- * Better-Auth 1.7.7+ keys each magic-link row as `magic-link:<token>` and parses
+- * its value with a strict `{ type: 'magic-link', email, name? }` schema. Rows
+- * written with the bare token or the older value shape fail verification.
+- */
+-const MAGIC_LINK_IDENTIFIER_PREFIX = 'magic-link:'
+-
+-/** The verification-row identifier for a bare magic-link token. */
+-export function magicLinkIdentifier(token: string): string {
+-  return `${MAGIC_LINK_IDENTIFIER_PREFIX}${token}`
+-}
+-
+-/**
+- * Every identifier a token may have been stored under: the prefixed one, and
+- * the bare token for links minted before the prefix. Those legacy rows no longer
+- * verify, but they still need deleting when the link is revoked.
+- */
+-function revocableIdentifiers(token: string): string[] {
+-  return [magicLinkIdentifier(token), token]
+-}
+-
+ /** Build the `/verify-magic-link?token=…` URL. */
+ export function buildVerifyMagicLinkUrl(opts: {
+   origin: string
+@@ -139,26 +120,3 @@ export async function mintMagicLinkUrl(
+   // redeemed — or, worse, somewhere it can.
+   return { url, token, sealedAddress: opts.email }
+ }
+-
+-/**
+- * Delete the verification row backing a previously-minted magic link, so the
+- * link can no longer be verified. Used by invitations when they're cancelled
+- * or re-issued. No-op when `token` is null/undefined (e.g. an invite minted
+- * before the token was tracked, or a path that never stored one).
+- */
+-export async function revokeMagicLinkToken(token: string | null | undefined): Promise<void> {
+-  if (!token) return
+-  await db.delete(verification).where(inArray(verification.identifier, revocableIdentifiers(token)))
+-}
+-
+-/**
+- * Bulk-revoke a set of magic-link tokens by deleting their verification rows.
+- * Used by invite cancellation to invalidate every link the invite ever minted.
+- * No-op on an empty set; already-consumed/expired tokens simply match no rows.
+- */
+-export async function revokeMagicLinkTokens(tokens: string[]): Promise<void> {
+-  if (tokens.length === 0) return
+-  await db
+-    .delete(verification)
+-    .where(inArray(verification.identifier, tokens.flatMap(revocableIdentifiers)))
+-}
+diff --git a/apps/web/src/lib/server/auth/magic-link-revoke.ts b/apps/web/src/lib/server/auth/magic-link-revoke.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5636762c366390876eae0092c66eca2af45bec3d
+--- /dev/null
++++ b/apps/web/src/lib/server/auth/magic-link-revoke.ts
+@@ -0,0 +1,53 @@
++/**
++ * How a magic link is stored, and how it is revoked. Apart from the mint because the
++ * mint needs the whole auth server: `scripts/support-erase.ts` is bundled into one file
++ * for the image and must not pull the web app in.
++ */
++import { db, verification, inArray } from '@/lib/server/db'
++
++/**
++ * Better-Auth 1.7.7+ keys each magic-link row as `magic-link:<token>` and parses
++ * its value with a strict `{ type: 'magic-link', email, name? }` schema. Rows
++ * written with the bare token or the older value shape fail verification.
++ */
++const MAGIC_LINK_IDENTIFIER_PREFIX = 'magic-link:'
++
++/** The verification-row identifier for a bare magic-link token. */
++export function magicLinkIdentifier(token: string): string {
++  return `${MAGIC_LINK_IDENTIFIER_PREFIX}${token}`
++}
++
++/**
++ * Every identifier a token may have been stored under: the prefixed one, and
++ * the bare token for links minted before the prefix. Those legacy rows no longer
++ * verify, but they still need deleting when the link is revoked.
++ */
++function revocableIdentifiers(token: string): string[] {
++  return [magicLinkIdentifier(token), token]
++}
++
++/**
++ * Delete the verification row backing a previously-minted magic link, so the
++ * link can no longer be verified. Used by invitations when they're cancelled
++ * or re-issued. No-op when `token` is null/undefined (e.g. an invite minted
++ * before the token was tracked, or a path that never stored one).
++ */
++export async function revokeMagicLinkToken(token: string | null | undefined): Promise<void> {
++  if (!token) return
++  await db.delete(verification).where(inArray(verification.identifier, revocableIdentifiers(token)))
++}
++
++/**
++ * Bulk-revoke a set of magic-link tokens by deleting their verification rows.
++ * Used by invite cancellation to invalidate every link the invite ever minted.
++ * No-op on an empty set; already-consumed/expired tokens simply match no rows.
++ */
++export async function revokeMagicLinkTokens(
++  tokens: string[],
++  executor: Pick<typeof db, 'delete'> = db
++): Promise<void> {
++  if (tokens.length === 0) return
++  await executor
++    .delete(verification)
++    .where(inArray(verification.identifier, tokens.flatMap(revocableIdentifiers)))
++}
+diff --git a/apps/web/src/lib/server/domains/conversation/__tests__/support-erasure.test.ts b/apps/web/src/lib/server/domains/conversation/__tests__/support-erasure.test.ts
+index 0dc8e891966772c04544edc27a2d2915d5ed6131..73818866f3391782dce3a22a3a804ec29f867155 100644
+--- a/apps/web/src/lib/server/domains/conversation/__tests__/support-erasure.test.ts
++++ b/apps/web/src/lib/server/domains/conversation/__tests__/support-erasure.test.ts
+@@ -15,13 +15,16 @@ import {
+   eq,
+   files,
+   inAppNotifications,
++  invitation,
+   postComments,
+   posts,
+   principal,
++  statusSubscriptionRequests,
+   ticketConversations,
+   tickets,
+   ticketStatuses,
+   user,
++  verification,
+ } from '@/lib/server/db'
+ import { createId, type ConversationId, type PrincipalId } from '@quackback/ids'
+ 
+@@ -389,6 +392,87 @@ describe.skipIf(!fixture.available)('support erasure (real DB, rolled back)', ()
+     expect(left.map((r) => r.address)).toEqual(['someone@example.test'])
+   })
+ 
++  it('deletes invitations and status page requests by address, links included', async () => {
++    const inviter = await person({ role: 'admin' })
++    const subject = await person({ externalId: 'sub-invited', email: 'invited@example.test' })
++    const invite = (email: string, token: string, kind: 'team' | 'portal') => ({
++      id: createId('invite'),
++      email,
++      kind,
++      inviterId: inviter.userId,
++      expiresAt: new Date(Date.now() + 60_000),
++      magicLinkTokens: [token],
++    })
++    await testDb
++      .insert(invitation)
++      .values([
++        invite('Invited@example.test', 'theirs-portal', 'portal'),
++        invite('invited@example.test', 'theirs-team', 'team'),
++        invite('not-invited@example.test', 'other', 'portal'),
++      ])
++    await testDb.insert(verification).values(
++      ['theirs-portal', 'theirs-team', 'other'].map((token) => ({
++        id: `verification-${token}`,
++        identifier: `magic-link:${token}`,
++        value: '{}',
++        expiresAt: new Date(Date.now() + 60_000),
++      }))
++    )
++    const request = (email: string) => ({
++      email,
++      tokenHash: `hash-${email}`,
++      scope: 'page' as const,
++      expiresAt: new Date(Date.now() + 60_000),
++    })
++    await testDb
++      .insert(statusSubscriptionRequests)
++      .values([request('invited@example.test'), request('not-invited@example.test')])
++
++    // A contact email is typed text: this one is the other person's address.
++    await testDb
++      .update(principal)
++      .set({ contactEmail: 'not-invited@example.test' })
++      .where(eq(principal.id, subject.principalId))
++
++    const selector = { externalId: 'sub-invited' }
++    const plan = await planSupportErasure(selector)
++    expect(plan).toMatchObject({ users: 1, invitations: 2, statusRequests: 1, refused: null })
++    await applySupportErasure(selector, plan.token)
++
++    expect(await testDb.select({ email: invitation.email }).from(invitation)).toEqual([
++      { email: 'not-invited@example.test' },
++    ])
++    expect(await testDb.select({ id: verification.id }).from(verification)).toEqual([
++      { id: 'verification-other' },
++    ])
++    expect(
++      await testDb
++        .select({ email: statusSubscriptionRequests.email })
++        .from(statusSubscriptionRequests)
++    ).toEqual([{ email: 'not-invited@example.test' }])
++    expect(await count(user, subject.userId)).toBe(0)
++  })
++
++  it('erases an address that was only invited, a later invitation included', async () => {
++    const inviter = await person({ role: 'admin' })
++    const selector = { email: 'only-invited@example.test' }
++    expect((await planSupportErasure(selector)).refused).toBe('no matching person')
++    const add = () =>
++      testDb.insert(invitation).values({
++        id: createId('invite'),
++        email: selector.email,
++        kind: 'portal',
++        inviterId: inviter.userId,
++        expiresAt: new Date(Date.now() + 60_000),
++      })
++    await add()
++    const early = await planSupportErasure(selector)
++    expect(early).toMatchObject({ users: 0, invitations: 1, refused: null })
++    await add()
++    expect(await applySupportErasure(selector, early.token)).toMatchObject({ invitations: 2 })
++    expect((await planSupportErasure(selector)).refused).toBe('no matching person')
++  })
++
+   it('deletes inline images only it names, its back-office tickets and teammates’ notifications', async () => {
+     const subject = await person({ externalId: 'sub-inline' })
+     const mine = await thread(subject.principalId)
+diff --git a/apps/web/src/lib/server/domains/conversation/support-data.ts b/apps/web/src/lib/server/domains/conversation/support-data.ts
+index c55f670c23420a0113fafd2f5aefd16721a402c3..bdbb1e717c2de636d54ec399ef9d59b1801157cd 100644
+--- a/apps/web/src/lib/server/domains/conversation/support-data.ts
++++ b/apps/web/src/lib/server/domains/conversation/support-data.ts
+@@ -170,6 +170,10 @@ export interface SupportErasurePlan {
+   objects: number
+   posts: number
+   emailLog: number
++  /** Invitations sent to one of their addresses, team or portal. */
++  invitations: number
++  /** Requests to follow the status page made with one of their addresses. */
++  statusRequests: number
+   /** Signed-in principals whose typed contact email matched; never erased. */
+   otherAccountsSkipped: number
+   /** Why the request cannot be applied, or null. */
+diff --git a/apps/web/src/lib/server/domains/conversation/support-erasure.ts b/apps/web/src/lib/server/domains/conversation/support-erasure.ts
+index 25dedce16d077bcb445460c103d68f0df10b652c..13229512e0c12760828fb7b7dde83507f45061e7 100644
+--- a/apps/web/src/lib/server/domains/conversation/support-erasure.ts
++++ b/apps/web/src/lib/server/domains/conversation/support-erasure.ts
+@@ -27,7 +27,8 @@
+  * other message names: objects first, then rows, tombstones included; their
+  * avatar objects; teammates' in-app notifications about their threads; mail
+  * log rows to or from their addresses or about their threads; their help-centre
+- * feedback, analytics page views and devices, and widget origin sessions;
++ * feedback, analytics page views and devices, widget origin sessions, and the
++ * invitations and status page requests that hold one of their addresses;
+  * optionally (`deletePosts`) their feedback posts, re-pointing other people's
+  * merged duplicates so they do not vanish; otherwise posts and comments are
+  * re-attributed to the placeholder as native removal does; then their
+@@ -54,6 +55,7 @@ import { db } from '@/lib/server/db'
+ import { getExecuteRows } from '@/lib/server/utils/execute-rows'
+ import { logger } from '@/lib/server/logger'
+ import { deleteObject } from '@/lib/server/storage/s3'
++import { revokeMagicLinkTokens } from '@/lib/server/auth/magic-link-revoke'
+ import {
+   DELETED_USER_PRINCIPAL_ID,
+   reattributeAuthoredContent,
+@@ -81,6 +83,7 @@ interface Resolved {
+   principals: Array<{ id: string; role: string; kind: 'account' | 'emailChannel' | 'contact' }>
+   userIds: string[]
+   emails: string[]
++  ownEmails: string[]
+   conversationIds: string[]
+   removedThreadIds: string[]
+   ticketIds: string[]
+@@ -89,6 +92,8 @@ interface Resolved {
+   objectKeys: string[]
+   postIds: string[]
+   emailLog: number
++  invitations: number
++  statusRequests: number
+   otherAccountsSkipped: number
+   flags: { deletePosts: boolean; includeRemovedThreads: boolean }
+   refused: string | null
+@@ -171,10 +176,6 @@ async function resolve(reader: Reader, selector: SupportErasureSelector): Promis
+             )
+           ).map((r) => r.id)
+         )
+-  if (principals.length === 0 && userIds.length === 0 && removedThreadIds.length === 0) {
+-    refused = refused ?? 'no matching person'
+-  }
+-
+   const emails = sorted([
+     ...(email ? [email] : []),
+     ...(
+@@ -192,6 +193,46 @@ async function resolve(reader: Reader, selector: SupportErasureSelector): Promis
+     ).map((r) => r.email),
+   ])
+ 
++  // Rows that hold an address and no account: somebody can have only these. Like the
++  // mail log they go by address, so the token leaves their number out. The contact email
++  // of a signed-in person is typed text and can be somebody else's address: not theirs here.
++  const ownEmails = sorted([
++    ...(email ? [email] : []),
++    ...(
++      await rows<{ email: string }>(
++        reader,
++        sql`
++          SELECT lower(email) AS email FROM "user"
++            WHERE id = ANY(${uuidArray(userIds)}) AND email IS NOT NULL
++          UNION SELECT lower(contact_email) FROM principal
++            WHERE id = ANY(${uuidArray(principalIds)}) AND contact_email IS NOT NULL
++              AND user_id IS NULL
++          UNION SELECT external_id FROM channel_identities
++            WHERE channel = 'email' AND principal_id = ANY(${uuidArray(principalIds)})
++        `
++      )
++    ).map((r) => r.email),
++  ])
++  const [held] = await rows<{ invitations: number; status_requests: number }>(
++    reader,
++    sql`SELECT
++      (SELECT count(*)::int FROM invitation
++        WHERE lower(email) = ANY(${textArray(ownEmails)})) AS invitations,
++      (SELECT count(*)::int FROM status_subscription_requests
++        WHERE lower(email) = ANY(${textArray(ownEmails)})) AS status_requests`
++  )
++  const invitations = held?.invitations ?? 0
++  const statusRequests = held?.status_requests ?? 0
++  if (
++    principals.length === 0 &&
++    userIds.length === 0 &&
++    removedThreadIds.length === 0 &&
++    invitations === 0 &&
++    statusRequests === 0
++  ) {
++    refused = refused ?? 'no matching person'
++  }
++
+   const conversationIds = sorted([
+     ...(
+       await rows<{ id: string }>(
+@@ -324,6 +365,7 @@ async function resolve(reader: Reader, selector: SupportErasureSelector): Promis
+     principals,
+     userIds,
+     emails,
++    ownEmails,
+     conversationIds,
+     removedThreadIds,
+     ticketIds,
+@@ -332,6 +374,8 @@ async function resolve(reader: Reader, selector: SupportErasureSelector): Promis
+     objectKeys,
+     postIds,
+     emailLog,
++    invitations,
++    statusRequests,
+     otherAccountsSkipped,
+     flags: { deletePosts, includeRemovedThreads },
+     refused,
+@@ -339,7 +383,14 @@ async function resolve(reader: Reader, selector: SupportErasureSelector): Promis
+ }
+ 
+ function tokenFor(r: Resolved): string {
+-  const { emailLog: _count, otherAccountsSkipped: _other, refused: _refused, ...touched } = r
++  const {
++    emailLog: _count,
++    invitations: _invitations,
++    statusRequests: _statusRequests,
++    otherAccountsSkipped: _other,
++    refused: _refused,
++    ...touched
++  } = r
+   return createHash('sha256').update(JSON.stringify(touched)).digest('hex')
+ }
+ 
+@@ -358,6 +409,8 @@ function planOf(r: Resolved): SupportErasurePlan {
+     objects: r.objectKeys.length,
+     posts: r.postIds.length,
+     emailLog: r.emailLog,
++    invitations: r.invitations,
++    statusRequests: r.statusRequests,
+     otherAccountsSkipped: r.otherAccountsSkipped,
+     refused: r.refused,
+     token: tokenFor(r),
+@@ -428,6 +481,20 @@ export async function applySupportErasure(
+       sql`DELETE FROM email_log WHERE ${emailLogScope(r.emails, r.conversationIds, r.ticketIds)}`
+     )
+     await deleteNotificationsFor(tx, r.conversationIds, r.ticketIds)
++    // The links an invitation minted hold the address too, and would still open.
++    const invited = getExecuteRows<{ tokens: string[] }>(
++      await tx.execute(sql`
++        DELETE FROM invitation WHERE lower(email) = ANY(${textArray(r.ownEmails)})
++        RETURNING magic_link_tokens AS tokens
++      `)
++    )
++    await revokeMagicLinkTokens(
++      invited.flatMap((row) => row.tokens),
++      tx
++    )
++    await tx.execute(
++      sql`DELETE FROM status_subscription_requests WHERE lower(email) = ANY(${textArray(r.ownEmails)})`
++    )
+     await tx.execute(sql`DELETE FROM files WHERE id = ANY(${uuidArray(r.fileIds)})`)
+     await tx.execute(sql`DELETE FROM tickets WHERE id = ANY(${uuidArray(r.ticketIds)})`)
+     await tx.execute(sql`DELETE FROM conversations WHERE id = ANY(${uuidArray(r.conversationIds)})`)

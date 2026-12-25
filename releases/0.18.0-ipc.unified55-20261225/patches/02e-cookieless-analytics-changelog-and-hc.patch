@@ -1,0 +1,1406 @@
+diff --git a/apps/web/src/components/admin/changelog/__tests__/changelog-linked-posts.test.tsx b/apps/web/src/components/admin/changelog/__tests__/changelog-linked-posts.test.tsx
+new file mode 100644
+index 000000000..c3b6fa99f
+--- /dev/null
++++ b/apps/web/src/components/admin/changelog/__tests__/changelog-linked-posts.test.tsx
+@@ -0,0 +1,211 @@
++// @vitest-environment happy-dom
++import { describe, it, expect, afterEach, vi } from 'vitest'
++import type { ReactElement } from 'react'
++import { render, screen, cleanup, fireEvent, waitFor } from '@testing-library/react'
++import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
++import type { PostId } from '@quackback/ids'
++
++const hoisted = vi.hoisted(() => ({
++  listSegmentsFn: vi.fn(),
++  searchShippedPostsFn: vi.fn(),
++}))
++
++vi.mock('@/lib/server/functions/admin', () => ({
++  listSegmentsFn: hoisted.listSegmentsFn,
++}))
++vi.mock('@/lib/server/functions/changelog', () => ({
++  searchShippedPostsFn: hoisted.searchShippedPostsFn,
++}))
++vi.mock('@/lib/client/queries/changelog', () => ({
++  changelogSettingsQueries: {
++    get: () => ({
++      queryKey: ['changelog-settings'],
++      queryFn: async () => ({ emailsDisabled: false }),
++    }),
++  },
++  changelogCategoryQueries: {
++    list: () => ({ queryKey: ['changelog-categories'], queryFn: async () => [] }),
++  },
++}))
++vi.mock('@/lib/client/hooks/use-image-upload', () => ({
++  useImageUpload: () => ({ upload: vi.fn() }),
++}))
++
++import { ChangelogMetadataSidebarContent } from '../changelog-metadata-sidebar-content'
++
++afterEach(() => {
++  cleanup()
++  vi.clearAllMocks()
++})
++
++function renderWithClient(ui: ReactElement) {
++  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
++  return render(<QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>)
++}
++
++const baseProps = {
++  publishState: { type: 'published' as const },
++  onPublishStateChange: () => {},
++  linkedPostIds: [] as PostId[],
++  onLinkedPostsChange: () => {},
++  categoryIds: [],
++  onCategoriesChange: () => {},
++  notify: true,
++  onNotifyChange: () => {},
++}
++
++describe('<ChangelogMetadataSidebarContent> linked shipped posts', () => {
++  it('requests limit 100 and forwards linkedPostIds as includeIds so linked cards always render', async () => {
++    hoisted.listSegmentsFn.mockResolvedValue([])
++    hoisted.searchShippedPostsFn.mockResolvedValue([
++      {
++        id: 'post_recent' as PostId,
++        title: 'Newly shipped post',
++        voteCount: 1,
++        boardSlug: 'feature-requests',
++        authorName: 'Alice',
++        createdAt: new Date('2026-03-01T00:00:00Z'),
++      },
++      {
++        id: 'post_linked_older' as PostId,
++        title: 'Older linked post beyond initial limit',
++        voteCount: 1,
++        boardSlug: 'bugs',
++        authorName: 'Bob',
++        createdAt: new Date('2025-01-01T00:00:00Z'),
++      },
++    ])
++
++    renderWithClient(
++      <ChangelogMetadataSidebarContent
++        {...baseProps}
++        linkedPostIds={['post_linked_older' as PostId]}
++      />
++    )
++
++    await waitFor(() =>
++      expect(hoisted.searchShippedPostsFn).toHaveBeenCalledWith({
++        data: {
++          query: undefined,
++          limit: 100,
++          includeIds: ['post_linked_older'],
++        },
++      })
++    )
++
++    expect(await screen.findByText('Older linked post beyond initial limit')).toBeInTheDocument()
++  })
++
++  it('keeps linked post cards visible in the sidebar while filtering the +Add popover search', async () => {
++    hoisted.listSegmentsFn.mockResolvedValue([])
++    hoisted.searchShippedPostsFn.mockImplementation(
++      async ({ data }: { data?: { query?: string; includeIds?: string[] } }) => {
++        const all = [
++          {
++            id: 'post_match' as PostId,
++            title: 'Dark mode support',
++            voteCount: 10,
++            boardSlug: 'feature-requests',
++            authorName: 'Alice',
++            createdAt: new Date('2026-03-01T00:00:00Z'),
++          },
++          {
++            id: 'post_linked' as PostId,
++            title: 'Already linked post',
++            voteCount: 2,
++            boardSlug: 'general',
++            authorName: 'Bob',
++            createdAt: new Date('2026-02-01T00:00:00Z'),
++          },
++        ]
++        if (!data?.query) return all
++        return all.filter(
++          (p) =>
++            p.title.toLowerCase().includes(data.query!.toLowerCase()) ||
++            data.includeIds?.includes(p.id)
++        )
++      }
++    )
++
++    renderWithClient(
++      <ChangelogMetadataSidebarContent {...baseProps} linkedPostIds={['post_linked' as PostId]} />
++    )
++
++    expect(await screen.findByText('Already linked post')).toBeInTheDocument()
++
++    // Open the +Add popover and filter by "Dark mode"
++    fireEvent.click(screen.getAllByRole('button', { name: /add/i }).at(-1)!)
++    const searchInput = await screen.findByPlaceholderText('Search shipped posts…')
++    fireEvent.change(searchInput, { target: { value: 'Dark mode' } })
++
++    await waitFor(() =>
++      expect(hoisted.searchShippedPostsFn).toHaveBeenCalledWith({
++        data: {
++          query: 'Dark mode',
++          limit: 100,
++          includeIds: ['post_linked'],
++        },
++      })
++    )
++
++    // Matching option is shown in the popover, and the already-linked card remains in the sidebar
++    expect(await screen.findByText('Dark mode support')).toBeInTheDocument()
++    expect(screen.getAllByText('Already linked post')).toHaveLength(1)
++  })
++
++  it('does not fire redundant searchShippedPostsFn requests when toggling an already-loaded post or removing a linked card', async () => {
++    hoisted.listSegmentsFn.mockResolvedValue([])
++    hoisted.searchShippedPostsFn.mockResolvedValue([
++      {
++        id: 'post_1' as PostId,
++        title: 'First shipped post',
++        voteCount: 5,
++        boardSlug: 'feature-requests',
++        authorName: 'Alice',
++        createdAt: new Date('2026-03-01T00:00:00Z'),
++      },
++      {
++        id: 'post_2' as PostId,
++        title: 'Second shipped post',
++        voteCount: 2,
++        boardSlug: 'bugs',
++        authorName: 'Bob',
++        createdAt: new Date('2026-02-01T00:00:00Z'),
++      },
++    ])
++
++    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
++    const { rerender } = render(
++      <QueryClientProvider client={queryClient}>
++        <ChangelogMetadataSidebarContent {...baseProps} linkedPostIds={['post_1' as PostId]} />
++      </QueryClientProvider>
++    )
++
++    expect(await screen.findByText('First shipped post')).toBeInTheDocument()
++    expect(hoisted.searchShippedPostsFn).toHaveBeenCalledTimes(1)
++
++    // Linking post_2 (which is already in the loaded posts list) should not refetch
++    rerender(
++      <QueryClientProvider client={queryClient}>
++        <ChangelogMetadataSidebarContent
++          {...baseProps}
++          linkedPostIds={['post_1' as PostId, 'post_2' as PostId]}
++        />
++      </QueryClientProvider>
++    )
++
++    expect(await screen.findByText('Second shipped post')).toBeInTheDocument()
++    expect(hoisted.searchShippedPostsFn).toHaveBeenCalledTimes(1)
++
++    // Removing post_1 should also not refetch
++    rerender(
++      <QueryClientProvider client={queryClient}>
++        <ChangelogMetadataSidebarContent {...baseProps} linkedPostIds={['post_2' as PostId]} />
++      </QueryClientProvider>
++    )
++
++    expect(screen.queryByText('First shipped post')).not.toBeInTheDocument()
++    expect(screen.getByText('Second shipped post')).toBeInTheDocument()
++    expect(hoisted.searchShippedPostsFn).toHaveBeenCalledTimes(1)
++  })
++})
+diff --git a/apps/web/src/components/admin/changelog/changelog-metadata-sidebar-content.tsx b/apps/web/src/components/admin/changelog/changelog-metadata-sidebar-content.tsx
+index 638bdbd62..1a37322c5 100644
+--- a/apps/web/src/components/admin/changelog/changelog-metadata-sidebar-content.tsx
++++ b/apps/web/src/components/admin/changelog/changelog-metadata-sidebar-content.tsx
+@@ -168,15 +168,44 @@ export function ChangelogMetadataSidebarContent({
+       intl.formatMessage({ id: 'admin.changelog.sidebar.pickDate', defaultMessage: 'Pick a date' })
+     )
+ 
++  type ShippedPostItem = Awaited<ReturnType<typeof searchShippedPostsFn>>[number]
++  const knownPostsRef = useRef<Map<PostId, ShippedPostItem>>(new Map())
++  const activeIncludeIdsRef = useRef<PostId[]>(linkedPostIds)
++  if (linkedPostIds.some((id) => !knownPostsRef.current.has(id))) {
++    const nextKey = linkedPostIds.join(',')
++    if (activeIncludeIdsRef.current.join(',') !== nextKey) {
++      activeIncludeIdsRef.current = linkedPostIds
++    }
++  }
++  const queryIncludeIds = activeIncludeIdsRef.current
++
+   // Search shipped posts
+   const { data: posts = [], isLoading: postsLoading } = useQuery({
+-    queryKey: ['shipped-posts', search],
+-    queryFn: () => searchShippedPostsFn({ data: { query: search || undefined, limit: 30 } }),
++    queryKey: ['shipped-posts', search, queryIncludeIds],
++    queryFn: () =>
++      searchShippedPostsFn({
++        data: {
++          query: search || undefined,
++          limit: 100,
++          ...(linkedPostIds.length > 0 && { includeIds: linkedPostIds }),
++        },
++      }),
++    placeholderData: (prev) => prev,
+     staleTime: 30 * 1000,
+   })
+ 
++  for (const post of posts) {
++    knownPostsRef.current.set(post.id, post)
++  }
++
+   // Get selected post details
+-  const selectedPosts = posts.filter((p) => linkedPostIds.includes(p.id))
++  const selectedPosts = Array.from(knownPostsRef.current.values()).filter((p) =>
++    linkedPostIds.includes(p.id)
++  )
++  const normalizedSearch = search.trim().toLowerCase()
++  const dropdownPosts = normalizedSearch
++    ? posts.filter((p) => p.title.toLowerCase().includes(normalizedSearch))
++    : posts
+ 
+   const handleStatusChange = (value: string) => {
+     const type = value as 'draft' | 'scheduled' | 'published'
+@@ -539,7 +568,7 @@ export function ChangelogMetadataSidebarContent({
+                         defaultMessage="Loading…"
+                       />
+                     </div>
+-                  ) : posts.length === 0 ? (
++                  ) : dropdownPosts.length === 0 ? (
+                     <div className="py-6 text-center text-sm text-muted-foreground">
+                       {search
+                         ? intl.formatMessage({
+@@ -552,7 +581,7 @@ export function ChangelogMetadataSidebarContent({
+                           })}
+                     </div>
+                   ) : (
+-                    posts.map((post) => {
++                    dropdownPosts.map((post) => {
+                       const isSelected = linkedPostIds.includes(post.id)
+                       return (
+                         <div
+diff --git a/apps/web/src/components/shared/__tests__/visitor-beacon-cookieless.test.tsx b/apps/web/src/components/shared/__tests__/visitor-beacon-cookieless.test.tsx
+new file mode 100644
+index 000000000..779f1f494
+--- /dev/null
++++ b/apps/web/src/components/shared/__tests__/visitor-beacon-cookieless.test.tsx
+@@ -0,0 +1,138 @@
++// @vitest-environment happy-dom
++/**
++ * iPLAYCAFE fork: the portal visitor beacon sends cookieless pageviews to
++ * /api/track without a durable `qb_device` cookie or `deviceId` field, and
++ * expires any legacy `qb_device` cookie an earlier build left.
++ */
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { act, cleanup, render, screen } from '@testing-library/react'
++import {
++  Outlet,
++  RouterProvider,
++  createMemoryHistory,
++  createRootRoute,
++  createRoute,
++  createRouter,
++} from '@tanstack/react-router'
++import { VisitorBeacon } from '../visitor-beacon'
++
++const sendBeacon = vi.fn(() => true)
++const fetchSpy = vi.fn(
++  async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(null, { status: 204 })
++)
++const cookieWrites: string[] = []
++const cookieDescriptor = (() => {
++  for (let proto = Object.getPrototypeOf(document); proto; proto = Object.getPrototypeOf(proto)) {
++    const descriptor = Object.getOwnPropertyDescriptor(proto, 'cookie')
++    if (descriptor?.get && descriptor.set) return descriptor
++  }
++  throw new Error('document.cookie accessor not found')
++})()
++
++function clearCookies() {
++  for (const pair of document.cookie.split('; ').filter(Boolean)) {
++    cookieDescriptor.set!.call(document, `${pair.split('=')[0]}=; Max-Age=0; Path=/`)
++  }
++}
++
++beforeEach(() => {
++  clearCookies()
++  cookieWrites.length = 0
++  vi.stubGlobal('navigator', { ...navigator, sendBeacon, doNotTrack: null })
++  vi.stubGlobal('fetch', fetchSpy)
++  Object.defineProperty(document, 'cookie', {
++    configurable: true,
++    get: () => cookieDescriptor.get!.call(document),
++    set: (value: string) => {
++      cookieWrites.push(value)
++      cookieDescriptor.set!.call(document, value)
++    },
++  })
++})
++
++afterEach(() => {
++  cleanup()
++  delete (document as unknown as Record<string, unknown>).cookie
++  clearCookies()
++  vi.unstubAllGlobals()
++  sendBeacon.mockClear()
++  fetchSpy.mockClear()
++})
++
++function buildRouter(initial: string) {
++  const rootRoute = createRootRoute({
++    component: () => (
++      <>
++        <VisitorBeacon />
++        <Outlet />
++      </>
++    ),
++  })
++  const portal = createRoute({ getParentRoute: () => rootRoute, id: '/_portal', component: () => <Outlet /> })
++  const portalHome = createRoute({
++    getParentRoute: () => portal,
++    path: '/',
++    validateSearch: (search: Record<string, unknown>) => search as { preview?: boolean; page?: string },
++    component: () => <p>portal page</p>,
++  })
++  const adminInbox = createRoute({
++    getParentRoute: () => rootRoute,
++    path: '/admin/inbox',
++    component: () => <p>admin page</p>,
++  })
++  return createRouter({
++    routeTree: rootRoute.addChildren([portal.addChildren([portalHome]), adminInbox]),
++    history: createMemoryHistory({ initialEntries: [initial] }),
++  })
++}
++
++async function mount(initial: string, label: string) {
++  const router = buildRouter(initial)
++  render(<RouterProvider router={router} />)
++  await screen.findByText(label)
++  return router
++}
++
++describe('portal visitor beacon (cookieless)', () => {
++  it('sends a cookieless beacon without qb_device or deviceId on portal routes', async () => {
++    const router = await mount('/', 'portal page')
++    expect(sendBeacon).toHaveBeenCalledTimes(1)
++    const [url, payload] = sendBeacon.mock.calls[0]! as unknown as [string, string]
++    expect(url).toBe('/api/track')
++    const parsed = JSON.parse(payload) as Record<string, unknown>
++    expect(parsed.surface).toBe('portal')
++    expect(parsed).not.toHaveProperty('deviceId')
++    expect(cookieWrites).toEqual([])
++    expect(document.cookie).not.toContain('qb_device=')
++
++    await act(() => router.navigate({ to: '/', search: { page: '2' } } as never))
++    expect(sendBeacon).toHaveBeenCalledTimes(2)
++  })
++
++  it('expires an existing legacy qb_device cookie without setting a new one', async () => {
++    cookieDescriptor.set!.call(document, 'qb_device=legacy-id-123; Path=/')
++    await mount('/', 'portal page')
++    expect(cookieWrites).toContain('qb_device=; Max-Age=0; Path=/; SameSite=Lax')
++    expect(document.cookie).not.toContain('qb_device=')
++    const [, payload] = sendBeacon.mock.calls[0]! as unknown as [string, string]
++    expect(JSON.parse(payload)).not.toHaveProperty('deviceId')
++  })
++
++  it('sends nothing on DNT/GPC, admin routes, or portal preview', async () => {
++    vi.stubGlobal('navigator', { ...navigator, sendBeacon, doNotTrack: '1' })
++    await mount('/', 'portal page')
++    expect(sendBeacon).not.toHaveBeenCalled()
++    cleanup()
++
++    vi.stubGlobal('navigator', { ...navigator, sendBeacon, doNotTrack: null, globalPrivacyControl: true })
++    await mount('/', 'portal page')
++    expect(sendBeacon).not.toHaveBeenCalled()
++    cleanup()
++
++    vi.stubGlobal('navigator', { ...navigator, sendBeacon, doNotTrack: null })
++    await mount('/?preview=true', 'portal page')
++    await mount('/admin/inbox', 'admin page')
++    expect(sendBeacon).not.toHaveBeenCalled()
++    expect(fetchSpy).not.toHaveBeenCalled()
++  })
++})
+diff --git a/apps/web/src/components/shared/visitor-beacon.tsx b/apps/web/src/components/shared/visitor-beacon.tsx
+index 5e90107b0..66ce91789 100644
+--- a/apps/web/src/components/shared/visitor-beacon.tsx
++++ b/apps/web/src/components/shared/visitor-beacon.tsx
+@@ -5,32 +5,24 @@ import { useRouterState } from '@tanstack/react-router'
+ import { browserOptedOutOfTracking } from '@/lib/client/analytics'
+ 
+ /**
+- * Fires an anonymous pageview beacon on portal route changes (visitor
+- * analytics). Honors the browser's opt-out signals,
+- * restricts itself to portal routes, and dedupes re-renders of the same
+- * URL. It sends no identifier — the server derives everything.
++ * Fires a cookieless pageview beacon on portal route changes (visitor
++ * analytics). Honors the browser's opt-out signals, restricts itself to public
++ * portal/changelog/help-center routes, dedupes re-renders of the same URL,
++ * never creates a durable `qb_device` cookie, and expires any legacy cookie.
+  */
+ const DEVICE_COOKIE = 'qb_device'
+ 
+-/** First-party durable device id (layer-2 identity, instance-opt-in). */
+-function getOrCreateDeviceId(): string | null {
++/** Expire a leftover device id cookie; never create one. */
++function expireDeviceCookie(): void {
+   try {
+-    const match = document.cookie.match(new RegExp(`(?:^|; )${DEVICE_COOKIE}=([^;]+)`))
+-    if (match) return match[1]
+-    const id = crypto.randomUUID()
+-    document.cookie = `${DEVICE_COOKIE}=${id}; Max-Age=31536000; Path=/; SameSite=Lax`
+-    return id
++    if (!new RegExp(`(?:^|; )${DEVICE_COOKIE}=`).test(document.cookie)) return
++    document.cookie = `${DEVICE_COOKIE}=; Max-Age=0; Path=/; SameSite=Lax`
+   } catch {
+-    return null
++    // Cookies unavailable: there is nothing to expire.
+   }
+ }
+ 
+ export function VisitorBeacon() {
+-  // The URL to track, or null off the public visitor-facing surfaces (the
+-  // portal tree plus the standalone changelog and help-center trees, the
+-  // latter also serving the subdomain), so a navigation elsewhere renders
+-  // nothing. The admin's framed portal preview (`?preview=true`) is not a
+-  // visit either.
+   const href = useRouterState({
+     select: (s) =>
+       (s.location.search as { preview?: unknown }).preview !== true &&
+@@ -43,16 +35,15 @@ export function VisitorBeacon() {
+   const lastTracked = useRef<string | null>(null)
+ 
+   useEffect(() => {
++    expireDeviceCookie()
+     if (!href || lastTracked.current === href) return
+     if (browserOptedOutOfTracking()) return
+     lastTracked.current = href
+ 
+-    const deviceId = getOrCreateDeviceId()
+     const body = JSON.stringify({
+       url: window.location.href,
+       referrer: document.referrer,
+       surface: 'portal',
+-      ...(deviceId ? { deviceId } : {}),
+     })
+     if (!navigator.sendBeacon?.('/api/track', body)) {
+       fetch('/api/track', { method: 'POST', body, keepalive: true }).catch(() => {})
+diff --git a/apps/web/src/lib/server/domains/api/__tests__/changelog-contract.test.ts b/apps/web/src/lib/server/domains/api/__tests__/changelog-contract.test.ts
+index e66556455..9c5f06cc3 100644
+--- a/apps/web/src/lib/server/domains/api/__tests__/changelog-contract.test.ts
++++ b/apps/web/src/lib/server/domains/api/__tests__/changelog-contract.test.ts
+@@ -13,23 +13,29 @@ describe('changelog OpenAPI contract', () => {
+     patch?: { requestBody?: unknown; responses?: unknown }
+   }
+ 
+-  it('documents linkedPostIds on create and update bodies', () => {
++  it('documents linkedPostIds and featuredImageUrl on create and update bodies', () => {
+     const createBody = JSON.stringify(collection.post?.requestBody)
+     const updateBody = JSON.stringify(detail.patch?.requestBody)
+ 
+     expect(createBody).toContain('linkedPostIds')
++    expect(createBody).toContain('featuredImageUrl')
+     expect(updateBody).toContain('linkedPostIds')
++    expect(updateBody).toContain('featuredImageUrl')
+   })
+ 
+-  it('documents linkedPosts on list, get, create, and update responses', () => {
++  it('documents linkedPosts and featuredImageUrl on list, get, create, and update responses', () => {
+     const listResponse = JSON.stringify(collection.get)
+     const createResponse = JSON.stringify(collection.post?.responses)
+     const getResponse = JSON.stringify(detail.get?.responses)
+     const patchResponse = JSON.stringify(detail.patch?.responses)
+ 
+     expect(listResponse).toContain('linkedPosts')
++    expect(listResponse).toContain('featuredImageUrl')
+     expect(createResponse).toContain('linkedPosts')
++    expect(createResponse).toContain('featuredImageUrl')
+     expect(getResponse).toContain('linkedPosts')
++    expect(getResponse).toContain('featuredImageUrl')
+     expect(patchResponse).toContain('linkedPosts')
++    expect(patchResponse).toContain('featuredImageUrl')
+   })
+ })
+diff --git a/apps/web/src/lib/server/domains/api/schemas/changelog.ts b/apps/web/src/lib/server/domains/api/schemas/changelog.ts
+index fb1ab4691..abd51203b 100644
+--- a/apps/web/src/lib/server/domains/api/schemas/changelog.ts
++++ b/apps/web/src/lib/server/domains/api/schemas/changelog.ts
+@@ -121,6 +121,10 @@ const CreateChangelogEntrySchema = z
+       .meta({ description: 'Publish date (omit to save as draft)' }),
+     displayDate: z.string().datetime().nullable().optional(),
+     ...entryExtras,
++    // Also takes this portal's own `/api/storage/...` paths, not only absolute URLs.
++    featuredImageUrl: z.string().max(2048).nullable().optional().meta({
++      description: 'Hero image URL shown atop the public entry detail page (null clears it)',
++    }),
+     linkedPostIds: LinkedPostIdsSchema,
+     announceOnLauncher: AnnounceOnLauncherSchema.optional().meta({
+       description: `${ANNOUNCE_ON_LAUNCHER_DESCRIPTION} Defaults to true.`,
+@@ -143,6 +147,10 @@ const UpdateChangelogEntrySchema = z
+         'Portal display override for published entries. Null clears override. Must not be in the future.',
+     }),
+     ...entryExtras,
++    // Also takes this portal's own `/api/storage/...` paths, not only absolute URLs.
++    featuredImageUrl: z.string().max(2048).nullable().optional().meta({
++      description: 'Hero image URL shown atop the public entry detail page (null clears it)',
++    }),
+     linkedPostIds: LinkedPostIdsSchema,
+     announceOnLauncher: AnnounceOnLauncherSchema.optional().meta({
+       description: `${ANNOUNCE_ON_LAUNCHER_DESCRIPTION} Omit to leave it unchanged.`,
+diff --git a/apps/web/src/lib/server/domains/changelog/__tests__/changelog-display-date.test.ts b/apps/web/src/lib/server/domains/changelog/__tests__/changelog-display-date.test.ts
+index eebf1df3f..d3f1b925f 100644
+--- a/apps/web/src/lib/server/domains/changelog/__tests__/changelog-display-date.test.ts
++++ b/apps/web/src/lib/server/domains/changelog/__tests__/changelog-display-date.test.ts
+@@ -47,8 +47,8 @@ vi.mock('@/lib/server/events/dispatch', () => ({
+   dispatchChangelogPublished: vi.fn().mockResolvedValue(undefined),
+ }))
+ vi.mock('@/lib/server/events/scheduler', () => ({
+-  scheduleDispatch: vi.fn(),
+-  cancelScheduledDispatch: vi.fn(),
++  scheduleDispatch: vi.fn().mockResolvedValue(undefined),
++  cancelScheduledDispatch: vi.fn().mockResolvedValue(undefined),
+ }))
+ 
+ const ENTRY_ID = 'changelog_01test' as ChangelogId
+@@ -146,4 +146,19 @@ describe('displayDate', () => {
+ 
+     expect(mockUpdateSet).toHaveBeenCalledWith(expect.objectContaining({ displayDate: null }))
+   })
++
++  it('preserves existing publishedAt when publishState is published without an explicit publishAt', async () => {
++    const { resolveUpdatedPublishedAt } = await import('../changelog.service')
++
++    expect(resolveUpdatedPublishedAt({ type: 'published' }, PUBLISHED_AT)).toEqual(PUBLISHED_AT)
++
++    const explicitOverride = new Date('2025-07-01T12:00:00Z')
++    expect(
++      resolveUpdatedPublishedAt({ type: 'published', publishAt: explicitOverride }, PUBLISHED_AT)
++    ).toEqual(explicitOverride)
++
++    const fromDraft = resolveUpdatedPublishedAt({ type: 'published' }, null)
++    expect(fromDraft).toBeInstanceOf(Date)
++    expect(fromDraft!.getTime()).toBeGreaterThan(PUBLISHED_AT.getTime())
++  })
+ })
+diff --git a/apps/web/src/lib/server/domains/changelog/__tests__/changelog-shipped-posts.test.ts b/apps/web/src/lib/server/domains/changelog/__tests__/changelog-shipped-posts.test.ts
+new file mode 100644
+index 000000000..9f4ab4664
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/changelog/__tests__/changelog-shipped-posts.test.ts
+@@ -0,0 +1,218 @@
++import { describe, it, expect, vi, beforeEach } from 'vitest'
++import type { PostId } from '@quackback/ids'
++import { searchShippedPosts } from '../changelog.query'
++
++const mockStatusesFindMany = vi.fn()
++const mockSelect = vi.fn()
++const mockOrderBy = vi.fn()
++const mockLimit = vi.fn()
++const mockWhere = vi.fn()
++
++vi.mock('@/lib/server/db', () => ({
++  db: {
++    query: {
++      postStatuses: {
++        findMany: (...args: unknown[]) => mockStatusesFindMany(...args),
++      },
++    },
++    select: (...args: unknown[]) => mockSelect(...args),
++  },
++  posts: {
++    id: 'posts.id',
++    title: 'posts.title',
++    voteCount: 'posts.voteCount',
++    boardId: 'posts.boardId',
++    principalId: 'posts.principalId',
++    statusId: 'posts.statusId',
++    createdAt: 'posts.createdAt',
++    updatedAt: 'posts.updatedAt',
++    deletedAt: 'posts.deletedAt',
++  },
++  boards: {
++    id: 'boards.id',
++    slug: 'boards.slug',
++  },
++  principal: {
++    id: 'principal.id',
++  },
++  postStatuses: {
++    id: 'postStatuses.id',
++    category: 'postStatuses.category',
++  },
++  eq: vi.fn((col, val) => ({ kind: 'eq', col, val })),
++  and: vi.fn((...args: unknown[]) => ({ kind: 'and', args })),
++  isNull: vi.fn((col) => ({ kind: 'isNull', col })),
++  desc: vi.fn((col) => ({ kind: 'desc', col })),
++  inArray: vi.fn((col, vals) => ({ kind: 'inArray', col, vals })),
++  sql: vi.fn((strings: TemplateStringsArray, ...values: unknown[]) => ({
++    kind: 'sql',
++    strings: Array.from(strings),
++    values,
++    as: (alias: string) => ({ kind: 'sql_alias', alias }),
++  })),
++}))
++
++function createSelectChain(rows: unknown[]) {
++  const chain = {
++    from: vi.fn(() => chain),
++    innerJoin: vi.fn(() => chain),
++    where: vi.fn((cond: unknown) => {
++      mockWhere(cond)
++      return chain
++    }),
++    orderBy: vi.fn((...cols: unknown[]) => {
++      mockOrderBy(...cols)
++      // Secondary query for includeIds awaits .orderBy() directly; primary query chains .limit().
++      const orderPromise = Promise.resolve(rows) as Promise<unknown[]> & {
++        limit: (n: number) => Promise<unknown[]>
++      }
++      orderPromise.limit = (n: number) => {
++        mockLimit(n)
++        return Promise.resolve(rows)
++      }
++      return orderPromise
++    }),
++  }
++  return chain
++}
++
++beforeEach(() => {
++  vi.clearAllMocks()
++})
++
++describe('searchShippedPosts', () => {
++  it('returns empty array when no complete statuses exist', async () => {
++    mockStatusesFindMany.mockResolvedValue([])
++
++    const result = await searchShippedPosts({})
++
++    expect(result).toEqual([])
++    expect(mockSelect).not.toHaveBeenCalled()
++  })
++
++  it('orders by updatedAt DESC, voteCount DESC, createdAt DESC and defaults limit to 100', async () => {
++    mockStatusesFindMany.mockResolvedValue([{ id: 'status_complete' }])
++    const rows = [
++      {
++        id: 'post_recent' as PostId,
++        title: 'Newly shipped feature',
++        voteCount: 1,
++        boardSlug: 'feature-requests',
++        authorName: 'Alice',
++        createdAt: new Date('2026-01-01T00:00:00Z'),
++      },
++      {
++        id: 'post_older_popular' as PostId,
++        title: 'Older popular feature',
++        voteCount: 25,
++        boardSlug: 'feature-requests',
++        authorName: 'Bob',
++        createdAt: new Date('2025-06-01T00:00:00Z'),
++      },
++    ]
++    mockSelect.mockReturnValueOnce(createSelectChain(rows))
++
++    const result = await searchShippedPosts({})
++
++    expect(result).toEqual(rows)
++    expect(mockOrderBy).toHaveBeenCalledWith(
++      { kind: 'desc', col: 'posts.updatedAt' },
++      { kind: 'desc', col: 'posts.voteCount' },
++      { kind: 'desc', col: 'posts.createdAt' }
++    )
++    expect(mockLimit).toHaveBeenCalledWith(100)
++  })
++
++  it('fetches and appends missing includeIds when linked posts fall outside the primary query', async () => {
++    mockStatusesFindMany.mockResolvedValue([{ id: 'status_complete' }])
++    const primaryRows = [
++      {
++        id: 'post_1' as PostId,
++        title: 'First shipped post',
++        voteCount: 5,
++        boardSlug: 'general',
++        authorName: 'Alice',
++        createdAt: new Date('2026-02-01T00:00:00Z'),
++      },
++    ]
++    const includedRows = [
++      {
++        id: 'post_linked_beyond_limit' as PostId,
++        title: 'Older linked post beyond limit',
++        voteCount: 1,
++        boardSlug: 'bugs',
++        authorName: 'Charlie',
++        createdAt: new Date('2025-01-01T00:00:00Z'),
++      },
++    ]
++    mockSelect
++      .mockReturnValueOnce(createSelectChain(primaryRows))
++      .mockReturnValueOnce(createSelectChain(includedRows))
++
++    const result = await searchShippedPosts({
++      limit: 1,
++      includeIds: ['post_1' as PostId, 'post_linked_beyond_limit' as PostId],
++    })
++
++    expect(mockSelect).toHaveBeenCalledTimes(2)
++    expect(mockWhere).toHaveBeenNthCalledWith(2, {
++      kind: 'and',
++      args: [
++        { kind: 'inArray', col: 'posts.id', vals: ['post_linked_beyond_limit'] },
++        { kind: 'isNull', col: 'posts.deletedAt' },
++      ],
++    })
++    expect(result).toEqual([...primaryRows, ...includedRows])
++  })
++
++  it('returns linked includeIds even when a linked post was reopened out of complete status or no complete statuses exist', async () => {
++    mockStatusesFindMany.mockResolvedValue([])
++    const reopenedLinkedRows = [
++      {
++        id: 'post_reopened' as PostId,
++        title: 'Reopened linked post',
++        voteCount: 4,
++        boardSlug: 'bugs',
++        authorName: 'Dana',
++        createdAt: new Date('2025-11-01T00:00:00Z'),
++      },
++    ]
++    mockSelect.mockReturnValueOnce(createSelectChain(reopenedLinkedRows))
++
++    const result = await searchShippedPosts({
++      includeIds: ['post_reopened' as PostId, '' as PostId],
++    })
++
++    expect(mockSelect).toHaveBeenCalledTimes(1)
++    expect(mockWhere).toHaveBeenCalledWith({
++      kind: 'and',
++      args: [
++        { kind: 'inArray', col: 'posts.id', vals: ['post_reopened'] },
++        { kind: 'isNull', col: 'posts.deletedAt' },
++      ],
++    })
++    expect(result).toEqual(reopenedLinkedRows)
++  })
++
++  it('skips the secondary query when all includeIds are already in the primary results', async () => {
++    mockStatusesFindMany.mockResolvedValue([{ id: 'status_complete' }])
++    const primaryRows = [
++      {
++        id: 'post_1' as PostId,
++        title: 'Already present',
++        voteCount: 3,
++        boardSlug: 'general',
++        authorName: 'Alice',
++        createdAt: new Date('2026-02-01T00:00:00Z'),
++      },
++    ]
++    mockSelect.mockReturnValueOnce(createSelectChain(primaryRows))
++
++    const result = await searchShippedPosts({
++      includeIds: ['post_1' as PostId],
++    })
++
++    expect(mockSelect).toHaveBeenCalledTimes(1)
++    expect(result).toEqual(primaryRows)
++  })
++})
+diff --git a/apps/web/src/lib/server/domains/changelog/changelog.query.ts b/apps/web/src/lib/server/domains/changelog/changelog.query.ts
+index 3428bedc5..b7cca731b 100644
+--- a/apps/web/src/lib/server/domains/changelog/changelog.query.ts
++++ b/apps/web/src/lib/server/domains/changelog/changelog.query.ts
+@@ -244,6 +244,7 @@ export async function searchShippedPosts(params: {
+   query?: string
+   boardId?: BoardId
+   limit?: number
++  includeIds?: PostId[]
+ }): Promise<
+   Array<{
+     id: PostId
+@@ -254,7 +255,7 @@ export async function searchShippedPosts(params: {
+     createdAt: Date
+   }>
+ > {
+-  const { query, boardId, limit = 20 } = params
++  const { query, boardId, limit = 100, includeIds } = params
+ 
+   // Get all status IDs with category 'complete'
+   const completeStatuses = await db.query.postStatuses.findMany({
+@@ -262,45 +263,76 @@ export async function searchShippedPosts(params: {
+     columns: { id: true },
+   })
+ 
+-  if (completeStatuses.length === 0) {
+-    return []
++  const selectColumns = {
++    id: posts.id,
++    title: posts.title,
++    voteCount: posts.voteCount,
++    boardSlug: boards.slug,
++    authorName: sql<string | null>`(
++      SELECT m.display_name FROM ${principal} m
++      WHERE m.id = ${posts.principalId}
++    )`.as('author_name'),
++    createdAt: posts.createdAt,
+   }
+ 
+-  const statusIds = completeStatuses.map((s) => s.id)
++  let results: Array<{
++    id: PostId
++    title: string
++    voteCount: number
++    boardSlug: string
++    authorName: string | null
++    createdAt: Date
++  }> = []
++
++  if (completeStatuses.length > 0) {
++    const statusIds = completeStatuses.map((s) => s.id)
+ 
+-  // Build conditions
+-  const conditions = [inArray(posts.statusId, statusIds), isNull(posts.deletedAt)]
++    // Build conditions
++    const conditions = [inArray(posts.statusId, statusIds), isNull(posts.deletedAt)]
+ 
+-  if (boardId) {
+-    conditions.push(eq(posts.boardId, boardId))
++    if (boardId) {
++      conditions.push(eq(posts.boardId, boardId))
++    }
++
++    // Search by title if query provided
++    if (query?.trim()) {
++      const searchTerm = `%${query.trim().toLowerCase()}%`
++      conditions.push(sql`LOWER(${posts.title}) LIKE ${searchTerm}`)
++    }
++
++    // Fetch posts with board slug and author info, most recently shipped/updated first
++    results = await db
++      .select(selectColumns)
++      .from(posts)
++      .innerJoin(boards, eq(boards.id, posts.boardId))
++      .where(and(...conditions))
++      .orderBy(desc(posts.updatedAt), desc(posts.voteCount), desc(posts.createdAt))
++      .limit(limit)
+   }
+ 
+-  // Search by title if query provided
+-  if (query?.trim()) {
+-    const searchTerm = `%${query.trim().toLowerCase()}%`
+-    conditions.push(sql`LOWER(${posts.title}) LIKE ${searchTerm}`)
++  const uniqueIncludeIds = Array.from(
++    new Set((includeIds ?? []).filter((id): id is PostId => id.trim().length > 0))
++  )
++  if (uniqueIncludeIds.length === 0) {
++    return results
+   }
+ 
+-  // Fetch posts with board slug and author info
+-  const results = await db
+-    .select({
+-      id: posts.id,
+-      title: posts.title,
+-      voteCount: posts.voteCount,
+-      boardSlug: boards.slug,
+-      authorName: sql<string | null>`(
+-        SELECT m.display_name FROM ${principal} m
+-        WHERE m.id = ${posts.principalId}
+-      )`.as('author_name'),
+-      createdAt: posts.createdAt,
+-    })
++  const seenIds = new Set(results.map((r) => r.id))
++  const missingIds = uniqueIncludeIds.filter((id) => !seenIds.has(id))
++  if (missingIds.length === 0) {
++    return results
++  }
++
++  // Fetch any missing linked posts regardless of current status category (e.g. if a
++  // linked post was later reopened), matching getChangelogById / linkPostsToChangelog.
++  const includedResults = await db
++    .select(selectColumns)
+     .from(posts)
+     .innerJoin(boards, eq(boards.id, posts.boardId))
+-    .where(and(...conditions))
+-    .orderBy(desc(posts.voteCount), desc(posts.createdAt))
+-    .limit(limit)
++    .where(and(inArray(posts.id, missingIds), isNull(posts.deletedAt)))
++    .orderBy(desc(posts.updatedAt), desc(posts.voteCount), desc(posts.createdAt))
+ 
+-  return results
++  return [...results, ...includedResults]
+ }
+ 
+ /**
+diff --git a/apps/web/src/lib/server/domains/changelog/changelog.service.ts b/apps/web/src/lib/server/domains/changelog/changelog.service.ts
+index 0220a7a44..419ad4aca 100644
+--- a/apps/web/src/lib/server/domains/changelog/changelog.service.ts
++++ b/apps/web/src/lib/server/domains/changelog/changelog.service.ts
+@@ -310,12 +310,7 @@ export async function updateChangelog(
+     const nextPublishedAt =
+       input.publishState === undefined
+         ? existing.publishedAt
+-        : input.publishState.type === 'published' &&
+-            !input.publishState.publishAt &&
+-            existing.publishedAt &&
+-            existing.publishedAt <= new Date()
+-          ? existing.publishedAt
+-          : getPublishedAtFromState(input.publishState)
++        : resolveUpdatedPublishedAt(input.publishState, existing.publishedAt)
+ 
+     if (input.displayDate !== undefined) {
+       const publishedAtRef = nextPublishedAt
+@@ -776,6 +771,27 @@ function getPublishedAtFromState(state: PublishState): Date | null {
+   }
+ }
+ 
++/**
++ * Resolve the updated `publishedAt` timestamp on an existing entry.
++ * If the entry is already published (`existingPublishedAt <= now`) and the caller
++ * passes `{ type: 'published' }` without an explicit `publishAt`, preserve the
++ * original `existingPublishedAt` instead of overwriting it with `new Date()`.
++ */
++export function resolveUpdatedPublishedAt(
++  state: PublishState,
++  existingPublishedAt: Date | null
++): Date | null {
++  if (
++    state.type === 'published' &&
++    state.publishAt === undefined &&
++    existingPublishedAt != null &&
++    existingPublishedAt <= new Date()
++  ) {
++    return existingPublishedAt
++  }
++  return getPublishedAtFromState(state)
++}
++
+ /**
+  * Compute status from publishedAt timestamp
+  */
+diff --git a/apps/web/src/lib/server/domains/help-center/__tests__/help-center-article-feedback.service.test.ts b/apps/web/src/lib/server/domains/help-center/__tests__/help-center-article-feedback.service.test.ts
+index 0d8f06864..ce7827d14 100644
+--- a/apps/web/src/lib/server/domains/help-center/__tests__/help-center-article-feedback.service.test.ts
++++ b/apps/web/src/lib/server/domains/help-center/__tests__/help-center-article-feedback.service.test.ts
+@@ -12,6 +12,12 @@ import type { SQL } from 'drizzle-orm'
+ import { createId } from '@quackback/ids'
+ import type { KbArticleFeedbackId, KbArticleId, PrincipalId } from '@quackback/ids'
+ 
++vi.mock('../help-center.article.service', () => ({
++  getPublicArticleById: vi.fn().mockResolvedValue({ id: 'article_1' }),
++}))
++import { getPublicArticleById } from '../help-center.article.service'
++import { ANONYMOUS_ACTOR } from '@/lib/server/policy/types'
++
+ const insertValuesCalls: unknown[][] = []
+ const updateSetCalls: unknown[][] = []
+ const updateWhereCalls: unknown[][] = []
+@@ -151,6 +157,7 @@ describe('recordArticleFeedback', () => {
+ })
+ 
+ describe('attachArticleFeedbackReason', () => {
++  beforeEach(() => mockFeedbackFindFirst.mockResolvedValue({ articleId: 'article_1' }))
+   it('stores the trimmed reason', async () => {
+     updateReturningRows = [{ id: 'kb_article_feedback_1' }]
+ 
+@@ -234,3 +241,29 @@ describe('listArticleFeedbackReasons', () => {
+     expect(query.limit).toBe(100)
+   })
+ })
++
++describe('public feedback viewer forwarding', () => {
++  it('forwards the resolved viewer to vote and reason authorization', async () => {
++    const viewer = { ...ANONYMOUS_ACTOR, role: 'user' as const, principalType: 'user' as const }
++    await recordArticleFeedback('article_1' as KbArticleId, false, null, viewer)
++    expect(getPublicArticleById).toHaveBeenLastCalledWith('article_1', viewer)
++    mockFeedbackFindFirst.mockResolvedValue({ articleId: 'article_1' })
++    updateReturningRows = [{ id: 'kb_article_feedback_1' }]
++    await attachArticleFeedbackReason(
++      'kb_article_feedback_1' as KbArticleFeedbackId,
++      'fixture',
++      viewer
++    )
++    expect(getPublicArticleById).toHaveBeenLastCalledWith('article_1', viewer)
++  })
++  it('does not write a vote when public article authorization denies access', async () => {
++    vi.mocked(getPublicArticleById).mockRejectedValueOnce(
++      Object.assign(new Error('not found'), { code: 'ARTICLE_NOT_FOUND' })
++    )
++    await expect(recordArticleFeedback('article_1' as KbArticleId, false)).rejects.toMatchObject({
++      code: 'ARTICLE_NOT_FOUND',
++    })
++    expect(insertValuesCalls).toHaveLength(0)
++    expect(updateSetCalls).toHaveLength(0)
++  })
++})
+diff --git a/apps/web/src/lib/server/domains/help-center/help-center.article-feedback.service.ts b/apps/web/src/lib/server/domains/help-center/help-center.article-feedback.service.ts
+index 40d798f8e..d55a97e4d 100644
+--- a/apps/web/src/lib/server/domains/help-center/help-center.article-feedback.service.ts
++++ b/apps/web/src/lib/server/domains/help-center/help-center.article-feedback.service.ts
+@@ -1,3 +1,5 @@
++import { ANONYMOUS_ACTOR, type Actor } from '@/lib/server/policy/types'
++import { getPublicArticleById } from './help-center.article.service'
+ import {
+   db,
+   helpCenterArticles,
+@@ -15,7 +17,6 @@ import type { KbArticleFeedbackId, KbArticleId, PrincipalId } from '@quackback/i
+ import { NotFoundError, ValidationError } from '@/lib/shared/errors'
+ import { ARTICLE_FEEDBACK_REASON_MAX_LENGTH } from '@/lib/shared/schemas/help-center'
+ import { logger } from '@/lib/server/logger'
+-import type { Actor } from '@/lib/server/policy/types'
+ import { helpCenterVisibilityConditions } from './help-center-search.service'
+ 
+ const log = logger.child({ component: 'help-center-article-feedback' })
+@@ -35,6 +36,12 @@ export interface RecordArticleFeedbackOptions {
+    * against its own access (the API, by key) leaves it out.
+    */
+   visibleTo?: Actor
++  viewer?: Actor
++  skipPublicCheck?: boolean
++}
++
++function isActorViewer(value: unknown): value is Actor {
++  return typeof value === 'object' && value !== null && 'role' in value && 'principalType' in value
+ }
+ 
+ /**
+@@ -49,8 +56,15 @@ export async function recordArticleFeedback(
+   articleId: KbArticleId,
+   helpful: boolean,
+   principalId?: PrincipalId | null,
+-  options: RecordArticleFeedbackOptions = {}
++  optionsOrViewer: RecordArticleFeedbackOptions | Actor = {},
++  maybeViewer?: Actor
+ ): Promise<KbArticleFeedbackId> {
++  const options: RecordArticleFeedbackOptions = isActorViewer(optionsOrViewer) ? {} : optionsOrViewer
++  const viewer: Actor =
++    maybeViewer ?? (isActorViewer(optionsOrViewer) ? optionsOrViewer : options.viewer ?? ANONYMOUS_ACTOR)
++  if (!options.skipPublicCheck) {
++    await getPublicArticleById(articleId, viewer)
++  }
+   return db.transaction(async (tx) => {
+     const article = options.visibleTo
+       ? (
+@@ -163,8 +177,15 @@ export interface ArticleFeedbackReason {
+  */
+ export async function attachArticleFeedbackReason(
+   feedbackId: KbArticleFeedbackId,
+-  reason: string
++  reason: string,
++  viewer: Actor = ANONYMOUS_ACTOR
+ ): Promise<void> {
++  const vote = await db.query.helpCenterArticleFeedback.findFirst({
++    where: eq(helpCenterArticleFeedback.id, feedbackId),
++    columns: { articleId: true },
++  })
++  if (!vote) throw new ValidationError('FEEDBACK_REASON_UNAVAILABLE', 'Vote unavailable')
++  await getPublicArticleById(vote.articleId, viewer)
+   const trimmed = reason.trim()
+   if (trimmed.length === 0) {
+     throw new ValidationError('FEEDBACK_REASON_EMPTY', 'A reason cannot be blank')
+diff --git a/apps/web/src/lib/server/functions/changelog.ts b/apps/web/src/lib/server/functions/changelog.ts
+index 2049b0ccc..5ea273478 100644
+--- a/apps/web/src/lib/server/functions/changelog.ts
++++ b/apps/web/src/lib/server/functions/changelog.ts
+@@ -375,7 +375,8 @@ export const listPublicChangelogsFn = createServerFn({ method: 'GET' })
+ const searchShippedPostsSchema = z.object({
+   query: z.string().optional(),
+   boardId: z.string().optional(),
+-  limit: z.number().int().positive().max(50).optional(),
++  limit: z.number().int().positive().max(200).optional(),
++  includeIds: z.array(z.string().min(1)).optional(),
+ })
+ 
+ /**
+@@ -391,6 +392,7 @@ export const searchShippedPostsFn = createServerFn({ method: 'GET' })
+       query: data.query,
+       boardId: data.boardId as BoardId | undefined,
+       limit: data.limit,
++      includeIds: data.includeIds as PostId[] | undefined,
+     })
+   })
+ 
+diff --git a/apps/web/src/lib/server/functions/help-center.ts b/apps/web/src/lib/server/functions/help-center.ts
+index a0009b0e2..81feb1ad5 100644
+--- a/apps/web/src/lib/server/functions/help-center.ts
++++ b/apps/web/src/lib/server/functions/help-center.ts
+@@ -648,7 +648,11 @@ export const submitArticleFeedbackReasonFn = createServerFn({ method: 'POST' })
+   .validator(articleFeedbackReasonSchema)
+   .handler(async ({ data }) => {
+     await assertHelpCenterOpenToRequest()
+-    await attachArticleFeedbackReason(data.feedbackId as KbArticleFeedbackId, data.reason)
++    await attachArticleFeedbackReason(
++      data.feedbackId as KbArticleFeedbackId,
++      data.reason,
++      await publicViewer()
++    )
+     return { success: true }
+   })
+ 
+diff --git a/apps/web/src/lib/server/mcp/tools/changelog.ts b/apps/web/src/lib/server/mcp/tools/changelog.ts
+index 90f7d097f..4120548d2 100644
+--- a/apps/web/src/lib/server/mcp/tools/changelog.ts
++++ b/apps/web/src/lib/server/mcp/tools/changelog.ts
+@@ -50,6 +50,25 @@ const createChangelogSchema = {
+     .boolean()
+     .optional()
+     .describe(ANNOUNCE_ON_LAUNCHER_DESCRIBE + ' Defaults to true.'),
++  displayDate: z
++    .string()
++    .nullable()
++    .optional()
++    .describe(
++      'ISO 8601 portal display override for published entries. Null clears the override. Must not be in the future.'
++    ),
++  featuredImageUrl: z
++    .string()
++    .max(2048)
++    .nullable()
++    .optional()
++    .describe(
++      'Hero image URL rendered at the top of the public entry detail page (null clears it)'
++    ),
++  linkedPostIds: z
++    .array(z.string())
++    .optional()
++    .describe('Post TypeIDs to link to this changelog entry'),
+ }
+ 
+ const updateChangelogSchema = {
+@@ -74,6 +93,14 @@ const updateChangelogSchema = {
+     .describe(
+       'ISO 8601 portal display override for published entries. Null clears the override. Must not be in the future.'
+     ),
++  featuredImageUrl: z
++    .string()
++    .max(2048)
++    .nullable()
++    .optional()
++    .describe(
++      'Hero image URL rendered at the top of the public entry detail page (null clears it)'
++    ),
+   linkedPostIds: z
+     .array(z.string())
+     .optional()
+@@ -100,6 +127,9 @@ type CreateChangelogArgs = {
+   publish: boolean
+   publishedAt?: string
+   announceOnLauncher?: boolean
++  displayDate?: string | null
++  featuredImageUrl?: string | null
++  linkedPostIds?: string[]
+ }
+ 
+ type UpdateChangelogArgs = {
+@@ -109,6 +139,7 @@ type UpdateChangelogArgs = {
+   publish?: boolean
+   publishedAt?: string
+   displayDate?: string | null
++  featuredImageUrl?: string | null
+   linkedPostIds?: string[]
+   announceOnLauncher?: boolean
+ }
+@@ -146,6 +177,13 @@ Examples:
+           ...(args.announceOnLauncher !== undefined && {
+             announceOnLauncher: args.announceOnLauncher,
+           }),
++          ...(args.displayDate !== undefined && {
++            displayDate: args.displayDate === null ? null : new Date(args.displayDate),
++          }),
++          ...(args.featuredImageUrl !== undefined && {
++            featuredImageUrl: args.featuredImageUrl,
++          }),
++          linkedPostIds: args.linkedPostIds as PostId[] | undefined,
+         },
+         { principalId: auth.principalId, name: auth.name }
+       )
+@@ -155,6 +193,9 @@ Examples:
+         title: result.title,
+         status: result.status,
+         publishedAt: result.publishedAt,
++        displayDate: result.displayDate,
++        featuredImageUrl: result.featuredImageUrl,
++        linkedPosts: result.linkedPosts,
+         createdAt: result.createdAt,
+       })
+     },
+@@ -164,13 +205,14 @@ Examples:
+     name: 'update_changelog',
+     title: 'Update changelog entry',
+     permissions: [PERMISSIONS.CHANGELOG_MANAGE],
+-    description: `Update title, content, publish state, and/or linked posts on an existing changelog entry.
++    description: `Update title, content, publish state, featured image, and/or linked posts on an existing changelog entry.
+ 
+ Examples:
+ - Update title: update_changelog({ changelogId: "changelog_01abc...", title: "v2.0 Release" })
+ - Publish: update_changelog({ changelogId: "changelog_01abc...", publish: true })
+ - Backdate display: update_changelog({ changelogId: "changelog_01abc...", displayDate: "2025-03-15T12:00:00Z" })
+ - Clear display override: update_changelog({ changelogId: "changelog_01abc...", displayDate: null })
++- Set hero image: update_changelog({ changelogId: "changelog_01abc...", featuredImageUrl: "/api/storage/changelog-images/..." })
+ - Link posts: update_changelog({ changelogId: "changelog_01abc...", linkedPostIds: ["post_01a...", "post_01b..."] })
+ - Keep it out of the widget's What's new card: update_changelog({ changelogId: "changelog_01abc...", announceOnLauncher: false })${CONTENT_FORMAT_BLOCK}`,
+     schema: updateChangelogSchema,
+@@ -200,6 +242,9 @@ Examples:
+           ...(args.announceOnLauncher !== undefined && {
+             announceOnLauncher: args.announceOnLauncher,
+           }),
++          ...(args.featuredImageUrl !== undefined && {
++            featuredImageUrl: args.featuredImageUrl,
++          }),
+         },
+         { principalId: auth.principalId }
+       )
+@@ -210,6 +255,8 @@ Examples:
+         status: result.status,
+         publishedAt: result.publishedAt,
+         displayDate: result.displayDate,
++        featuredImageUrl: result.featuredImageUrl,
++        linkedPosts: result.linkedPosts,
+         updatedAt: result.updatedAt,
+       })
+     },
+diff --git a/apps/web/src/routes/api/v1/changelog/$entryId.ts b/apps/web/src/routes/api/v1/changelog/$entryId.ts
+index 6e72b47cb..68f242e18 100644
+--- a/apps/web/src/routes/api/v1/changelog/$entryId.ts
++++ b/apps/web/src/routes/api/v1/changelog/$entryId.ts
+@@ -35,6 +35,8 @@ const updateChangelogSchema = z.object({
+   publishedAt: apiDateTime().nullable().optional(),
+   displayDate: apiDateTime().nullable().optional(),
+   ...entryExtras,
++  // Also takes this portal's own `/api/storage/...` paths, not only absolute URLs.
++  featuredImageUrl: z.string().max(2048).nullable().optional(),
+   linkedPostIds: z.array(z.string()).optional(),
+   announceOnLauncher: z.boolean().optional(),
+ })
+diff --git a/apps/web/src/routes/api/v1/changelog/__tests__/$entryId.test.ts b/apps/web/src/routes/api/v1/changelog/__tests__/$entryId.test.ts
+index 2910d87ec..f38e690ce 100644
+--- a/apps/web/src/routes/api/v1/changelog/__tests__/$entryId.test.ts
++++ b/apps/web/src/routes/api/v1/changelog/__tests__/$entryId.test.ts
+@@ -223,7 +223,7 @@ describe('PATCH /api/v1/changelog/:entryId — linkedPostIds', () => {
+     expect(mockUpdateChangelog.mock.calls[0][1]).toMatchObject({ linkedPostIds: [] })
+   })
+ 
+-  it('does not send linkedPostIds when the field is omitted', async () => {
++  it('does not send linkedPostIds or featuredImageUrl when the fields are omitted', async () => {
+     const res = await PATCH({
+       request: patchRequest({ title: 'Renamed' }),
+       params: { entryId: ENTRY_ID },
+@@ -232,6 +232,29 @@ describe('PATCH /api/v1/changelog/:entryId — linkedPostIds', () => {
+     expect(res.status).toBe(200)
+     const input = mockUpdateChangelog.mock.calls[0][1] as Record<string, unknown>
+     expect(input).not.toHaveProperty('linkedPostIds')
++    expect(input).not.toHaveProperty('featuredImageUrl')
++    expect(input).not.toHaveProperty('publishState')
++  })
++
++  it('forwards featuredImageUrl (and null to clear) and echoes it on the response', async () => {
++    mockUpdateChangelog.mockResolvedValue({
++      ...baseEntry(),
++      featuredImageUrl: '/api/storage/changelog-images/2026/10/hero.png',
++    })
++
++    const res = await PATCH({
++      request: patchRequest({
++        featuredImageUrl: '/api/storage/changelog-images/2026/10/hero.png',
++      }),
++      params: { entryId: ENTRY_ID },
++    })
++
++    expect(res.status).toBe(200)
++    expect(mockUpdateChangelog.mock.calls[0][1]).toMatchObject({
++      featuredImageUrl: '/api/storage/changelog-images/2026/10/hero.png',
++    })
++    const json = await res.json()
++    expect(json.data.featuredImageUrl).toBe('/api/storage/changelog-images/2026/10/hero.png')
+   })
+ 
+   it('echoes linked posts on the update response', async () => {
+diff --git a/apps/web/src/routes/api/v1/changelog/__tests__/index.test.ts b/apps/web/src/routes/api/v1/changelog/__tests__/index.test.ts
+index d02194953..8e7e047f3 100644
+--- a/apps/web/src/routes/api/v1/changelog/__tests__/index.test.ts
++++ b/apps/web/src/routes/api/v1/changelog/__tests__/index.test.ts
+@@ -61,6 +61,7 @@ function entry(overrides: Record<string, unknown> = {}) {
+     contentJson: null,
+     publishedAt: new Date('2026-01-01T00:00:00.000Z'),
+     displayDate: null,
++    featuredImageUrl: '/api/storage/changelog-images/2026/01/hero.png',
+     createdAt: new Date('2026-01-01T00:00:00.000Z'),
+     updatedAt: new Date('2026-01-01T00:00:00.000Z'),
+     linkedPosts: [LINKED_POST],
+@@ -112,11 +113,12 @@ describe('GET /api/v1/changelog — linked posts', () => {
+ })
+ 
+ describe('POST /api/v1/changelog — linked posts', () => {
+-  it('forwards linkedPostIds to createChangelog and echoes linked posts', async () => {
++  it('forwards linkedPostIds and featuredImageUrl to createChangelog and echoes both', async () => {
+     const res = await POST({
+       request: postRequest({
+         title: 'Dark mode',
+         content: 'We shipped dark mode.',
++        featuredImageUrl: '/api/storage/changelog-images/2026/01/hero.png',
+         linkedPostIds: [POST_A],
+       }),
+     })
+@@ -125,9 +127,11 @@ describe('POST /api/v1/changelog — linked posts', () => {
+     expect(mockCreateChangelog).toHaveBeenCalledTimes(1)
+     expect(mockCreateChangelog.mock.calls[0][0]).toMatchObject({
+       title: 'Dark mode',
++      featuredImageUrl: '/api/storage/changelog-images/2026/01/hero.png',
+       linkedPostIds: [POST_A],
+     })
+     const json = await res.json()
++    expect(json.data.featuredImageUrl).toBe('/api/storage/changelog-images/2026/01/hero.png')
+     expect(json.data.linkedPosts).toEqual([LINKED_POST])
+   })
+ 
+diff --git a/apps/web/src/routes/api/v1/changelog/index.ts b/apps/web/src/routes/api/v1/changelog/index.ts
+index c1a6b7c83..a82e85c79 100644
+--- a/apps/web/src/routes/api/v1/changelog/index.ts
++++ b/apps/web/src/routes/api/v1/changelog/index.ts
+@@ -33,6 +33,8 @@ const createChangelogSchema = z.object({
+   publishedAt: apiDateTime().optional(),
+   ...entryExtras,
+   displayDate: apiDateTime().nullable().optional(),
++  // Also takes this portal's own `/api/storage/...` paths, not only absolute URLs.
++  featuredImageUrl: z.string().max(2048).nullable().optional(),
+   linkedPostIds: z.array(z.string()).optional(),
+   announceOnLauncher: z.boolean().optional(),
+ })
+diff --git a/apps/web/src/routes/api/v1/help-center/articles/$articleId.feedback.ts b/apps/web/src/routes/api/v1/help-center/articles/$articleId.feedback.ts
+index f3594835c..69b1ff9f0 100644
+--- a/apps/web/src/routes/api/v1/help-center/articles/$articleId.feedback.ts
++++ b/apps/web/src/routes/api/v1/help-center/articles/$articleId.feedback.ts
+@@ -44,11 +44,20 @@ export const Route = createFileRoute('/api/v1/help-center/articles/$articleId/fe
+             })
+           }
+ 
+-          await recordArticleFeedback(
+-            articleId,
+-            parsed.data.helpful,
+-            access.auth.principalId as PrincipalId
+-          )
++          if (access.manages) {
++            await recordArticleFeedback(
++              articleId,
++              parsed.data.helpful,
++              access.auth.principalId as PrincipalId,
++              { skipPublicCheck: true }
++            )
++          } else {
++            await recordArticleFeedback(
++              articleId,
++              parsed.data.helpful,
++              access.auth.principalId as PrincipalId
++            )
++          }
+ 
+           return successResponse({ success: true })
+         } catch (error) {
