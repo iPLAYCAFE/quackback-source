@@ -14,6 +14,7 @@ The upstream source together with these patches is the source of the program you
 
 | Release | Served at | Upstream | Patches |
 | --- | --- | --- | --- |
+| [`0.18.0-ipc.unified55-20261225`](releases/0.18.0-ipc.unified55-20261225/) | next image: `unified54` on a newer upstream commit, plus patch 36 | `main` (`v0.18.0+`, `#2410`) at `5524b328a1628045cfa7d7a02654e2168c93aafd` | 26 in order + `post-apply.py`: all 26 published (`complete: true`) |
 | [`0.18.0-ipc.unified54-20261225`](releases/0.18.0-ipc.unified54-20261225/) | all six portals from the evening of 2026-12-25: `unified53` plus patches 33 to 35 | `main` (`v0.18.0+`, `#2396`) at `1a273bdde7143de3addf45bc6394002575efa7f9` | 25 in order + `post-apply.py`: all 25 published (`complete: true`) |
 | [`0.18.0-ipc.unified53-20261225`](releases/0.18.0-ipc.unified53-20261225/) | all six portals on 2026-12-25: the patches of `unified52` on a newer upstream commit | `main` (`v0.18.0+`, `#2396`) at `1a273bdde7143de3addf45bc6394002575efa7f9` | 22 in order + `post-apply.py`: all 22 published (`complete`) |
 | [`0.18.0-ipc.unified52-20261223`](releases/0.18.0-ipc.unified52-20261223/) | all six portals, 2026-12-23 to 2026-12-25: `unified50` plus patch 32 (host-made sessions cannot change sign-in methods) | `main` (`v0.18.0+`, `#2021`) at `8ffbea1ea9c7d9ec5b298dac6cf1a5570229c84f` | 22 in order + `post-apply.py`: all 22 published (`complete`) |
