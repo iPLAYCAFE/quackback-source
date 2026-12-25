@@ -245,7 +245,7 @@
       "order": 25,
       "file": "patches/35-erase-invitations-and-status-requests.patch",
       "overlayId": "erase-invitations-and-status-requests",
-      "sha256": "2ee6502c5f47d2353d0ed17e94970f2fa22d5090e6b6118fc65fe9d2bceae3ca",
+      "sha256": "fb289645deea93c02599d5dbc1c4bacb9216d9879098fd1251dc053f241f701e",
       "summary": "support-erase also deletes the invitations (with their links) and the status page requests that hold one of the person's addresses, and counts them in the plan",
       "status": "public",
       "published": true
