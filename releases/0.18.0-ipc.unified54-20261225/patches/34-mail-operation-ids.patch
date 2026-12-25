@@ -1,0 +1,455 @@
+diff --git a/apps/web/src/lib/server/domains/channel-accounts/sending-address.ts b/apps/web/src/lib/server/domains/channel-accounts/sending-address.ts
+index b663512801fead1ca5872c4c9e40a3a5a2f1e597..7bb575b12c5ed5ec472acf41f2b8fdc4d264bded 100644
+--- a/apps/web/src/lib/server/domains/channel-accounts/sending-address.ts
++++ b/apps/web/src/lib/server/domains/channel-accounts/sending-address.ts
+@@ -13,7 +13,9 @@
+  * A domain lives while an address uses it. Removing the last address on one
+  * says so, and the person decides whether the domain goes too.
+  */
++import { randomUUID } from 'node:crypto'
+ import { sendRawEmail } from '@quackback/email'
++import { withEmailOperationId } from '@quackback/email/idempotency'
+ import { addressDomain } from '@quackback/email/ses'
+ import { getSesDomainIdentity } from '@quackback/email/ses-identity'
+ import type { ChannelAccountId, SendingDomainId, TeamId, UserId } from '@quackback/ids'
+@@ -330,13 +332,16 @@ export async function sendTestEmail(input: {
+   const from = name ? withSendingDisplayName(permitted, name) : permitted
+ 
+   const text = `This is a test from ${address}. If you're reading it, email can be sent from this address.`
+-  const result = await sendRawEmail({
+-    from,
+-    to,
+-    subject: `Test email from ${address}`,
+-    text,
+-    html: `<p>${text}</p>`,
+-  })
++  // Each press of the button is a test of its own.
++  const result = await withEmailOperationId('sending-address-test', randomUUID(), () =>
++    sendRawEmail({
++      from,
++      to,
++      subject: `Test email from ${address}`,
++      text,
++      html: `<p>${text}</p>`,
++    })
++  )
+   if (!result.sent) {
+     log.warn({ reason: result.reason }, 'test email not sent')
+     throw new SendingDomainRefusedError("The test email couldn't be sent. Try again in a minute.")
+diff --git a/apps/web/src/lib/server/domains/channel-accounts/sending-domain-notify.ts b/apps/web/src/lib/server/domains/channel-accounts/sending-domain-notify.ts
+index 00c7846a37b21c2699b3a6eb4b45223d7e8226d2..19402a30e3102410a1ab2df43f28ca7875873eee 100644
+--- a/apps/web/src/lib/server/domains/channel-accounts/sending-domain-notify.ts
++++ b/apps/web/src/lib/server/domains/channel-accounts/sending-domain-notify.ts
+@@ -10,7 +10,9 @@
+  * reports; the ownership warning also says whether it was delivered, so its
+  * caller can try again.
+  */
++import { randomUUID } from 'node:crypto'
+ import type { PrincipalId, UserId } from '@quackback/ids'
++import { withEmailOperationId } from '@quackback/email/idempotency'
+ import type { EmailLocale, SendingDomainAttentionProblem } from '@quackback/email'
+ import type { AccountEmail } from '@quackback/email/recipient'
+ import {
+@@ -258,7 +260,10 @@ export async function emailEachManager(
+     due += 1
+     try {
+       const i18n = await recipientEmailLocale({ principalId: manager.principalId })
+-      await send(to, { ...shared, i18n })
++      // One notice per call: the watch that tries again decides that it is due again.
++      await withEmailOperationId('manager-notice', randomUUID(), () =>
++        send(to, { ...shared, i18n })
++      )
+       sent += 1
+     } catch (err) {
+       log.warn({ err, ...failure.logContext, principal_id: manager.principalId }, failure.message)
+diff --git a/apps/web/src/lib/server/domains/channels/email.ts b/apps/web/src/lib/server/domains/channels/email.ts
+index 1c915f177837146ea3ed763dd7cbeaf5085e1cfd..d80ad1cca443f6578828310105b56e1c052386f2 100644
+--- a/apps/web/src/lib/server/domains/channels/email.ts
++++ b/apps/web/src/lib/server/domains/channels/email.ts
+@@ -1,3 +1,4 @@
++import { withEmailOperationId } from '@quackback/email/idempotency'
+ import { deliverAgentMessageOnChannel } from './deliver-agent-message'
+ import type { ChannelAdapter } from './types'
+ 
+@@ -33,17 +34,20 @@ export const emailAdapter: ChannelAdapter = {
+ 
+     const { sendCsatRequestEmail } = await import('@quackback/email')
+     const { recipientEmailLocale } = await import('@/lib/server/email/email-locale')
+-    const result = await sendCsatRequestEmail({
+-      to: ctx.recipient,
+-      i18n: await recipientEmailLocale({ principalId: ctx.visitorPrincipalId }),
+-      promptText: ctx.promptText,
+-      ratingUrls: ctx.ratingUrls,
+-      workspaceName: ctx.workspaceName,
+-      logoUrl: ctx.logoUrl ?? undefined,
+-      conversationSubject: ctx.conversationSubject ?? undefined,
+-      ...envelope,
+-      conversationId: ctx.conversationId,
+-    })
++    const i18n = await recipientEmailLocale({ principalId: ctx.visitorPrincipalId })
++    const result = await withEmailOperationId('conversation-csat', ctx.messageId, () =>
++      sendCsatRequestEmail({
++        to: ctx.recipient,
++        i18n,
++        promptText: ctx.promptText,
++        ratingUrls: ctx.ratingUrls,
++        workspaceName: ctx.workspaceName,
++        logoUrl: ctx.logoUrl ?? undefined,
++        conversationSubject: ctx.conversationSubject ?? undefined,
++        ...envelope,
++        conversationId: ctx.conversationId,
++      })
++    )
+     await recordSent(ctx.conversationId, envelope.messageId, result)
+   },
+ }
+diff --git a/apps/web/src/lib/server/domains/channels/types.ts b/apps/web/src/lib/server/domains/channels/types.ts
+index 7f74b3760dd5bfa07db9344db757fb015dccfbe9..71cae7849b9a3c64cc93c3f94a1ec9e67f4ee97b 100644
+--- a/apps/web/src/lib/server/domains/channels/types.ts
++++ b/apps/web/src/lib/server/domains/channels/types.ts
+@@ -32,6 +32,8 @@ export interface AgentMessageDeliveryCtx {
+ }
+ 
+ export interface CsatDeliveryCtx {
++  /** The message that asks for the rating: one request, however often it is tried. */
++  messageId?: ConversationMessageId
+   conversationId: ConversationId
+   visitorPrincipalId: PrincipalId
+   recipient: string
+diff --git a/apps/web/src/lib/server/domains/conversation/conversation.email-cold-inbound.ts b/apps/web/src/lib/server/domains/conversation/conversation.email-cold-inbound.ts
+index cac3f014f304a9ae9c26674edba53c3fd0c149a2..6f9d8798c92fcc14a5ef81bb74fabd57f120af94 100644
+--- a/apps/web/src/lib/server/domains/conversation/conversation.email-cold-inbound.ts
++++ b/apps/web/src/lib/server/domains/conversation/conversation.email-cold-inbound.ts
+@@ -331,6 +331,7 @@ export async function createEmailConversation(input: {
+   // nobody who was away from the inbox.
+   const { notifyVisitorMessage } = await import('./conversation.notify')
+   void notifyVisitorMessage({
++    messageId: message!.id,
+     conversation,
+     content: content || (attachments[0] ? attachments[0].name : ''),
+     contentJson: safeContentJson,
+diff --git a/apps/web/src/lib/server/domains/conversation/conversation.notify.ts b/apps/web/src/lib/server/domains/conversation/conversation.notify.ts
+index c232638f08b37c759cc87f7c6a30c30a0ecb4e2e..27922c04b05188a14153ded5cc3b55c072861d6c 100644
+--- a/apps/web/src/lib/server/domains/conversation/conversation.notify.ts
++++ b/apps/web/src/lib/server/domains/conversation/conversation.notify.ts
+@@ -404,7 +404,9 @@ export async function notifyVisitorMessage(opts: {
+           let message: Omit<Parameters<typeof sendConversationMessageEmail>[0], 'to'> | undefined
+           return withEmailOperationId(
+             'conversation-team',
+-            opts.messageId ? `${opts.conversation.id}:${opts.messageId}:${t.principalId}` : undefined,
++            opts.messageId
++              ? `${opts.conversation.id}:${opts.messageId}:${t.principalId}`
++              : undefined,
+             () =>
+               deliverInboundNotification(provider, async () => {
+                 message ??= {
+@@ -579,8 +581,11 @@ export async function sendVisitorConversationEmail(opts: {
+   // the same reason the threading is minted there: a provider that accepted an
+   // attempt we saw fail then delivers the retry as the same message, not a
+   // second one.
+-  const operation=opts.messageId?`conversation-email:${opts.conversationId}:${opts.messageId}:${opts.visitorPrincipalId}`:undefined
+-  const key=operation??(process.env.EMAIL_SIDECAR_URL?undefined:`conversation-email:${randomUUID()}`)
++  const operation = opts.messageId
++    ? `conversation-email:${opts.conversationId}:${opts.messageId}:${opts.visitorPrincipalId}`
++    : undefined
++  const key =
++    operation ?? (process.env.EMAIL_SIDECAR_URL ? undefined : `conversation-email:${randomUUID()}`)
+   const result = await withEmailIdempotencyKey(key, () =>
+     sendWithRetry(opts.conversationId, () =>
+       sendConversationMessageEmail({
+@@ -906,7 +911,8 @@ export async function notifyConversationStarted(opts: {
+  */
+ export async function notifyCsatRequestEmail(
+   conversationId: ConversationId,
+-  promptText: string
++  promptText: string,
++  messageId?: ConversationMessageId
+ ): Promise<void> {
+   try {
+     const [conv] = await db
+@@ -960,6 +966,7 @@ export async function notifyCsatRequestEmail(
+     ]
+ 
+     await requireChannelAdapter(conv.channel).deliverCsatRequest({
++      messageId,
+       conversationId,
+       visitorPrincipalId,
+       recipient: recipient ?? '',
+diff --git a/apps/web/src/lib/server/domains/onboarding/install-instructions.ts b/apps/web/src/lib/server/domains/onboarding/install-instructions.ts
+index 98a2d900f676663fe976042fad5b04f43a749b4c..831e7c543c76d3644a4813dbc307ee7bfb5a705d 100644
+--- a/apps/web/src/lib/server/domains/onboarding/install-instructions.ts
++++ b/apps/web/src/lib/server/domains/onboarding/install-instructions.ts
+@@ -1,4 +1,6 @@
++import { randomUUID } from 'node:crypto'
+ import type { PrincipalId, UserId } from '@quackback/ids'
++import { withEmailOperationId } from '@quackback/email/idempotency'
+ 
+ /** Shared dashboard and API rate limit, language selection and activation. */
+ export async function sendInstructions(
+@@ -29,13 +31,16 @@ export async function sendInstructions(
+     .where(sql`lower(${user.email}) = ${data.email.trim().toLowerCase()}`)
+     .limit(1)
+   const i18n = await recipientEmailLocale({ userId: known ? known.id : auth.user.id })
+-  const result = await sendMessengerInstallEmail({
+-    to: data.email,
+-    i18n,
+-    senderName: auth.user.name || auth.user.email,
+-    workspaceName: auth.settings.name,
+-    // The short snippet: no comments for a one-line mail client to break.
+-    snippet: buildWidgetLoaderSnippet(getBaseUrl()),
+-  })
++  // Each press of the button is a send of its own.
++  const result = await withEmailOperationId('messenger-install', randomUUID(), () =>
++    sendMessengerInstallEmail({
++      to: data.email,
++      i18n,
++      senderName: auth.user.name || auth.user.email,
++      workspaceName: auth.settings.name,
++      // The short snippet: no comments for a one-line mail client to break.
++      snippet: buildWidgetLoaderSnippet(getBaseUrl()),
++    })
++  )
+   return { sent: result.sent }
+ }
+diff --git a/apps/web/src/lib/server/domains/onboarding/onboarding-emails.ts b/apps/web/src/lib/server/domains/onboarding/onboarding-emails.ts
+index 9995867c7a673db81a22f87358f6026bfff28ffd..bf550102fc2504a18a7003b568a2ef49e0abaecd 100644
+--- a/apps/web/src/lib/server/domains/onboarding/onboarding-emails.ts
++++ b/apps/web/src/lib/server/domains/onboarding/onboarding-emails.ts
+@@ -10,6 +10,7 @@
+  */
+ import { randomUUID } from 'crypto'
+ import type { PrincipalId } from '@quackback/ids'
++import { withEmailOperationId } from '@quackback/email/idempotency'
+ import {
+   db,
+   eq,
+@@ -260,7 +261,10 @@ export async function sendOnboardingEmail(
+   const base = getBaseUrl()
+   const unsubscribe = await unsubscribeUrl(principalId, base)
+   try {
+-    await deliver(kind, context, base, unsubscribe)
++    // Once per person and kind, whatever the job's attempts.
++    await withEmailOperationId('onboarding', `${kind}:${principalId}`, () =>
++      deliver(kind, context, base, unsubscribe)
++    )
+   } catch (error) {
+     // Nothing went out: release the claim so the job's retry can send it.
+     await db
+diff --git a/apps/web/src/lib/server/domains/plan-limits/plan-limits.emails.ts b/apps/web/src/lib/server/domains/plan-limits/plan-limits.emails.ts
+index 6e5eb3ea13fe7e8803e0e3766f41ab12f2700e77..f1e571042de117ee4cac457008eb1deb383dc958 100644
+--- a/apps/web/src/lib/server/domains/plan-limits/plan-limits.emails.ts
++++ b/apps/web/src/lib/server/domains/plan-limits/plan-limits.emails.ts
+@@ -19,6 +19,7 @@ import type {
+   PlanLimitsEmailKind as EmailKind,
+   PlanLimitsEmailRow,
+ } from '@quackback/email'
++import { withEmailOperationId } from '@quackback/email/idempotency'
+ import type { AccountEmail } from '@quackback/email/recipient'
+ import { logger } from '@/lib/server/logger'
+ import { PERMISSIONS } from '@/lib/shared/permissions'
+@@ -237,12 +238,14 @@ export async function sendPlanLimitsEmails(
+     try {
+       // Each billing manager reads it in their own language.
+       const i18n = await recipientEmailLocale({ principalId })
+-      await sendPlanLimitsEmail({
+-        to,
+-        ...props,
+-        ...deadlineText(deadlineAt, now, i18n.lang),
+-        i18n,
+-      })
++      await withEmailOperationId('plan-limits', `${kind}:${view.since}:${principalId}`, () =>
++        sendPlanLimitsEmail({
++          to,
++          ...props,
++          ...deadlineText(deadlineAt, now, i18n.lang),
++          i18n,
++        })
++      )
+       sent.push(principalId)
+     } catch (err) {
+       failed.push(principalId)
+diff --git a/apps/web/src/lib/server/domains/status/status.email-subscription.ts b/apps/web/src/lib/server/domains/status/status.email-subscription.ts
+index cca73c2d4263a088670903898533998e0a918355..d1a22718486db975bd62e138f0e0ab002c9492a6 100644
+--- a/apps/web/src/lib/server/domains/status/status.email-subscription.ts
++++ b/apps/web/src/lib/server/domains/status/status.email-subscription.ts
+@@ -15,6 +15,7 @@
+  */
+ import { earlierRows } from '@/lib/server/pagination'
+ import { createHash, randomBytes } from 'node:crypto'
++import { withEmailOperationId } from '@quackback/email/idempotency'
+ import {
+   db,
+   and,
+@@ -203,16 +204,18 @@ async function sendConfirmEmail(
+     recipientEmailLocale({ email }),
+     resolveSender({ surface: 'status' }),
+   ])
+-  await sendStatusSubscribeConfirmEmail({
+-    to: email,
+-    workspaceName: context.workspaceName,
+-    scope,
+-    confirmUrl,
+-    logoUrl: context.logoUrl ?? undefined,
+-    i18n,
+-    from: sender?.from,
+-    fromDisplayName: sender?.senderName ?? undefined,
+-  })
++  await withEmailOperationId('status-subscribe-confirm', token, () =>
++    sendStatusSubscribeConfirmEmail({
++      to: email,
++      workspaceName: context.workspaceName,
++      scope,
++      confirmUrl,
++      logoUrl: context.logoUrl ?? undefined,
++      i18n,
++      from: sender?.from,
++      fromDisplayName: sender?.senderName ?? undefined,
++    })
++  )
+ }
+ 
+ /** What the email and the confirm page say the subscription is for. */
+diff --git a/apps/web/src/lib/server/domains/workflows/__tests__/action.executor.test.ts b/apps/web/src/lib/server/domains/workflows/__tests__/action.executor.test.ts
+index 37be063971a929cb226e03733b8c2dfa38ff00c6..092246d89e6b3cef2db37b609e976351026ca750 100644
+--- a/apps/web/src/lib/server/domains/workflows/__tests__/action.executor.test.ts
++++ b/apps/web/src/lib/server/domains/workflows/__tests__/action.executor.test.ts
+@@ -933,7 +933,12 @@ describe('applyAction', () => {
+ 
+       const result = await applyAction(csatAction, ctx)
+       expect(result).toMatchObject({ label: 'sent csat block' })
+-      expect(notifyCsatRequestEmail).toHaveBeenCalledWith(conversationId, 'How did we do?')
++      expect(notifyCsatRequestEmail).toHaveBeenCalledWith(
++        conversationId,
++        'How did we do?',
++        // The asking message: the identity of this one send.
++        expect.any(String)
++      )
+     })
+ 
+     it('never fails the block send when notifyCsatRequestEmail itself throws (best-effort)', async () => {
+diff --git a/apps/web/src/lib/server/domains/workflows/action.executor.ts b/apps/web/src/lib/server/domains/workflows/action.executor.ts
+index 958d2338f96c791212042e2d4d92062a21f38261..d887256459bdd400b6569b1d97c41975e047ff62 100644
+--- a/apps/web/src/lib/server/domains/workflows/action.executor.ts
++++ b/apps/web/src/lib/server/domains/workflows/action.executor.ts
+@@ -572,7 +572,8 @@ async function sendBlock(
+         await import('@/lib/server/domains/conversation/conversation.notify')
+       await notifyCsatRequestEmail(
+         conversationId,
+-        resolvedBody ? tiptapJsonToText(resolvedBody) : ''
++        resolvedBody ? tiptapJsonToText(resolvedBody) : '',
++        messageDTO.id
+       )
+     } catch (err) {
+       log.warn({ err, conversationId }, 'csat request email failed')
+diff --git a/apps/web/src/lib/server/email/__tests__/mail-operation-coverage.test.ts b/apps/web/src/lib/server/email/__tests__/mail-operation-coverage.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1dfeffa9be0908d72dcb74c4ec8f3dd345baa4e3
+--- /dev/null
++++ b/apps/web/src/lib/server/email/__tests__/mail-operation-coverage.test.ts
+@@ -0,0 +1,55 @@
++import { readdirSync, readFileSync } from 'node:fs'
++import path from 'node:path'
++import { expect, it } from 'vitest'
++import * as mail from '@quackback/email'
++
++/**
++ * The mail sidecar refuses a send that names no operation, before any network
++ * call, and most callers only log that. So every place that calls a sender
++ * must open an operation, or be listed here with who does. It looks at files,
++ * not calls: a second sender in a file that opens one is for the reviewer.
++ */
++const NAMED_ELSEWHERE: Record<string, string> = {
++  'auth/email-signin.ts': 'runMailIssuance opens one around the whole delivery',
++  'domains/domain-proof/domain-ownership-notify.ts': 'emailEachManager opens one per recipient',
++  'domains/onboarding/try-it.ts': 'functions/try-it.ts opens one for each press of the button',
++}
++
++const SERVER = path.resolve(__dirname, '../..')
++const EMAIL = readFileSync(
++  path.resolve(SERVER, '../../../../../packages/email/src/index.ts'),
++  'utf8'
++)
++const senders = Object.keys(mail).filter((name) => /^send\w*Email$/.test(name))
++/** Senders that name their own operation from what they are given. */
++const selfNaming = new Set(
++  senders.filter((name) => new RegExp(`withEmailOperationId\\(["']${name}["']`).test(EMAIL))
++)
++
++function sources(dir: string): string[] {
++  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
++    const full = path.join(dir, entry.name)
++    if (entry.isDirectory()) return entry.name === '__tests__' ? [] : sources(full)
++    return /\.ts$/.test(entry.name) && !/\.(test|d)\.ts$/.test(entry.name) ? [full] : []
++  })
++}
++
++it('names an operation wherever an email is sent', () => {
++  const unnamed: string[] = []
++  const listed = new Set<string>()
++  for (const file of sources(SERVER)) {
++    const text = readFileSync(file, 'utf8')
++    if (!text.includes('@quackback/email')) continue
++    const used = senders.filter(
++      (name) =>
++        !selfNaming.has(name) && new RegExp(`(?<!function )\\b${name}\\(|\\(${name},`).test(text)
++    )
++    if (used.length === 0) continue
++    const name = path.relative(SERVER, file).split(path.sep).join('/')
++    if (NAMED_ELSEWHERE[name]) listed.add(name)
++    else if (!/withEmail(OperationId|IdempotencyKey)\(/.test(text)) unnamed.push(name)
++  }
++  expect(unnamed).toEqual([])
++  expect([...listed].sort()).toEqual(Object.keys(NAMED_ELSEWHERE).sort())
++  expect(selfNaming.size).toBeGreaterThan(4)
++})
+diff --git a/apps/web/src/lib/server/email/email-preview.ts b/apps/web/src/lib/server/email/email-preview.ts
+index 4dff2411e924086d8249fab5c785c79774d04008..e185ff04ab4736624679b251ee59397ae15b6de4 100644
+--- a/apps/web/src/lib/server/email/email-preview.ts
++++ b/apps/web/src/lib/server/email/email-preview.ts
+@@ -14,7 +14,9 @@
+  * from" line), and a test may be sent only of an email the viewer can switch
+  * (an always-sent one only by settings.manage).
+  */
++import { randomUUID } from 'node:crypto'
+ import type { UserId } from '@quackback/ids'
++import { withEmailOperationId } from '@quackback/email/idempotency'
+ import { getEmailPurpose, isEmailPurposeId, type EmailPurposeId } from '@quackback/email/purposes'
+ import { getBaseUrl } from '@/lib/server/config'
+ import { db } from '@/lib/server/db'
+@@ -235,7 +237,10 @@ export async function sendEmailTestToSelf(
+     import('@quackback/email/samples'),
+   ])
+   const ctx = await sampleContext(id, { ...viewer, email: to }, input, true)
+-  const { result, subject } = await sendTestEmail(to, () => emailSample(id, index)(ctx))
++  // Each press of the button is a test of its own.
++  const { result, subject } = await withEmailOperationId('template-test', randomUUID(), () =>
++    sendTestEmail(to, () => emailSample(id, index)(ctx))
++  )
+   const sent = (result as { sent?: boolean } | undefined)?.sent === true
+   log.info({ purpose: id, template: index, sent }, 'email test send')
+   if (!sent) return { ok: false, code: 'NOT_SENT' }
+diff --git a/apps/web/src/lib/server/functions/try-it.ts b/apps/web/src/lib/server/functions/try-it.ts
+index 7fd7024ec4915755fea9a7ea68fe6de6c5ed2f5f..a6b8fff84a46a534b3245b05ef181f83d3e8825b 100644
+--- a/apps/web/src/lib/server/functions/try-it.ts
++++ b/apps/web/src/lib/server/functions/try-it.ts
+@@ -3,7 +3,9 @@
+  * test customer. Each returns where to look next; the step finishes when the
+  * caller does the part that matters there (see domains/onboarding/try-it.ts).
+  */
++import { randomUUID } from 'node:crypto'
+ import { createServerFn } from '@tanstack/react-start'
++import { withEmailOperationId } from '@quackback/email/idempotency'
+ import type { PrincipalId, UserId } from '@quackback/ids'
+ import { PERMISSIONS } from '@/lib/shared/permissions'
+ import { ValidationError } from '@/lib/shared/errors'
+@@ -40,6 +42,9 @@ export const sendTestStatusEmailFn = createServerFn({ method: 'POST' }).handler(
+   const owner = await ownerFrom(auth)
+   if (!owner.email) throw new ValidationError('NO_EMAIL', 'Your account has no email address')
+   const { sendTestStatusEmail } = await import('@/lib/server/domains/onboarding/try-it')
+-  await sendTestStatusEmail({ ...owner, email: owner.email })
++  // Each press of the button is a test of its own.
++  await withEmailOperationId('status-email-test', randomUUID(), () =>
++    sendTestStatusEmail({ ...owner, email: owner.email })
++  )
+   return { sentTo: owner.email }
+ })

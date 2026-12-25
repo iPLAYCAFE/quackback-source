@@ -1,0 +1,3635 @@
+diff --git a/apps/web/scripts/support-erase.ts b/apps/web/scripts/support-erase.ts
+new file mode 100644
+index 000000000..a13446f1f
+--- /dev/null
++++ b/apps/web/scripts/support-erase.ts
+@@ -0,0 +1,105 @@
++/**
++ * `support-erase` — erase one person's support data (iPLAYCAFE overlay).
++ *
++ * ```
++ * bun /app/support-erase.mjs plan  --external-id <sub> [--email <address>] [--delete-posts] [--include-removed-threads]
++ * bun /app/support-erase.mjs apply <the same selector and flags> --token <plan token>
++ * ```
++ *
++ * `plan` reads only and prints counts plus the token; `apply` erases only when
++ * the token still matches (see support-erasure.ts). Output is counts, the
++ * token and refusal or error classes, never content, names or addresses.
++ * Single-workspace installs only.
++ *
++ * Exit codes: 0 done, 1 refused or failed, 2 the invocation was wrong.
++ */
++import {
++  applySupportErasure,
++  planSupportErasure,
++  SupportErasureRefused,
++} from '@/lib/server/domains/conversation/support-erasure'
++import {
++  normaliseSelector,
++  type SupportErasureSelector,
++} from '@/lib/server/domains/conversation/support-data'
++
++const USAGE =
++  'support-erase <plan|apply> --external-id <sub> | --email <address> ' +
++  '[--delete-posts] [--include-removed-threads] [--token <token>]'
++const FLAGS = ['delete-posts', 'include-removed-threads']
++const VALUES = ['external-id', 'email', 'token']
++
++function parse(argv: string[]) {
++  const [command, ...rest] = argv
++  if (command !== 'plan' && command !== 'apply') throw new Error('command must be plan or apply')
++  const opts: Record<string, string | true> = {}
++  for (let i = 0; i < rest.length; i += 1) {
++    const arg = rest[i]!
++    if (!arg.startsWith('--')) throw new Error(`unexpected argument ${arg}`)
++    const name = arg.slice(2)
++    if (name in opts) throw new Error(`--${name} given twice`)
++    if (FLAGS.includes(name)) {
++      opts[name] = true
++    } else if (VALUES.includes(name)) {
++      const value = rest[i + 1]
++      if (value === undefined || value.startsWith('--')) throw new Error(`--${name} needs a value`)
++      opts[name] = value
++      i += 1
++    } else {
++      throw new Error(`unknown option --${name}`)
++    }
++  }
++  const selector: SupportErasureSelector = {
++    externalId: typeof opts['external-id'] === 'string' ? opts['external-id'] : undefined,
++    email: typeof opts.email === 'string' ? opts.email : undefined,
++    deletePosts: opts['delete-posts'] === true,
++    includeRemovedThreads: opts['include-removed-threads'] === true,
++  }
++  normaliseSelector(selector) // throws on an empty or malformed selector
++  const token = typeof opts.token === 'string' ? opts.token.trim() : undefined
++  if (command === 'apply' && !token) throw new Error('apply needs --token from a plan')
++  if (command === 'plan' && token) throw new Error('plan takes no --token')
++  return { command, selector, token }
++}
++
++async function main(): Promise<number> {
++  if (process.env.QUACKBACK_TENANCY === 'pooled') {
++    console.error(JSON.stringify({ refused: 'pooled tenancy is not supported' }))
++    return 2
++  }
++  let parsed
++  try {
++    parsed = parse(process.argv.slice(2))
++  } catch (err) {
++    console.error(`${(err as Error).message}\n${USAGE}`)
++    return 2
++  }
++  try {
++    const plan =
++      parsed.command === 'plan'
++        ? await planSupportErasure(parsed.selector)
++        : await applySupportErasure(parsed.selector, parsed.token!)
++    console.log(JSON.stringify({ command: parsed.command, ...plan }, null, 2))
++    return plan.refused && parsed.command === 'plan' ? 1 : 0
++  } catch (err) {
++    if (err instanceof SupportErasureRefused) {
++      console.error(JSON.stringify({ command: parsed.command, refused: err.message }))
++      return 1
++    }
++    // The class and a Postgres error code at most: messages can quote row data.
++    const code = (err as { code?: unknown }).code
++    console.error(
++      JSON.stringify({
++        command: parsed.command,
++        failed: (err as Error).name,
++        code: typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? code : undefined,
++      })
++    )
++    return 1
++  }
++}
++
++main().then(
++  (code) => process.exit(code),
++  () => process.exit(1)
++)
+diff --git a/apps/web/src/components/admin/channels/email-transport-card.tsx b/apps/web/src/components/admin/channels/email-transport-card.tsx
+index f23b71a8d..987dce6ca 100644
+--- a/apps/web/src/components/admin/channels/email-transport-card.tsx
++++ b/apps/web/src/components/admin/channels/email-transport-card.tsx
+@@ -10,6 +10,7 @@ function TransportValue({ children }: { children: string }) {
+ 
+ /** The provider's product name; a server with none prints mail to its log. */
+ const OUTBOUND_LABEL = {
++  sidecar: 'Sidecar',
+   ses: 'Amazon SES',
+   smtp: 'SMTP',
+   resend: 'Resend',
+diff --git a/apps/web/src/components/auth/__tests__/use-email-signin.test.ts b/apps/web/src/components/auth/__tests__/use-email-signin.test.ts
+index 9fe32bca4..5ed9c7cc8 100644
+--- a/apps/web/src/components/auth/__tests__/use-email-signin.test.ts
++++ b/apps/web/src/components/auth/__tests__/use-email-signin.test.ts
+@@ -7,7 +7,7 @@
+  * was invisible; on a page that stays mounted it is a screen that has signed
+  * you in and still says it is working.
+  */
+-import { describe, it, expect, vi, beforeEach } from 'vitest'
++import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+ import { renderHook, act, waitFor } from '@testing-library/react'
+ 
+ const hoisted = vi.hoisted(() => ({ emailOtp: vi.fn() }))
+@@ -23,6 +23,34 @@ const wrapper = ({ children }: { children: ReactNode }) =>
+   createElement(IntlProvider, { locale: 'en' }, children)
+ 
+ beforeEach(() => vi.clearAllMocks())
++afterEach(() => vi.unstubAllGlobals())
++
++it('reuses one mail occurrence across a transport retry and renews only for a new confirmed request', async () => {
++  const ids: string[] = []
++  let calls = 0
++  vi.stubGlobal(
++    'fetch',
++    vi.fn(async (_url: string, init: RequestInit) => {
++      ids.push(JSON.parse(init.body as string).operationId)
++      if (calls++ === 0) throw Error('synthetic lost response')
++      return Response.json({ ok: true })
++    })
++  )
++  const { result } = renderHook(() => useEmailSignin({ callbackUrl: '/', onSuccess: () => {} }), {
++    wrapper,
++  })
++  await act(async () => {
++    await result.current.requestEmail('user@example.test')
++  })
++  await act(async () => {
++    await result.current.requestEmail('user@example.test')
++  })
++  await act(async () => {
++    await result.current.requestEmail('user@example.test')
++  })
++  expect(ids[0]).toBe(ids[1])
++  expect(ids[2]).not.toBe(ids[1])
++})
+ 
+ describe('useEmailSignin.verify', () => {
+   it('stops loading once the code is accepted', async () => {
+diff --git a/apps/web/src/components/auth/use-email-signin.ts b/apps/web/src/components/auth/use-email-signin.ts
+index 6b96aec86..dec1e8ec1 100644
+--- a/apps/web/src/components/auth/use-email-signin.ts
++++ b/apps/web/src/components/auth/use-email-signin.ts
+@@ -64,6 +64,7 @@ export function useEmailSignin({
+   // Sticky per-flow override so `resend` re-sends the same kind of email
+   // (e.g. a link-conflict recovery link keeps pointing at /auth/link-sso).
+   const callbackOverrideRef = useRef<string | null>(null)
++  const pendingOccurrenceRef=useRef<{payload:string;id:string}|null>(null)
+ 
+   useEffect(() => {
+     if (resendCooldown <= 0) return
+@@ -78,17 +79,21 @@ export function useEmailSignin({
+     setError('')
+     setLoading(true)
+     if (callbackUrlOverride !== undefined) callbackOverrideRef.current = callbackUrlOverride
++    const callbackURL=callbackOverrideRef.current??callbackUrl
++    const payload=JSON.stringify({email:email.trim().toLowerCase(),callbackURL})
++    if(pendingOccurrenceRef.current?.payload!==payload||Date.now()-Number(pendingOccurrenceRef.current.id.split('.')[0])>10*60000)pendingOccurrenceRef.current={payload,id:`${Date.now()}.${crypto.randomUUID()}`}
+     try {
+       const res = await fetch('/api/auth/portal-signin', {
+         method: 'POST',
+         headers: { 'content-type': 'application/json' },
+-        body: JSON.stringify({ email, callbackURL: callbackOverrideRef.current ?? callbackUrl }),
++        body: JSON.stringify({ email, callbackURL,operationId:pendingOccurrenceRef.current.id }),
+       })
+       if (!res.ok) {
+         const body = (await res.json().catch(() => ({}))) as { error?: string }
+         throw new Error(body.error || 'Failed to send sign-in email')
+       }
+       setResendCooldown(60)
++      pendingOccurrenceRef.current=null
+       return { ok: true }
+     } catch (err) {
+       const message = err instanceof Error ? err.message : 'Failed to send sign-in email'
+@@ -147,6 +152,7 @@ export function useEmailSignin({
+     setError('')
+     setCode('')
+     callbackOverrideRef.current = null
++    pendingOccurrenceRef.current=null
+   }
+ 
+   return {
+diff --git a/apps/web/src/lib/server/auth/__tests__/mail-issuance-flow.test.ts b/apps/web/src/lib/server/auth/__tests__/mail-issuance-flow.test.ts
+new file mode 100644
+index 000000000..ab05fb0b5
+--- /dev/null
++++ b/apps/web/src/lib/server/auth/__tests__/mail-issuance-flow.test.ts
+@@ -0,0 +1,119 @@
++import { beforeEach, afterEach, expect, it, vi } from 'vitest'
++const witness = vi.hoisted(() => ({
++  claims: new Map<string, { id: string; payloadSha: string }>(),
++  sends: [] as string[],
++  mint: vi.fn(),
++  allowed: false,
++}))
++// This suite exercises the real request -> issuance -> template -> Void adapter.
++// The PG transaction is isolated behind its store seam; its SQL runtime proof
++// remains a separate provider qualification, not an in-memory concurrency claim.
++vi.mock('../mail-issuance-store', () => ({
++  claimMailIssuance: async (input: { operationKey: string; payloadSha: string }) => {
++    const old = witness.claims.get(input.operationKey)
++    if (old) {
++      if (old.payloadSha !== input.payloadSha) throw Error('MAIL_ISSUANCE_CONFLICT')
++      return { id: old.id, fresh: false }
++    }
++    const row = { id: crypto.randomUUID(), payloadSha: input.payloadSha }
++    witness.claims.set(input.operationKey, row)
++    return { id: row.id, fresh: true }
++  },
++}))
++vi.mock('../index', () => ({
++  getAuth: async () => ({ api: { createVerificationOTP: witness.mint } }),
++}))
++vi.mock('../signup-policy', () => ({ isAccountCreationAllowed: async () => witness.allowed }))
++vi.mock('../sso-managed-email', () => ({
++  loadSsoDomains: async () => ({ providers: [], registered: new Set() }),
++}))
++vi.mock('../auth-restrictions', () => ({
++  isHardBound: () => false,
++  isAuthMethodAllowed: async () => ({ allowed: true }),
++}))
++vi.mock('@/lib/server/db', () => ({
++  db: { query: { settings: { findFirst: async () => ({ name: 'Example' }) } } },
++}))
++vi.mock('@/lib/server/storage/s3', () => ({ getEmailSafeUrl: () => undefined }))
++vi.mock('@/lib/server/config', () => ({ config: { baseUrl: 'https://feedback.example.test' } }))
++import { requestEmailSignin } from '../email-signin'
++const keys = [
++  'EMAIL_SIDECAR_URL',
++  'EMAIL_SIDECAR_TOKEN',
++  'EMAIL_FROM',
++  'EMAIL_SMTP_HOST',
++  'EMAIL_SES_ACCESS_KEY_ID',
++  'EMAIL_SES_SECRET_ACCESS_KEY',
++  'EMAIL_RESEND_API_KEY',
++  'RESEND_API_KEY',
++]
++let saved: Record<string, string | undefined>
++beforeEach(() => {
++  saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]))
++  keys.forEach((k) => delete process.env[k])
++  process.env.EMAIL_SIDECAR_URL = 'https://mail.example.test/api/platform-mail'
++  process.env.EMAIL_SIDECAR_TOKEN = 'synthetic-auth'
++  process.env.EMAIL_FROM = 'support@mail.example.test'
++  witness.claims.clear()
++  witness.sends = []
++  witness.allowed = false
++  witness.mint.mockClear()
++  vi.stubGlobal(
++    'fetch',
++    vi.fn(async (_url: string, init: RequestInit) => {
++      const body = JSON.parse(init.body as string)
++      witness.sends.push(body.logicalId)
++      expect(witness.claims.size).toBeGreaterThan(0)
++      return Response.json({ logicalId: body.logicalId, state: 'PROVIDER_ACCEPTED' })
++    })
++  )
++})
++afterEach(() => {
++  keys.forEach((k) => {
++    if (saved[k] === undefined) delete process.env[k]
++    else process.env[k] = saved[k]
++  })
++  vi.unstubAllGlobals()
++})
++const id = () => Date.now() + '.' + crypto.randomUUID()
++it('refusal creates no account/capability and same occurrence retries send once with persisted identity', async () => {
++  const input = { email: 'stranger@example.test', callbackURL: '/', operationId: id() }
++  await expect(requestEmailSignin(input)).resolves.toBeUndefined()
++  await expect(requestEmailSignin(input)).resolves.toBeUndefined()
++  expect(witness.mint).not.toHaveBeenCalled()
++  expect(witness.sends).toHaveLength(1)
++  expect(witness.sends[0]).toMatch(/^qb-[a-f0-9]{64}$/)
++})
++it('distinct refusal occurrence sends separately; changed-body reuse refuses before provider', async () => {
++  const input = { email: 'stranger@example.test', callbackURL: '/', operationId: id() }
++  await requestEmailSignin(input)
++  await expect(requestEmailSignin({ ...input, email: 'changed@example.test' })).rejects.toThrow(
++    'MAIL_ISSUANCE_CONFLICT'
++  )
++  await requestEmailSignin({ ...input, operationId: id() })
++  expect(new Set(witness.sends).size).toBe(2)
++})
++it('expired client occurrence cannot be revived after its bounded retention', async () => {
++  await expect(
++    requestEmailSignin({
++      email: 'stranger@example.test',
++      callbackURL: '/',
++      operationId: Date.now() - 11 * 60000 + '.' + crypto.randomUUID(),
++    })
++  ).rejects.toThrow('MAIL_ISSUANCE_EXPIRED')
++  expect(witness.sends).toHaveLength(0)
++})
++it('an interrupted dispatch is consumed durably; no second attempt after policy changes', async () => {
++  const input = { email: 'stranger@example.test', callbackURL: '/', operationId: id() }
++  vi.stubGlobal(
++    'fetch',
++    vi.fn(async () => {
++      throw Error('synthetic transport interruption')
++    })
++  )
++  await expect(requestEmailSignin(input)).rejects.toThrow('OUTCOME_UNKNOWN')
++  witness.allowed = true
++  await expect(requestEmailSignin(input)).resolves.toBeUndefined()
++  expect(witness.mint).not.toHaveBeenCalled()
++  expect(witness.claims.size).toBe(1)
++})
+diff --git a/apps/web/src/lib/server/auth/__tests__/mail-issuance-store.pg.test.ts b/apps/web/src/lib/server/auth/__tests__/mail-issuance-store.pg.test.ts
+new file mode 100644
+index 000000000..13cbca913
+--- /dev/null
++++ b/apps/web/src/lib/server/auth/__tests__/mail-issuance-store.pg.test.ts
+@@ -0,0 +1,38 @@
++import {beforeAll,afterAll,expect,it,vi} from 'vitest'
++import {PgDialect} from 'drizzle-orm/pg-core'
++const state=vi.hoisted(()=>({pg:null as any}))
++vi.mock('@/lib/server/db',async()=>{
++  const {sql}=await import('drizzle-orm')
++  const dialect=new PgDialect()
++  return {sql,db:{transaction:(fn:any)=>state.pg.transaction((tx:any)=>fn({execute:async(statement:any)=>{const query=dialect.sqlToQuery(statement);return (await tx.query(query.sql,query.params)).rows}}))}}
++})
++import {claimMailIssuance} from '../mail-issuance-store'
++// The materialized pinned Void workspace supplies the exact existing PGlite.
++// This is PostgreSQL SQL evidence, not network/client/PlanetScale acceptance.
++const proof=process.env.MAIL_PGLITE_MODULE?it:it.skip
++beforeAll(async()=>{
++  if(!process.env.MAIL_PGLITE_MODULE)return
++  const {PGlite}=await import(/* @vite-ignore */ process.env.MAIL_PGLITE_MODULE)
++  state.pg=new PGlite()
++  await state.pg.exec('CREATE TABLE verification(id text PRIMARY KEY,identifier text NOT NULL,value text NOT NULL,expires_at timestamptz NOT NULL,created_at timestamptz NOT NULL,updated_at timestamptz NOT NULL)')
++})
++afterAll(async()=>{await state.pg?.close()})
++proof('actual PostgreSQL transaction persists one opaque non-auth issuance for concurrent retries',async()=>{
++  const input={operationKey:'a'.repeat(64),payloadSha:'b'.repeat(64)}
++  const results=await Promise.all(Array.from({length:8},()=>claimMailIssuance(input)))
++  expect(results.filter(x=>x.fresh)).toHaveLength(1);expect(new Set(results.map(x=>x.id)).size).toBe(1)
++  const rows=(await state.pg.query('SELECT * FROM verification')).rows
++  expect(rows).toHaveLength(1)
++  const value=JSON.parse(rows[0].value)
++  expect(value).toEqual({...input,version:'mail-only/v1',state:'DISPATCHED'})
++  expect(rows[0].identifier).toMatch(/^ipc-mail-issuance:v1:[a-f0-9-]{36}$/)
++  expect(rows[0].identifier).not.toContain(input.operationKey)
++  expect(value.email).toBeUndefined();expect(value.otp).toBeUndefined()
++  await expect(claimMailIssuance({...input,payloadSha:'c'.repeat(64)})).rejects.toThrow('MAIL_ISSUANCE_CONFLICT')
++})
++proof('expired mail-only records prune while ordinary auth verifications remain untouched',async()=>{
++  await state.pg.exec("INSERT INTO verification VALUES('expired-mail','ipc-mail-issuance:v1:expired','{}',now()-interval '1 day',now(),now()),('otp','email-verification-otp-user@example.test','not-json:0',now()-interval '1 day',now(),now())")
++  await claimMailIssuance({operationKey:'d'.repeat(64),payloadSha:'e'.repeat(64)})
++  expect((await state.pg.query("SELECT id FROM verification WHERE id='expired-mail'")).rows).toHaveLength(0)
++  expect((await state.pg.query("SELECT id FROM verification WHERE id='otp'")).rows).toHaveLength(1)
++})
+diff --git a/apps/web/src/lib/server/auth/email-signin.ts b/apps/web/src/lib/server/auth/email-signin.ts
+index 53dcf250e..58e11e88e 100644
+--- a/apps/web/src/lib/server/auth/email-signin.ts
++++ b/apps/web/src/lib/server/auth/email-signin.ts
+@@ -50,7 +50,7 @@ export class EmailSigninRefusedError extends Error {
+  * this is entered, so that both worlds cost an attacker the same budget. That
+  * only holds if nothing in here spends it again — see the mint below.
+  */
+-export async function requestEmailSignin(opts: {
++interface EmailSigninOptions {
+   email: string
+   /** Path the user lands on after a successful magic-link click. */
+   callbackURL: string
+@@ -61,7 +61,9 @@ export async function requestEmailSignin(opts: {
+    * primary domain.
+    */
+   linkOrigin?: string
+-}): Promise<void> {
++  operationId?: string
++}
++export async function requestEmailSignin(opts: EmailSigninOptions): Promise<void> {
+   // "Require SSO", in front of the mint, so nothing is mailed that the verify
+   // side (`handleMagicLinkVerifySsoGate`) would refuse. Same rule and same
+   // owner-scoped fail-open as `hooks.before`.
+@@ -91,6 +93,15 @@ export async function requestEmailSignin(opts: {
+   // that state signs in another way it has and links the provider from there.
+   if (!methodInForce) throw new EmailSigninRefusedError('magic_link_method_not_allowed')
+ 
++  if (process.env.EMAIL_SIDECAR_URL) {
++    const { runMailIssuance } = await import('./mail-issuance')
++    return runMailIssuance(opts, () => deliverEmailSignin(opts))
++  }
++  return deliverEmailSignin(opts)
++}
++
++async function deliverEmailSignin(opts: EmailSigninOptions): Promise<void> {
++  const callbackPath = isSafeCallbackUrl(opts.callbackURL) ? opts.callbackURL : '/'
+   const auth = await getAuth()
+ 
+   const { db } = await import('@/lib/server/db')
+diff --git a/apps/web/src/lib/server/auth/index.ts b/apps/web/src/lib/server/auth/index.ts
+index 8b3c42b9f..46f18aba4 100644
+--- a/apps/web/src/lib/server/auth/index.ts
++++ b/apps/web/src/lib/server/auth/index.ts
+@@ -775,7 +775,7 @@ async function createAuth() {
+       }),
+ 
+       emailOTP({
+-        async sendVerificationOTP({ email, otp, type }) {
++        async sendVerificationOTP({ email, otp, type }, otpContext) {
+           // Sign-in codes are never sent from here: this app composes the code
+           // and a magic link into one email of its own. Reaching this branch
+           // means the routed endpoint was called directly, so the code is
+@@ -801,7 +801,12 @@ async function createAuth() {
+           // (moving to a new one) both mean the same thing to the recipient:
+           // prove you hold this address.
+           const { sendVerifyAddressCode } = await import('./verify-address-email')
+-          await sendVerifyAddressCode(email, otp)
++          const currentEmail=otpContext?.context.session?.user.email
++          if(type==='change-email'&&!currentEmail)throw new Error('Email change issuance has no authenticated account')
++          const identifier=type==='change-email'
++            ? `change-email-otp-${currentEmail!.toLowerCase()}-${email.toLowerCase()}`
++            : `email-verification-otp-${email.toLowerCase()}`
++          await sendVerifyAddressCode(email, otp, identifier)
+         },
+         otpLength: 6,
+         expiresIn: 600,
+diff --git a/apps/web/src/lib/server/auth/mail-issuance-store.ts b/apps/web/src/lib/server/auth/mail-issuance-store.ts
+new file mode 100644
+index 000000000..c8f9f6907
+--- /dev/null
++++ b/apps/web/src/lib/server/auth/mail-issuance-store.ts
+@@ -0,0 +1,36 @@
++import {randomUUID} from 'node:crypto'
++import {db,sql} from '@/lib/server/db'
++
++const PREFIX='ipc-mail-issuance:v1:'
++const RETENTION_MS=30*24*60*60*1000
++/** Reuses auth operation storage, but never creates an auth-compatible value. */
++export async function claimMailIssuance(input:{operationKey:string;payloadSha:string}):Promise<{id:string;fresh:boolean}>{
++  try{
++    return await db.transaction(async tx=>{
++      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${input.operationKey}, 8827))`)
++      // Same 30-day horizon as the platform provider's idempotency receipt. An
++      // expired client occurrence is refused before storage, so cleanup cannot
++      // resurrect a previously dispatched operation.
++      await tx.execute(sql`DELETE FROM verification WHERE identifier LIKE ${PREFIX+'%'} AND expires_at < now()`)
++      const rows=await tx.execute(sql`SELECT id,value FROM verification WHERE CASE WHEN identifier LIKE ${PREFIX+'%'} THEN value::jsonb->>'operationKey' ELSE NULL END = ${input.operationKey} LIMIT 2`) as unknown as Array<{id:string;value:string}>
++      if(rows.length>1)throw new Error('MAIL_ISSUANCE_CONFLICT')
++      if(rows.length){
++        const value=JSON.parse(rows[0].value)
++        if(value.version!=='mail-only/v1'||value.payloadSha!==input.payloadSha)throw new Error('MAIL_ISSUANCE_CONFLICT')
++        return {id:rows[0].id,fresh:false}
++      }
++      const id=randomUUID(),identifier=PREFIX+randomUUID()
++      const value=JSON.stringify({version:'mail-only/v1',operationKey:input.operationKey,payloadSha:input.payloadSha,state:'DISPATCHED'})
++      // Identifier is opaque and never returned to a client or placed in mail.
++      // Better Auth's magic-link verifier can look up/delete arbitrary tokens;
++      // a client-derivable namespace identifier would expose this dedupe fact.
++      // The value deliberately has no email/name/OTP/auth claim.
++      await tx.execute(sql`INSERT INTO verification(id,identifier,value,expires_at,created_at,updated_at) VALUES(${id},${identifier},${value},${new Date(Date.now()+RETENTION_MS).toISOString()},now(),now())`)
++      return {id,fresh:true}
++    })
++  }catch(error){
++    if(error instanceof Error&&error.message==='MAIL_ISSUANCE_CONFLICT')throw error
++    // DB/provider errors may contain SQL values or connection URLs.
++    throw new Error('MAIL_ISSUANCE_UNAVAILABLE')
++  }
++}
+diff --git a/apps/web/src/lib/server/auth/mail-issuance.ts b/apps/web/src/lib/server/auth/mail-issuance.ts
+new file mode 100644
+index 000000000..44067ce4f
+--- /dev/null
++++ b/apps/web/src/lib/server/auth/mail-issuance.ts
+@@ -0,0 +1,19 @@
++import {createHash,randomUUID} from 'node:crypto'
++import {withEmailOperationId} from '@quackback/email/idempotency'
++import {claimMailIssuance} from './mail-issuance-store'
++
++export async function runMailIssuance(input:{email:string;callbackURL:string;operationId?:string},send:()=>Promise<void>):Promise<void>{
++  // First-party callers reuse the occurrence across network retry. Legacy callers
++  // get a new server occurrence, persisted before any external side effect.
++  const occurrence=input.operationId??`${Date.now()}.${randomUUID()}`
++  const match=/^(\d{13})\.([a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/i.exec(occurrence)
++  if(!match)throw new Error('MAIL_ISSUANCE_INVALID')
++  const age=Date.now()-Number(match[1])
++  if(age>10*60*1000||age< -120000)throw new Error('MAIL_ISSUANCE_EXPIRED')
++  const hash=(value:string)=>createHash('sha256').update(value).digest('hex')
++  const claimed=await claimMailIssuance({operationKey:hash(occurrence.toLowerCase()),payloadSha:hash(JSON.stringify({email:input.email.trim().toLowerCase(),callbackURL:input.callbackURL}))})
++  // Uncertainty is durable before dispatch. A retry never re-mints capabilities
++  // or re-evaluates signup policy, so a changed policy cannot become an oracle.
++  if(!claimed.fresh)return
++  await withEmailOperationId('portal-signin',claimed.id,send)
++}
+diff --git a/apps/web/src/lib/server/auth/verify-address-email.ts b/apps/web/src/lib/server/auth/verify-address-email.ts
+index 1d1e655bf..547f67b53 100644
+--- a/apps/web/src/lib/server/auth/verify-address-email.ts
++++ b/apps/web/src/lib/server/auth/verify-address-email.ts
+@@ -4,14 +4,27 @@
+  * current-address step of an email change, which mints its code without the
+  * sign-in hook chain (see `functions/contact-email.ts`).
+  */
+-export async function sendVerifyAddressCode(email: string, code: string): Promise<void> {
++export async function sendVerifyAddressCode(email: string, code: string, identifier = `email-verification-otp-${email.toLowerCase()}`): Promise<void> {
+   const { sendVerifyAddressEmail } = await import('@quackback/email')
+   const { db } = await import('@/lib/server/db')
+   const settings = await db.query.settings.findFirst({
+     columns: { name: true },
+   })
+   const { recipientEmailLocale } = await import('@/lib/server/email/email-locale')
++  let operationId:string|undefined
++  if(process.env.EMAIL_SIDECAR_URL){
++    // The short code can recur. Anchor to Better Auth's persisted issuance,
++    // including expiry, so a later issuance is a new logical notification.
++    const issued=await db.query.verification.findFirst({
++      columns:{id:true,expiresAt:true},
++      where:(row,{and,eq,gt})=>and(eq(row.identifier,identifier),gt(row.expiresAt,new Date())),
++      orderBy:(row,{desc})=>[desc(row.createdAt)],
++    })
++    if(!issued)throw new Error('Void verification mail requires persisted issuance')
++    operationId=`verify-address:${issued.id}:${issued.expiresAt.toISOString()}`
++  }
+   await sendVerifyAddressEmail({
++    ...(operationId?{operationId}:{}),
+     to: email,
+     code,
+     i18n: await recipientEmailLocale(await addressCheckReader(email)),
+diff --git a/apps/web/src/lib/server/domains/channels/deliver-agent-message.ts b/apps/web/src/lib/server/domains/channels/deliver-agent-message.ts
+index 35d0e8087..d3972f657 100644
+--- a/apps/web/src/lib/server/domains/channels/deliver-agent-message.ts
++++ b/apps/web/src/lib/server/domains/channels/deliver-agent-message.ts
+@@ -9,6 +9,7 @@ export async function deliverAgentMessageOnChannel(
+   const { sendVisitorConversationEmail } =
+     await import('@/lib/server/domains/conversation/conversation.notify')
+   await sendVisitorConversationEmail({
++    messageId: ctx.messageId,
+     conversationId: ctx.conversationId,
+     visitorPrincipalId: ctx.visitorPrincipalId,
+     recipient: ctx.recipient,
+diff --git a/apps/web/src/lib/server/domains/conversation/__tests__/conversation-support-retention.test.ts b/apps/web/src/lib/server/domains/conversation/__tests__/conversation-support-retention.test.ts
+new file mode 100644
+index 000000000..5afa2b094
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/conversation/__tests__/conversation-support-retention.test.ts
+@@ -0,0 +1,603 @@
++/**
++ * Real-DB coverage for the support retention sweep: what each rule deletes,
++ * what it must keep (open, snoozed, reopened, held, back-office, a ticket
++ * still in progress), and that the files it orphans are then removed by the
++ * native file-retention sweep. Storage is the only double.
++ */
++import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest'
++import { createDbTestFixture, testDb } from '@/lib/server/__tests__/db-test-fixture'
++import {
++  conversationMessages,
++  conversations,
++  conversationTagAssignments,
++  conversationTags,
++  eq,
++  files,
++  principal,
++  ticketConversations,
++  tickets,
++  ticketStatuses,
++} from '@/lib/server/db'
++import type { ConversationAttachment } from '@/lib/server/db'
++import type { ConversationId, FileId, PrincipalId, TicketId } from '@quackback/ids'
++
++vi.mock('@/lib/server/db', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@/lib/server/db')>()),
++  db: (await import('@/lib/server/__tests__/db-test-fixture')).testDb,
++}))
++
++const deleted: string[] = []
++const failingKeys = new Set<string>()
++vi.mock('@/lib/server/storage/s3', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@/lib/server/storage/s3')>()),
++  deleteObject: vi.fn(async (key: string) => {
++    if (failingKeys.has(key)) throw new Error(`storage unavailable for ${key}`)
++    deleted.push(key)
++  }),
++}))
++
++import {
++  readSupportRetentionPolicy,
++  supportRetentionConfigured,
++  sweepSupportRetention,
++  SupportRetentionConfigError,
++  type SupportRetentionPolicy,
++} from '../conversation.support-retention'
++import { runSupportRetention, supportRetentionEnabled } from '../support-retention-queue'
++import { sweepFileRetention } from '@/lib/server/domains/files/files.retention'
++
++const fixture = await createDbTestFixture({
++  probe: async (db) => {
++    await db.select({ id: files.id }).from(files).limit(0)
++    await db.select({ id: tickets.id }).from(tickets).limit(0)
++  },
++})
++
++const DAY = 86_400_000
++const NOW = new Date('2027-03-01T04:10:00Z')
++const ago = (days: number) => new Date(NOW.getTime() - days * DAY)
++const POLICY: SupportRetentionPolicy = { closedDays: 90, idleDays: 365, holdTag: 'retention-hold' }
++
++let seq = 0
++async function visitor() {
++  const [p] = await testDb
++    .insert(principal)
++    .values({ role: 'user', type: 'anonymous', createdAt: ago(800) })
++    .returning()
++  return p!.id as PrincipalId
++}
++
++async function conversation(values: Partial<typeof conversations.$inferInsert> = {}) {
++  const [c] = await testDb
++    .insert(conversations)
++    .values({
++      visitorPrincipalId: await visitor(),
++      channel: 'messenger',
++      status: 'closed',
++      resolvedAt: ago(120),
++      lastMessageAt: ago(120),
++      createdAt: ago(130),
++      updatedAt: ago(120),
++      ...values,
++    })
++    .returning()
++  return c!
++}
++
++async function status(category: 'open' | 'pending' | 'closed') {
++  seq += 1
++  const [s] = await testDb
++    .insert(ticketStatuses)
++    .values({ name: `s${seq}`, slug: `support-retention-${category}-${seq}`, category })
++    .returning()
++  return s!.id
++}
++
++async function ticket(
++  category: 'open' | 'pending' | 'closed',
++  values: Partial<typeof tickets.$inferInsert> = {}
++) {
++  const [t] = await testDb
++    .insert(tickets)
++    .values({
++      title: 'report',
++      statusId: await status(category),
++      type: 'customer',
++      resolvedAt: category === 'closed' ? ago(120) : null,
++      createdAt: ago(130),
++      updatedAt: ago(120),
++      ...values,
++    })
++    .returning()
++  return t!
++}
++
++async function link(ticketId: TicketId, conversationId: ConversationId, ticketType = 'customer') {
++  await testDb
++    .insert(ticketConversations)
++    .values({ ticketId, conversationId, ticketType: ticketType as 'customer' })
++}
++
++async function message(
++  parent: { conversationId?: ConversationId; ticketId?: TicketId },
++  values: Partial<typeof conversationMessages.$inferInsert> = {}
++) {
++  const [m] = await testDb
++    .insert(conversationMessages)
++    .values({
++      ...parent,
++      principalId: null,
++      senderType: 'system',
++      content: 'screenshot attached',
++      createdAt: ago(125),
++      ...values,
++    })
++    .returning()
++  return m!
++}
++
++async function attachedFile(messageId: string) {
++  seq += 1
++  const [f] = await testDb
++    .insert(files)
++    .values({
++      storageKey: `files/2026/11/support-${seq}.png`,
++      name: `shot-${seq}.png`,
++      contentType: 'image/png',
++      family: 'image',
++      size: 10,
++      sha256: 'b'.repeat(64),
++      source: 'visitor',
++      messageId: messageId as typeof files.$inferInsert.messageId,
++      attachedAt: ago(125),
++      createdAt: ago(125),
++    })
++    .returning()
++  return f!
++}
++
++const attachmentFor = (id: FileId): ConversationAttachment => ({
++  url: '/api/storage/files/x.png',
++  name: 'x.png',
++  contentType: 'image/png',
++  size: 10,
++  fileId: id,
++  family: 'image',
++})
++
++async function hold(conversationId: ConversationId, deletedAt: Date | null = null) {
++  // The hold is matched by name; each test runs in its own rolled-back transaction.
++  const [tag] = await testDb
++    .insert(conversationTags)
++    .values({ name: POLICY.holdTag, deletedAt })
++    .returning()
++  await testDb
++    .insert(conversationTagAssignments)
++    .values({ conversationId, conversationTagId: tag!.id })
++}
++
++const exists = async (table: typeof conversations | typeof tickets | typeof files, id: string) =>
++  (
++    await testDb
++      .select({ id: table.id })
++      .from(table)
++      .where(eq(table.id, id as never))
++  ).length === 1
++const messageExists = async (id: string) =>
++  (
++    await testDb
++      .select({ id: conversationMessages.id })
++      .from(conversationMessages)
++      .where(eq(conversationMessages.id, id as never))
++  ).length === 1
++
++const sweep = (policy: SupportRetentionPolicy = POLICY) =>
++  sweepSupportRetention(policy, { now: NOW })
++
++describe('support retention policy (no database)', () => {
++  it('is inert while the window is unset', () => {
++    expect(supportRetentionConfigured({})).toBe(false)
++    expect(readSupportRetentionPolicy({})).toBeNull()
++    expect(readSupportRetentionPolicy({ SUPPORT_RETENTION_CLOSED_DAYS: '  ' })).toBeNull()
++  })
++
++  it('reads the window, the idle window and the hold tag', () => {
++    expect(
++      readSupportRetentionPolicy({
++        SUPPORT_RETENTION_CLOSED_DAYS: '90',
++        SUPPORT_RETENTION_IDLE_DAYS: '365',
++        SUPPORT_RETENTION_HOLD_TAG: 'legal-hold',
++      })
++    ).toEqual({ closedDays: 90, idleDays: 365, holdTag: 'legal-hold' })
++    expect(readSupportRetentionPolicy({ SUPPORT_RETENTION_CLOSED_DAYS: '90' })).toEqual({
++      closedDays: 90,
++      idleDays: null,
++      holdTag: 'retention-hold',
++    })
++  })
++
++  it.each([
++    [{ SUPPORT_RETENTION_CLOSED_DAYS: '90d' }],
++    [{ SUPPORT_RETENTION_CLOSED_DAYS: '29' }],
++    [{ SUPPORT_RETENTION_CLOSED_DAYS: '3651' }],
++    [{ SUPPORT_RETENTION_CLOSED_DAYS: '-90' }],
++    [{ SUPPORT_RETENTION_CLOSED_DAYS: '90', SUPPORT_RETENTION_IDLE_DAYS: '60' }],
++    [{ SUPPORT_RETENTION_CLOSED_DAYS: '90', SUPPORT_RETENTION_IDLE_DAYS: 'year' }],
++    // An idle window or a hold tag set without the closed window is incomplete, never inert.
++    [{ SUPPORT_RETENTION_IDLE_DAYS: '365' }],
++    [{ SUPPORT_RETENTION_HOLD_TAG: 'legal-hold' }],
++  ])('refuses a malformed window loudly: %j', (env) => {
++    expect(supportRetentionConfigured(env)).toBe(true)
++    expect(() => readSupportRetentionPolicy(env)).toThrow(SupportRetentionConfigError)
++  })
++
++  it('arms the cron once the window is set, even when it is malformed, and fails that job terminally', async () => {
++    const previous = process.env.SUPPORT_RETENTION_CLOSED_DAYS
++    try {
++      delete process.env.SUPPORT_RETENTION_CLOSED_DAYS
++      expect(await supportRetentionEnabled()).toBe(false)
++      process.env.SUPPORT_RETENTION_CLOSED_DAYS = 'ninety'
++      expect(await supportRetentionEnabled()).toBe(true)
++      await expect(runSupportRetention()).rejects.toMatchObject({ name: 'TerminalJobError' })
++    } finally {
++      if (previous === undefined) delete process.env.SUPPORT_RETENTION_CLOSED_DAYS
++      else process.env.SUPPORT_RETENTION_CLOSED_DAYS = previous
++    }
++  })
++})
++
++describe.skipIf(!fixture.available)('support retention sweep (real DB, rolled back)', () => {
++  beforeEach(async () => {
++    await fixture.begin()
++    deleted.length = 0
++    failingKeys.clear()
++  })
++  afterEach(fixture.rollback)
++  afterAll(fixture.close)
++
++  it('deletes a conversation closed past the window, with its paired ticket and every message', async () => {
++    const c = await conversation()
++    const t = await ticket('closed')
++    await link(t.id, c.id)
++    const inConversation = await message({ conversationId: c.id })
++    const inTicket = await message({ ticketId: t.id })
++
++    const result = await sweep()
++
++    expect(result).toMatchObject({ conversations: 1, tickets: 1, truncated: false })
++    expect(await exists(conversations, c.id)).toBe(false)
++    expect(await exists(tickets, t.id)).toBe(false)
++    expect(await messageExists(inConversation.id)).toBe(false)
++    expect(await messageExists(inTicket.id)).toBe(false)
++  })
++
++  it('keeps open, snoozed and recently closed conversations', async () => {
++    const open = await conversation({ status: 'open', resolvedAt: null })
++    const snoozed = await conversation({ status: 'snoozed', resolvedAt: null })
++    const recent = await conversation({ resolvedAt: ago(30), lastMessageAt: ago(30) })
++    // Closed long ago but answered recently (closed again after a late reply).
++    const lateReply = await conversation({ resolvedAt: ago(200), lastMessageAt: ago(10) })
++
++    const result = await sweep()
++
++    expect(result.conversations).toBe(0)
++    for (const c of [open, snoozed, recent, lateReply])
++      expect(await exists(conversations, c.id)).toBe(true)
++  })
++
++  it('a conversation reopened before the run is kept even with an old resolved_at', async () => {
++    const reopened = await conversation({
++      status: 'open',
++      resolvedAt: ago(200),
++      lastMessageAt: ago(200),
++    })
++    expect((await sweep({ ...POLICY, idleDays: null })).conversations).toBe(0)
++    expect(await exists(conversations, reopened.id)).toBe(true)
++  })
++
++  it('a held conversation is kept with its tickets and deleted messages, whatever its age; a deleted hold tag still holds', async () => {
++    const held = await conversation({
++      resolvedAt: ago(900),
++      lastMessageAt: ago(900),
++      updatedAt: ago(900),
++    })
++    const t = await ticket('closed', {
++      resolvedAt: ago(900),
++      updatedAt: ago(900),
++      deletedAt: ago(800),
++    })
++    await link(t.id, held.id)
++    const gone = await message({ conversationId: held.id }, { deletedAt: ago(800) })
++    await hold(held.id, new Date())
++
++    const result = await sweep()
++
++    expect(result).toMatchObject({ conversations: 0, tickets: 0, messages: 0 })
++    expect(await exists(conversations, held.id)).toBe(true)
++    expect(await exists(tickets, t.id)).toBe(true)
++    expect(await messageExists(gone.id)).toBe(true)
++  })
++
++  it('a paired ticket still in progress keeps the whole conversation', async () => {
++    const c = await conversation()
++    const t = await ticket('open')
++    await link(t.id, c.id)
++
++    expect((await sweep()).conversations).toBe(0)
++    expect(await exists(conversations, c.id)).toBe(true)
++    expect(await exists(tickets, t.id)).toBe(true)
++  })
++
++  it('a ticket closed only recently keeps the conversation too', async () => {
++    const c = await conversation()
++    const t = await ticket('closed', { resolvedAt: ago(10), updatedAt: ago(10) })
++    await link(t.id, c.id)
++
++    expect((await sweep()).conversations).toBe(0)
++    expect(await exists(conversations, c.id)).toBe(true)
++  })
++
++  it('a back-office ticket linked to the conversation is never deleted; only its link goes', async () => {
++    const c = await conversation()
++    const backOffice = await ticket('open', { type: 'back_office' })
++    await link(backOffice.id, c.id, 'back_office')
++    const note = await message({ ticketId: backOffice.id })
++
++    expect((await sweep()).conversations).toBe(1)
++    expect(await exists(tickets, backOffice.id)).toBe(true)
++    expect(await messageExists(note.id)).toBe(true)
++  })
++
++  it('idle rule: any status past the idle window, unless a snooze timer is still ahead', async () => {
++    const idle = await conversation({
++      status: 'open',
++      resolvedAt: null,
++      lastMessageAt: ago(400),
++      updatedAt: ago(400),
++    })
++    const waking = await conversation({
++      status: 'snoozed',
++      resolvedAt: null,
++      lastMessageAt: ago(400),
++      updatedAt: ago(400),
++      snoozedUntil: new Date(NOW.getTime() + DAY),
++    })
++    const touched = await conversation({
++      status: 'open',
++      resolvedAt: null,
++      lastMessageAt: ago(400),
++      updatedAt: ago(5),
++    })
++
++    expect((await sweep()).conversations).toBe(1)
++    expect(await exists(conversations, idle.id)).toBe(false)
++    expect(await exists(conversations, waking.id)).toBe(true)
++    expect(await exists(conversations, touched.id)).toBe(true)
++    // Without an idle window the open thread stays.
++    const again = await conversation({
++      status: 'open',
++      resolvedAt: null,
++      lastMessageAt: ago(400),
++      updatedAt: ago(400),
++    })
++    expect((await sweep({ ...POLICY, idleDays: null })).conversations).toBe(0)
++    expect(await exists(conversations, again.id)).toBe(true)
++  })
++
++  it('manually filed spam is deleted on the same window', async () => {
++    const spam = await conversation({ endReason: 'spam', spamReason: 'manual' })
++    expect((await sweep()).conversations).toBe(1)
++    expect(await exists(conversations, spam.id)).toBe(false)
++  })
++
++  it('unlinked customer tickets follow the window; soft-deleted tickets go after it even when linked to a live conversation', async () => {
++    const standalone = await ticket('closed')
++    const standaloneRecent = await ticket('closed', { resolvedAt: ago(10), updatedAt: ago(10) })
++    const standaloneOpen = await ticket('open')
++    const live = await conversation({ status: 'open', resolvedAt: null, lastMessageAt: ago(1) })
++    const softDeleted = await ticket('open', { deletedAt: ago(100) })
++    await link(softDeleted.id, live.id)
++    const softRecent = await ticket('open', { deletedAt: ago(10) })
++    const tracker = await ticket('closed', { type: 'tracker' })
++
++    const result = await sweep({ ...POLICY, idleDays: null })
++
++    expect(result.tickets).toBe(2)
++    expect(await exists(tickets, standalone.id)).toBe(false)
++    expect(await exists(tickets, softDeleted.id)).toBe(false)
++    for (const kept of [standaloneRecent, standaloneOpen, softRecent, tracker]) {
++      expect(await exists(tickets, kept.id)).toBe(true)
++    }
++    expect(await exists(conversations, live.id)).toBe(true)
++  })
++
++  it('soft-deleted messages go after the window; their files are then removed by file-retention', async () => {
++    const live = await conversation({ status: 'open', resolvedAt: null, lastMessageAt: ago(1) })
++    const old = await message({ conversationId: live.id }, { deletedAt: ago(100) })
++    const recent = await message({ conversationId: live.id }, { deletedAt: ago(10) })
++    const kept = await message({ conversationId: live.id })
++    const file = await attachedFile(old.id)
++    await testDb
++      .update(conversationMessages)
++      .set({ attachments: [attachmentFor(file.id)] })
++      .where(eq(conversationMessages.id, old.id))
++
++    expect((await sweep()).messages).toBe(1)
++    expect(await messageExists(old.id)).toBe(false)
++    expect(await messageExists(recent.id)).toBe(true)
++    expect(await messageExists(kept.id)).toBe(true)
++
++    const files_ = await sweepFileRetention({ now: NOW })
++    expect(files_.removed).toBe(1)
++    expect(deleted).toContain(file.storageKey)
++  })
++
++  it('an orphaned file another message still carries keeps its bytes', async () => {
++    const c = await conversation()
++    const m = await message({ conversationId: c.id })
++    const file = await attachedFile(m.id)
++    const backOffice = await ticket('open', { type: 'back_office' })
++    await message({ ticketId: backOffice.id }, { attachments: [attachmentFor(file.id)] })
++
++    await sweep()
++    await sweepFileRetention({ now: NOW })
++
++    expect(deleted).not.toContain(file.storageKey)
++    expect(await exists(files, file.id)).toBe(true)
++  })
++
++  it('removes file tombstones past the window, deleting the object again first; a storage failure keeps the row', async () => {
++    seq += 1
++    const insertTombstone = async (deletedAt: Date, key: string) =>
++      (
++        await testDb
++          .insert(files)
++          .values({
++            storageKey: key,
++            name: 'old.png',
++            contentType: 'image/png',
++            family: 'image',
++            size: 1,
++            sha256: 'c'.repeat(64),
++            source: 'visitor',
++            createdAt: ago(300),
++            deletedAt,
++          })
++          .returning()
++      )[0]!
++    const old = await insertTombstone(ago(100), `files/2026/10/tomb-${seq}.png`)
++    const recent = await insertTombstone(ago(10), `files/2026/10/tomb-${seq}-r.png`)
++    const failing = await insertTombstone(ago(100), `files/2026/10/tomb-${seq}-f.png`)
++    const foreign = await insertTombstone(ago(100), `avatars/tomb-${seq}.png`)
++    failingKeys.add(failing.storageKey)
++
++    const result = await sweep()
++
++    expect(result.fileTombstones).toBe(1)
++    expect(deleted).toContain(old.storageKey)
++    expect(await exists(files, old.id)).toBe(false)
++    expect(await exists(files, recent.id)).toBe(true)
++    expect(await exists(files, failing.id)).toBe(true)
++    expect(await exists(files, foreign.id)).toBe(true)
++    expect(deleted).not.toContain(foreign.storageKey)
++  })
++
++  it('pages past conversations an open ticket blocks, so later ones in the same run still go', async () => {
++    const blockedTickets: string[] = []
++    for (let i = 0; i < 3; i += 1) {
++      const c = await conversation()
++      const t = await ticket('open')
++      await link(t.id, c.id)
++      blockedTickets.push(t.id)
++    }
++    const doomed = [await conversation(), await conversation()]
++
++    const result = await sweepSupportRetention(POLICY, { now: NOW, batchSize: 2 })
++
++    expect(result.conversations).toBe(2)
++    for (const c of doomed) expect(await exists(conversations, c.id)).toBe(false)
++  })
++
++  it('is idempotent: a second run deletes nothing', async () => {
++    await conversation()
++    await sweep()
++    expect(await sweep()).toMatchObject({
++      conversations: 0,
++      tickets: 0,
++      messages: 0,
++      fileTombstones: 0,
++    })
++  })
++
++  it('a note, a system event or an edit after the close restarts the clock', async () => {
++    const noted = await conversation()
++    await message(
++      { conversationId: noted.id },
++      { isInternal: true, senderType: 'agent', createdAt: ago(1) }
++    )
++    const evented = await conversation()
++    await message({ conversationId: evented.id }, { createdAt: ago(2) })
++    const edited = await conversation({ updatedAt: ago(3) })
++    const old = await conversation()
++
++    const result = await sweep({ ...POLICY, idleDays: null })
++
++    expect(result.conversations).toBe(1)
++    expect(await exists(conversations, old.id)).toBe(false)
++    for (const kept of [noted, evented, edited])
++      expect(await exists(conversations, kept.id)).toBe(true)
++  })
++
++  it('the hold tag is matched without letter case', async () => {
++    const held = await conversation()
++    const [tag] = await testDb
++      .insert(conversationTags)
++      .values({ name: 'Retention-HOLD' })
++      .returning()
++    await testDb
++      .insert(conversationTagAssignments)
++      .values({ conversationId: held.id, conversationTagId: tag!.id })
++
++    expect((await sweep()).conversations).toBe(0)
++    expect(await exists(conversations, held.id)).toBe(true)
++    expect((await sweep({ ...POLICY, holdTag: 'RETENTION-hold' })).conversations).toBe(0)
++  })
++
++  it('idle rule follows the owner rule: an open ticket untouched past the idle window goes with its thread', async () => {
++    const c = await conversation({
++      status: 'open',
++      resolvedAt: null,
++      lastMessageAt: ago(400),
++      updatedAt: ago(400),
++    })
++    const t = await ticket('open', { updatedAt: ago(400), resolvedAt: null })
++    await link(t.id, c.id)
++
++    expect(await sweep()).toMatchObject({ conversations: 1, tickets: 1 })
++    expect(await exists(tickets, t.id)).toBe(false)
++  })
++
++  it('deletes inline images no other message names; keeps a shared one; a storage failure keeps the thread', async () => {
++    const c = await conversation()
++    await message(
++      { conversationId: c.id },
++      {
++        content:
++          'see ![x](/api/storage/chat-images/2026/11/inline-a.png?read=abc) and https://feedback.example/api/storage/widget-images/w-1.png',
++      }
++    )
++    const shared = await conversation()
++    await message(
++      { conversationId: shared.id },
++      { content: 'pasted /api/storage/chat-images/2026/11/shared.png' }
++    )
++    const live = await conversation({ status: 'open', resolvedAt: null, lastMessageAt: ago(1) })
++    await message(
++      { conversationId: live.id },
++      { content: 'again /api/storage/chat-images/2026/11/shared.png' }
++    )
++    const failing = await conversation()
++    await message(
++      { conversationId: failing.id },
++      { content: '/api/storage/chat-images/2026/11/fails.png' }
++    )
++    failingKeys.add('chat-images/2026/11/fails.png')
++
++    const result = await sweep({ ...POLICY, idleDays: null })
++
++    expect(deleted).toEqual(
++      expect.arrayContaining(['chat-images/2026/11/inline-a.png', 'widget-images/w-1.png'])
++    )
++    expect(deleted).not.toContain('chat-images/2026/11/shared.png')
++    expect(result.inlineImages).toBe(2)
++    expect(await exists(conversations, c.id)).toBe(false)
++    expect(await exists(conversations, shared.id)).toBe(false)
++    expect(await exists(conversations, failing.id)).toBe(true)
++  })
++
++  it('stops when the time budget is spent and says so', async () => {
++    await conversation()
++    const result = await sweepSupportRetention(POLICY, { now: NOW, budgetMs: -1 })
++    expect(result).toMatchObject({ conversations: 0, truncated: true })
++  })
++})
+diff --git a/apps/web/src/lib/server/domains/conversation/__tests__/email-sidecar-handler.test.ts b/apps/web/src/lib/server/domains/conversation/__tests__/email-sidecar-handler.test.ts
+new file mode 100644
+index 000000000..d89ca1361
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/conversation/__tests__/email-sidecar-handler.test.ts
+@@ -0,0 +1,36 @@
++import {expect,it,vi,beforeEach,afterEach} from 'vitest'
++import {createHmac} from 'node:crypto'
++const ingest=vi.hoisted(()=>vi.fn(async(_parsed:unknown)=>({status:'duplicate'})))
++vi.mock('../conversation.email-inbound.service',()=>({ingestParsedEmail:ingest}))
++vi.mock('../conversation.mail-slug',()=>({currentMailSlug:()=> 'reply'}))
++import {handleSidecarInboundEmail} from '../email-sidecar-handler'
++const secret='synthetic-inbound-test-secret'
++const envKeys=['EMAIL_SIDECAR_INBOUND_SECRET','EMAIL_INBOUND_DOMAIN','EMAIL_INBOUND_SIGNING_SECRET']
++let saved:Record<string,string|undefined>
++beforeEach(()=>{saved=Object.fromEntries(envKeys.map(k=>[k,process.env[k]]));process.env.EMAIL_SIDECAR_INBOUND_SECRET=secret;process.env.EMAIL_INBOUND_DOMAIN='reply.example.test';process.env.EMAIL_INBOUND_SIGNING_SECRET='synthetic-reply-signing';ingest.mockClear()})
++afterEach(()=>{envKeys.forEach(k=>{if(saved[k]===undefined)delete process.env[k];else process.env[k]=saved[k]})})
++const payload={version:'iplaycafe.void-mail/1',deliveryId:'void-'+'a'.repeat(64),mailSlug:'reply',envelopeTo:'reply@reply.example.test',rawSize:200,email:{from:'user@example.test',to:['reply@reply.example.test'],subject:'Help',text:'body',message_id:'original@example.test',headers:{'In-Reply-To':'<parent@example.test>','References':'<parent@example.test>','Authentication-Results':'attacker; dmarc=pass'},attachments:[{filename:'a.txt',content_type:'text/plain',content:'QUI='}]}}
++function signed(value:unknown=payload,timestamp=String(Math.floor(Date.now()/1000))){const body=JSON.stringify(value);return new Request('https://feedback.example.test/api/chat/email/inbound',{method:'POST',headers:{'content-type':'application/vnd.iplaycafe.void-mail+json','x-qb-void-timestamp':timestamp,'x-qb-void-signature':createHmac('sha256',secret).update(timestamp+'.void-normalized.').update(body).digest('hex')},body})}
++it('authenticated normalized MIME reaches stock ingest with threading/attachment bytes but no forged MTA assertion',async()=>{
++  expect((await handleSidecarInboundEmail(signed())).status).toBe(200)
++  expect(ingest).toHaveBeenCalledTimes(1)
++  const value=ingest.mock.calls[0][0] as any
++  expect(value).toMatchObject({from:'user@example.test',messageId:'original@example.test',inReplyTo:'parent@example.test',references:['parent@example.test'],authenticationResults:null,transportMessageId:payload.deliveryId,attachments:[{bytes:Buffer.from('AB')}]})
++})
++it('signature tampering, expired/future signature and cross-workspace envelope fail before ingest',async()=>{
++  const tampered=signed();tampered.headers.set('x-qb-void-signature','0'.repeat(64))
++  for(const request of [tampered,signed(payload,'1'),signed(payload,String(Math.floor(Date.now()/1000)+300)),signed({...payload,mailSlug:'other'}),signed({...payload,envelopeTo:'reply@attacker.test'})])expect((await handleSidecarInboundEmail(request)).status).not.toBe(200)
++  expect(ingest).not.toHaveBeenCalled()
++})
++it('encoded inbound over 10MiB and malformed attachment reject without silent truncation',async()=>{
++  for(const value of [{...payload,rawSize:10*1024*1024+1},{...payload,email:{...payload.email,attachments:[{filename:'x',content:'!not-base64'}]}}])expect((await handleSidecarInboundEmail(signed(value))).status).toBe(400)
++  expect(ingest).not.toHaveBeenCalled()
++})
++const normalizedRoundtrip=process.env.MAIL_PLATFORM_NORMALIZER?it:it.skip
++normalizedRoundtrip('real native normalized attachment-only MIME reaches authenticated stock ingest',async()=>{
++  const {normalizeInbound}=await import(/* @vite-ignore */ process.env.MAIL_PLATFORM_NORMALIZER!)
++  const envelope=await normalizeInbound({to:'reply@reply.example.test',rawSize:200},{from:{address:'user@example.test'},headers:[],attachments:[{filename:'proof.txt',mimeType:'text/plain',content:new Uint8Array([65,66]).buffer}]},'reply.example.test','reply','a'.repeat(64))
++  expect(envelope.email.text).toBeUndefined();expect(envelope.email.html).toBeUndefined()
++  expect((await handleSidecarInboundEmail(signed(envelope))).status).toBe(200)
++  expect(ingest.mock.calls[0][0]).toMatchObject({attachments:[{bytes:Buffer.from('AB'),filename:'proof.txt'}]})
++})
+diff --git a/apps/web/src/lib/server/domains/conversation/__tests__/support-erasure.test.ts b/apps/web/src/lib/server/domains/conversation/__tests__/support-erasure.test.ts
+new file mode 100644
+index 000000000..0dc8e8919
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/conversation/__tests__/support-erasure.test.ts
+@@ -0,0 +1,581 @@
++/**
++ * Real-DB coverage for one person's support erasure: plan reads only, apply
++ * erases exactly the planned set and refuses a stale token, a storage failure
++ * changes no row, and another person's data, shared files and the team stay.
++ * Each case below was a confirmed review finding (2026-10-20) before the fix.
++ */
++import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest'
++import { createDbTestFixture, testDb } from '@/lib/server/__tests__/db-test-fixture'
++import {
++  boards,
++  channelIdentities,
++  conversationMessages,
++  conversations,
++  emailLog,
++  eq,
++  files,
++  inAppNotifications,
++  postComments,
++  posts,
++  principal,
++  ticketConversations,
++  tickets,
++  ticketStatuses,
++  user,
++} from '@/lib/server/db'
++import { createId, type ConversationId, type PrincipalId } from '@quackback/ids'
++
++vi.mock('@/lib/server/db', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@/lib/server/db')>()),
++  db: (await import('@/lib/server/__tests__/db-test-fixture')).testDb,
++}))
++
++const deleted: string[] = []
++const failingKeys = new Set<string>()
++vi.mock('@/lib/server/storage/s3', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@/lib/server/storage/s3')>()),
++  deleteObject: vi.fn(async (key: string) => {
++    if (failingKeys.has(key)) throw new Error(`storage unavailable for ${key}`)
++    deleted.push(key)
++  }),
++}))
++vi.mock('@/lib/server/cache', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@/lib/server/cache')>()),
++  cacheDel: vi.fn(async () => {}),
++}))
++
++import { applySupportErasure, planSupportErasure, SupportErasureRefused } from '../support-erasure'
++import { DELETED_USER_PRINCIPAL_ID } from '@/lib/server/domains/principals/principal-reattribute'
++import { removePortalUser } from '@/lib/server/domains/users/user.service'
++
++const fixture = await createDbTestFixture({
++  probe: async (db) => {
++    await db.select({ id: files.id }).from(files).limit(0)
++    await db.select({ id: channelIdentities.principalId }).from(channelIdentities).limit(0)
++  },
++})
++
++let seq = 0
++const next = () => (seq += 1)
++
++async function person(opts: { externalId?: string; email?: string; role?: string } = {}) {
++  const n = next()
++  const userId = createId('user')
++  const principalId = createId('principal')
++  await testDb.insert(user).values({
++    id: userId,
++    name: `Person ${n}`,
++    email: opts.email ?? `person-${n}@example.test`,
++    externalId: opts.externalId ?? null,
++    imageKey: `avatars/person-${n}.webp`,
++  })
++  await testDb.insert(principal).values({
++    id: principalId,
++    userId,
++    role: opts.role ?? 'user',
++    type: 'user',
++    displayName: `Person ${n}`,
++    createdAt: new Date(),
++  })
++  return { userId, principalId }
++}
++
++async function anonymous(contactEmail: string | null = null) {
++  const principalId = createId('principal')
++  await testDb.insert(principal).values({
++    id: principalId,
++    role: 'user',
++    type: 'anonymous',
++    contactEmail,
++    createdAt: new Date(),
++  })
++  return principalId
++}
++
++async function file(uploadedById: PrincipalId | null, messageId: string | null) {
++  const n = next()
++  const [f] = await testDb
++    .insert(files)
++    .values({
++      storageKey: `files/2026/10/erase-${n}.png`,
++      name: `erase-${n}.png`,
++      contentType: 'image/png',
++      family: 'image',
++      size: 1,
++      sha256: 'd'.repeat(64),
++      source: 'visitor',
++      uploadedById,
++      messageId: messageId as typeof files.$inferInsert.messageId,
++      attachedAt: new Date(),
++      meta: { thumbKey: `files/2026/10/erase-${n}-thumb.webp` },
++    })
++    .returning()
++  return f!
++}
++
++const attach = (f: { id: string; name: string }) => [
++  {
++    url: '/api/storage/x',
++    name: f.name,
++    contentType: 'image/png',
++    size: 1,
++    fileId: f.id,
++    family: 'image',
++  },
++]
++
++async function say(
++  conversationId: ConversationId,
++  principalId: PrincipalId | null,
++  values: Partial<typeof conversationMessages.$inferInsert> = {}
++) {
++  const [m] = await testDb
++    .insert(conversationMessages)
++    .values({
++      conversationId,
++      principalId,
++      senderType: principalId ? 'visitor' : 'system',
++      content: 'text',
++      ...values,
++    })
++    .returning()
++  return m!
++}
++
++/** A thread with one visitor message carrying an uploaded file. */
++async function thread(
++  visitor: PrincipalId,
++  extra: Partial<typeof conversations.$inferInsert> = {}
++) {
++  const [c] = await testDb
++    .insert(conversations)
++    .values({ visitorPrincipalId: visitor, channel: 'messenger', ...extra })
++    .returning()
++  const m = await say(c!.id, visitor, { content: 'my screenshot' })
++  const f = await file(visitor, m.id)
++  await testDb
++    .update(conversationMessages)
++    .set({ attachments: attach(f) as never })
++    .where(eq(conversationMessages.id, m.id))
++  return { conversation: c!, message: m, file: f }
++}
++
++async function ticketFor(
++  requester: PrincipalId | null,
++  type: 'customer' | 'back_office' = 'customer'
++) {
++  const n = next()
++  const [s] = await testDb
++    .insert(ticketStatuses)
++    .values({ name: `e${n}`, slug: `erase-status-${n}`, category: 'open' })
++    .returning()
++  const [t] = await testDb
++    .insert(tickets)
++    .values({ title: 'report', statusId: s!.id, type, requesterPrincipalId: requester })
++    .returning()
++  return t!
++}
++
++async function feedbackPost(author: PrincipalId, canonicalPostId: string | null = null) {
++  const boardId = createId('board')
++  await testDb.insert(boards).values({ id: boardId, slug: `erase-board-${next()}`, name: 'Bugs' })
++  const postId = createId('post')
++  await testDb.insert(posts).values({
++    id: postId,
++    boardId,
++    title: 'Bug',
++    content: 'details',
++    principalId: author,
++    canonicalPostId: canonicalPostId as typeof posts.$inferInsert.canonicalPostId,
++  })
++  return postId
++}
++
++type Table =
++  | typeof conversations
++  | typeof tickets
++  | typeof files
++  | typeof principal
++  | typeof user
++  | typeof posts
++const count = async (table: Table, id: string) =>
++  (
++    await testDb
++      .select({ id: table.id })
++      .from(table)
++      .where(eq(table.id, id as never))
++  ).length
++const messageCount = async (id: string) =>
++  (
++    await testDb
++      .select({ id: conversationMessages.id })
++      .from(conversationMessages)
++      .where(eq(conversationMessages.id, id as never))
++  ).length
++
++describe.skipIf(!fixture.available)('support erasure (real DB, rolled back)', () => {
++  beforeEach(async () => {
++    await fixture.begin()
++    deleted.length = 0
++    failingKeys.clear()
++  })
++  afterEach(fixture.rollback)
++  afterAll(fixture.close)
++
++  it('plans without changing anything, then erases exactly the planned set', async () => {
++    const subject = await person({ externalId: 'sub-erase-1', email: 'Erase.Me@Example.test' })
++    const mine = await thread(subject.principalId)
++    const paired = await ticketFor(subject.principalId)
++    await testDb.insert(ticketConversations).values({
++      ticketId: paired.id,
++      conversationId: mine.conversation.id,
++      ticketType: 'customer',
++    })
++    const other = await person({ externalId: 'sub-keep' })
++    const theirs = await thread(other.principalId)
++    const agent = await person({ role: 'member' })
++    await say(theirs.conversation.id, agent.principalId, {
++      senderType: 'agent',
++      content: 'agent reply',
++    })
++
++    const plan = await planSupportErasure({ externalId: 'sub-erase-1' })
++    expect(plan).toMatchObject({
++      refused: null,
++      accounts: 1,
++      users: 1,
++      conversations: 1,
++      tickets: 1,
++      messages: 1,
++      files: 1,
++      objects: 3,
++    })
++    expect(deleted).toEqual([])
++
++    await applySupportErasure({ externalId: 'sub-erase-1' }, plan.token)
++
++    const expected = [mine.file.storageKey, mine.file.storageKey.replace('.png', '-thumb.webp')]
++    expect(deleted.filter((k) => k.startsWith('files/')).sort()).toEqual(expected.sort())
++    expect(deleted.filter((k) => k.startsWith('avatars/'))).toHaveLength(1)
++    expect(deleted).toHaveLength(3)
++    expect(await count(conversations, mine.conversation.id)).toBe(0)
++    expect(await count(tickets, paired.id)).toBe(0)
++    expect(await count(files, mine.file.id)).toBe(0)
++    expect(await count(principal, subject.principalId)).toBe(0)
++    expect(await count(user, subject.userId)).toBe(0)
++    expect(await count(conversations, theirs.conversation.id)).toBe(1)
++    expect(await count(files, theirs.file.id)).toBe(1)
++    expect(await count(principal, agent.principalId)).toBe(1)
++  })
++
++  it('never resolves a person by a visitor email someone else typed', async () => {
++    const alice = await person({ email: 'alice@example.test' })
++    const bob = await person({ externalId: 'sub-bob', email: 'bob@example.test' })
++    const typed = await thread(bob.principalId, { visitorEmail: 'alice@example.test' })
++    const unrelated = await thread(bob.principalId)
++
++    const plan = await planSupportErasure({ email: 'alice@example.test' })
++    expect(plan).toMatchObject({ refused: null, accounts: 1, users: 1, conversations: 0 })
++    await applySupportErasure({ email: 'alice@example.test' }, plan.token)
++
++    expect(await count(user, alice.userId)).toBe(0)
++    expect(await count(user, bob.userId)).toBe(1)
++    expect(await count(conversations, typed.conversation.id)).toBe(1)
++    expect(await count(conversations, unrelated.conversation.id)).toBe(1)
++  })
++
++  it("keeps a file another person's thread also carries (an agent's shared upload)", async () => {
++    const subject = await person({ externalId: 'sub-shared' })
++    const other = await person()
++    const agent = await person({ role: 'member' })
++    const theirs = await thread(other.principalId)
++    const guideMessage = await say(theirs.conversation.id, agent.principalId, {
++      senderType: 'agent',
++    })
++    const guide = await file(agent.principalId, guideMessage.id)
++    await testDb
++      .update(conversationMessages)
++      .set({ attachments: attach(guide) as never })
++      .where(eq(conversationMessages.id, guideMessage.id))
++    const mine = await thread(subject.principalId)
++    await say(mine.conversation.id, agent.principalId, {
++      senderType: 'agent',
++      attachments: attach(guide) as never,
++    })
++
++    const plan = await planSupportErasure({ externalId: 'sub-shared' })
++    await applySupportErasure({ externalId: 'sub-shared' }, plan.token)
++
++    expect(await count(files, guide.id)).toBe(1)
++    expect(deleted).not.toContain(guide.storageKey)
++    expect(deleted).toContain(mine.file.storageKey)
++  })
++
++  it('finds what native removal left: the user row by email, and its threads on request', async () => {
++    const erin = await person({ externalId: 'sub-erin', email: 'erin@example.test' })
++    const old = await thread(erin.principalId, { visitorEmail: 'erin@example.test' })
++    await removePortalUser(erin.principalId)
++    const [husk] = await testDb.select().from(user).where(eq(user.id, erin.userId))
++    expect(husk?.email).toBe('erin@example.test')
++
++    const plain = await planSupportErasure({ email: 'erin@example.test' })
++    expect(plain).toMatchObject({ refused: null, users: 1, removedThreads: 1, conversations: 0 })
++    const withThreads = await planSupportErasure({
++      email: 'erin@example.test',
++      includeRemovedThreads: true,
++    })
++    expect(withThreads).toMatchObject({
++      refused: null,
++      users: 1,
++      removedThreads: 1,
++      conversations: 1,
++    })
++    await applySupportErasure(
++      { email: 'erin@example.test', includeRemovedThreads: true },
++      withThreads.token
++    )
++
++    expect(await count(user, erin.userId)).toBe(0)
++    expect(await count(conversations, old.conversation.id)).toBe(0)
++    expect(await count(principal, DELETED_USER_PRINCIPAL_ID)).toBe(1)
++  })
++
++  it("finds a contact-email participant, deletes their reply in another person's thread and clears its preview", async () => {
++    const owner = await person()
++    const shared = await thread(owner.principalId)
++    const cc = await anonymous('cc.person@example.test')
++    const reply = await say(shared.conversation.id, cc, { content: 'my reply as CC' })
++    await testDb
++      .update(conversations)
++      .set({ lastMessagePreview: 'my reply as CC' })
++      .where(eq(conversations.id, shared.conversation.id))
++
++    const plan = await planSupportErasure({ email: 'cc.person@example.test' })
++    expect(plan).toMatchObject({ refused: null, contacts: 1, messages: 1, conversations: 0 })
++    await applySupportErasure({ email: 'cc.person@example.test' }, plan.token)
++
++    expect(await messageCount(reply.id)).toBe(0)
++    expect(await count(principal, cc)).toBe(0)
++    const [after] = await testDb
++      .select()
++      .from(conversations)
++      .where(eq(conversations.id, shared.conversation.id))
++    expect(after?.lastMessagePreview).toBeNull()
++    expect(await messageCount(shared.message.id)).toBe(1)
++  })
++
++  it('deletes mail-log rows by address (also "Name <address>") and by thread', async () => {
++    const subject = await person({ externalId: 'sub-mail', email: 'dana@example.test' })
++    const mine = await thread(subject.principalId)
++    const base = { direction: 'inbound', emailType: 'reply', status: 'received' }
++    await testDb.insert(emailLog).values([
++      { ...base, address: 'Dana Example <dana@example.test>', subject: 'Help' },
++      { ...base, address: 'DANA@example.test', subject: 'Help again' },
++      {
++        ...base,
++        direction: 'outbound',
++        address: 'agent@example.test',
++        subject: 'Re',
++        conversationId: mine.conversation.id,
++      },
++      { ...base, address: 'someone@example.test', subject: 'Unrelated' },
++    ])
++
++    const plan = await planSupportErasure({ externalId: 'sub-mail' })
++    expect(plan.emailLog).toBe(3)
++    await applySupportErasure({ externalId: 'sub-mail' }, plan.token)
++
++    const left = await testDb.select({ address: emailLog.address }).from(emailLog)
++    expect(left.map((r) => r.address)).toEqual(['someone@example.test'])
++  })
++
++  it('deletes inline images only it names, its back-office tickets and teammates’ notifications', async () => {
++    const subject = await person({ externalId: 'sub-inline' })
++    const mine = await thread(subject.principalId)
++    await say(mine.conversation.id, subject.principalId, {
++      content:
++        'pasted /api/storage/chat-images/2026/10/mine.png and /api/storage/chat-images/2026/10/shared.png',
++    })
++    const other = await person()
++    const theirs = await thread(other.principalId)
++    await say(theirs.conversation.id, other.principalId, {
++      content: '/api/storage/chat-images/2026/10/shared.png',
++    })
++    const requested = await ticketFor(subject.principalId, 'back_office')
++    const teamOnly = await ticketFor(null, 'back_office')
++    await testDb.insert(ticketConversations).values({
++      ticketId: teamOnly.id,
++      conversationId: mine.conversation.id,
++      ticketType: 'back_office',
++    })
++    const agent = await person({ role: 'member' })
++    await testDb.insert(inAppNotifications).values({
++      principalId: agent.principalId,
++      type: 'conversation_reply',
++      title: 'Person replied',
++      body: 'preview of the reply',
++      metadata: { conversationId: mine.conversation.id },
++    })
++
++    const plan = await planSupportErasure({ externalId: 'sub-inline' })
++    await applySupportErasure({ externalId: 'sub-inline' }, plan.token)
++
++    expect(deleted).toContain('chat-images/2026/10/mine.png')
++    expect(deleted).not.toContain('chat-images/2026/10/shared.png')
++    expect(await count(tickets, requested.id)).toBe(0)
++    expect(await count(tickets, teamOnly.id)).toBe(1)
++    expect(
++      await testDb
++        .select()
++        .from(inAppNotifications)
++        .where(eq(inAppNotifications.principalId, agent.principalId))
++    ).toHaveLength(0)
++  })
++
++  it('never erases a signed-in person who typed the address as their contact email', async () => {
++    const victim = await person({ externalId: 'sub-victim', email: 'victim@example.test' })
++    await thread(victim.principalId)
++    const typist = await person({ externalId: 'sub-typist', email: 'typist@example.test' })
++    await testDb
++      .update(principal)
++      .set({ contactEmail: 'victim@example.test' })
++      .where(eq(principal.id, typist.principalId))
++    const typistThread = await thread(typist.principalId)
++
++    const plan = await planSupportErasure({
++      externalId: 'sub-victim',
++      email: 'victim@example.test',
++    })
++    expect(plan).toMatchObject({
++      refused: null,
++      accounts: 1,
++      contacts: 0,
++      conversations: 1,
++      otherAccountsSkipped: 1,
++    })
++    await applySupportErasure(
++      { externalId: 'sub-victim', email: 'victim@example.test' },
++      plan.token
++    )
++
++    expect(await count(principal, typist.principalId)).toBe(1)
++    expect(await count(conversations, typistThread.conversation.id)).toBe(1)
++    expect(deleted).not.toContain(typistThread.file.storageKey)
++  })
++
++  it('refuses an email that belongs to another account than the external id', async () => {
++    await person({ externalId: 'sub-a' })
++    const b = await person({ email: 'b@example.test' })
++    const plan = await planSupportErasure({ externalId: 'sub-a', email: 'b@example.test' })
++    expect(plan.refused).toMatch(/different account/)
++    await expect(
++      applySupportErasure({ externalId: 'sub-a', email: 'b@example.test' }, plan.token)
++    ).rejects.toBeInstanceOf(SupportErasureRefused)
++    expect(await count(user, b.userId)).toBe(1)
++    // The same account by both selectors is fine.
++    await person({ externalId: 'sub-c', email: 'c@example.test' })
++    expect(
++      (await planSupportErasure({ externalId: 'sub-c', email: 'c@example.test' })).refused
++    ).toBeNull()
++  })
++
++  it('refuses a stale token: a message that arrived after the plan is never erased unseen', async () => {
++    const subject = await person({ externalId: 'sub-stale' })
++    const mine = await thread(subject.principalId)
++    const plan = await planSupportErasure({ externalId: 'sub-stale' })
++    await say(mine.conversation.id, subject.principalId, { content: 'one more thing' })
++
++    await expect(
++      applySupportErasure({ externalId: 'sub-stale' }, plan.token)
++    ).rejects.toBeInstanceOf(SupportErasureRefused)
++    expect(deleted).toEqual([])
++    expect(await count(conversations, mine.conversation.id)).toBe(1)
++  })
++
++  it('a storage failure changes no row; a re-plan and apply completes', async () => {
++    const subject = await person({ externalId: 'sub-storage' })
++    const mine = await thread(subject.principalId)
++    failingKeys.add(mine.file.storageKey)
++    const plan = await planSupportErasure({ externalId: 'sub-storage' })
++
++    await expect(applySupportErasure({ externalId: 'sub-storage' }, plan.token)).rejects.toThrow(
++      /storage unavailable/
++    )
++    expect(await count(conversations, mine.conversation.id)).toBe(1)
++    expect(await count(files, mine.file.id)).toBe(1)
++    expect(await count(user, subject.userId)).toBe(1)
++
++    failingKeys.clear()
++    const again = await planSupportErasure({ externalId: 'sub-storage' })
++    expect(again.token).toBe(plan.token)
++    await applySupportErasure({ externalId: 'sub-storage' }, again.token)
++    expect(await count(conversations, mine.conversation.id)).toBe(0)
++  })
++
++  it('refuses a team principal, an unknown person and a malformed selector', async () => {
++    await person({ externalId: 'sub-agent', role: 'admin' })
++    const plan = await planSupportErasure({ externalId: 'sub-agent' })
++    expect(plan.refused).toMatch(/team principal/)
++    await expect(
++      applySupportErasure({ externalId: 'sub-agent' }, plan.token)
++    ).rejects.toBeInstanceOf(SupportErasureRefused)
++    expect((await planSupportErasure({ externalId: 'nobody' })).refused).toBe('no matching person')
++    await expect(planSupportErasure({})).rejects.toThrow(/external id or an email/)
++    await expect(planSupportErasure({ email: '   ' })).rejects.toThrow(/external id or an email/)
++    await expect(planSupportErasure({ email: 'not an email' })).rejects.toThrow(/malformed/)
++  })
++
++  it('re-attributes posts and comments by default; deletes posts on request without hiding merged duplicates', async () => {
++    const subject = await person({ externalId: 'sub-posts' })
++    const postId = await feedbackPost(subject.principalId)
++    const otherAuthor = await person()
++    const otherPost = await feedbackPost(otherAuthor.principalId)
++    const [comment] = await testDb
++      .insert(postComments)
++      .values({ postId: otherPost, principalId: subject.principalId, content: 'me too' })
++      .returning()
++
++    const plan = await planSupportErasure({ externalId: 'sub-posts' })
++    expect(plan.posts).toBe(0)
++    await applySupportErasure({ externalId: 'sub-posts' }, plan.token)
++    const [kept] = await testDb
++      .select({ principalId: posts.principalId })
++      .from(posts)
++      .where(eq(posts.id, postId))
++    expect(kept!.principalId).toBe(DELETED_USER_PRINCIPAL_ID)
++    const [movedComment] = await testDb
++      .select({ principalId: postComments.principalId })
++      .from(postComments)
++      .where(eq(postComments.id, comment!.id))
++    expect(movedComment!.principalId).toBe(DELETED_USER_PRINCIPAL_ID)
++
++    const second = await person({ externalId: 'sub-posts-delete' })
++    const canonical = await feedbackPost(second.principalId)
++    const duplicate = await feedbackPost(otherAuthor.principalId, canonical)
++    const withPosts = await planSupportErasure({
++      externalId: 'sub-posts-delete',
++      deletePosts: true,
++    })
++    expect(withPosts.posts).toBe(1)
++    await applySupportErasure(
++      { externalId: 'sub-posts-delete', deletePosts: true },
++      withPosts.token
++    )
++    expect(await count(posts, canonical)).toBe(0)
++    const [dup] = await testDb
++      .select({ c: posts.canonicalPostId })
++      .from(posts)
++      .where(eq(posts.id, duplicate))
++    expect(dup!.c).toBeNull()
++  })
++
++  it('is complete: by email, nothing of the person is left to plan afterwards', async () => {
++    const subject = await person({ externalId: 'sub-twice', email: 'twice@example.test' })
++    await thread(subject.principalId)
++    const plan = await planSupportErasure({ email: 'twice@example.test' })
++    await applySupportErasure({ email: 'twice@example.test' }, plan.token)
++    expect((await planSupportErasure({ email: 'twice@example.test' })).refused).toBe(
++      'no matching person'
++    )
++  })
++})
+diff --git a/apps/web/src/lib/server/domains/conversation/conversation.auto-ack.ts b/apps/web/src/lib/server/domains/conversation/conversation.auto-ack.ts
+index 8f5a21f01..79d598dfb 100644
+--- a/apps/web/src/lib/server/domains/conversation/conversation.auto-ack.ts
++++ b/apps/web/src/lib/server/domains/conversation/conversation.auto-ack.ts
+@@ -9,6 +9,7 @@ import type { ParsedInboundEmail } from './conversation.email-inbound'
+ import { ownEmailDomains } from './conversation.email-channel'
+ import { normalizeSenderAddress } from './conversation.email-inbound'
+ import { deliverInboundNotification } from './conversation.inbound-notifications'
++import { withEmailOperationId } from '@quackback/email/idempotency'
+ 
+ const log = logger.child({ component: 'conversation-auto-ack' })
+ 
+@@ -125,8 +126,12 @@ export async function maybeSendColdInboundAck(opts: {
+       references: inboundId ? [inboundId] : undefined,
+       conversationId: opts.conversationId,
+     }
+-    const result = await deliverInboundNotification(getEmailProvider(), () =>
+-      sendConversationAutoAckEmail(message)
++    const incomingIdentity = opts.parsed.messageId ?? opts.parsed.transportMessageId
++    const result = await withEmailOperationId(
++      'conversation-auto-ack',
++      incomingIdentity ? `${opts.conversationId}:${incomingIdentity}` : undefined,
++      () =>
++        deliverInboundNotification(getEmailProvider(), () => sendConversationAutoAckEmail(message))
+     )
+     await recordSent(opts.conversationId, minted, result)
+     return 'sent'
+diff --git a/apps/web/src/lib/server/domains/conversation/conversation.notify-closed.ts b/apps/web/src/lib/server/domains/conversation/conversation.notify-closed.ts
+index 34a46f182..069017f8d 100644
+--- a/apps/web/src/lib/server/domains/conversation/conversation.notify-closed.ts
++++ b/apps/web/src/lib/server/domains/conversation/conversation.notify-closed.ts
+@@ -9,6 +9,7 @@ import { logger } from '@/lib/server/logger'
+ import { ensureEmailLogSink } from '@/lib/server/email/email-log.sink'
+ import { claimCloseEmailRatingAsk, releaseRatingAsk } from './csat-request.service'
+ import { getsAutomatedEmail } from '@/lib/server/domains/principals/blocking'
++import { withEmailOperationId } from '@quackback/email/idempotency'
+ 
+ const log = logger.child({ component: 'conversation-notify-closed' })
+ 
+@@ -31,6 +32,7 @@ export async function notifyConversationClosed(opts: {
+         visitorPrincipalId: conversations.visitorPrincipalId,
+         visitorEmail: conversations.visitorEmail,
+         endReason: conversations.endReason,
++        resolvedAt: conversations.resolvedAt,
+       })
+       .from(conversations)
+       .where(eq(conversations.id, opts.conversationId))
+@@ -93,9 +95,14 @@ export async function notifyConversationClosed(opts: {
+ 
+     const { sendConversationClosedEmail } = await import('@quackback/email')
+     const { recipientEmailLocale } = await import('@/lib/server/email/email-locale')
+-    const result = await sendConversationClosedEmail({
++    const i18n = await recipientEmailLocale({ principalId: conv.visitorPrincipalId })
++    const result = await withEmailOperationId(
++      'conversation-closed',
++      conv.resolvedAt ? `${conv.id}:${conv.resolvedAt.toISOString()}:${opts.variant}` : undefined,
++      () =>
++        sendConversationClosedEmail({
+       to: recipient,
+-      i18n: await recipientEmailLocale({ principalId: conv.visitorPrincipalId }),
++      i18n,
+       workspaceName: ctx.workspaceName,
+       variant: opts.variant,
+       conversationSubject: conv.subject ?? undefined,
+@@ -103,7 +110,8 @@ export async function notifyConversationClosed(opts: {
+       ratingUrls,
+       ...envelope,
+       conversationId: opts.conversationId,
+-    }).catch(async (err: unknown) => {
++        })
++    ).catch(async (err: unknown) => {
+       if (ratingAsk) await releaseRatingAsk(ratingAsk)
+       throw err
+     })
+diff --git a/apps/web/src/lib/server/domains/conversation/conversation.notify.ts b/apps/web/src/lib/server/domains/conversation/conversation.notify.ts
+index 7701ddd8e..c232638f0 100644
+--- a/apps/web/src/lib/server/domains/conversation/conversation.notify.ts
++++ b/apps/web/src/lib/server/domains/conversation/conversation.notify.ts
+@@ -40,7 +40,7 @@ import {
+ import { randomUUID } from 'node:crypto'
+ import { agentReplyDisplayName, assembleOutboundThreading } from '@quackback/email'
+ import { recipientEmailLocale } from '@/lib/server/email/email-locale'
+-import { withEmailIdempotencyKey } from '@quackback/email/idempotency'
++import { withEmailIdempotencyKey, withEmailOperationId } from '@quackback/email/idempotency'
+ import type { EmailAttachment } from '@quackback/email'
+ import { getChannelDescriptor } from '@/lib/shared/channels'
+ import { requireChannelAdapter } from '@/lib/server/domains/channels'
+@@ -282,6 +282,7 @@ async function resolveVisitorConversationLink(
+  * events/handlers/notification.ts) — this function is now email-only.
+  */
+ export async function notifyVisitorMessage(opts: {
++  messageId?: ConversationMessageId
+   conversation: Conversation
+   content: string
+   /** Rich message body (TipTap doc) rendered inline in the email, when present. */
+@@ -401,27 +402,32 @@ export async function notifyVisitorMessage(opts: {
+           // Prepare each message inside its slot. A pre-send retry keeps the
+           // same Message-ID and language without querying the recipient again.
+           let message: Omit<Parameters<typeof sendConversationMessageEmail>[0], 'to'> | undefined
+-          return deliverInboundNotification(provider, async () => {
+-            message ??= {
+-              i18n: await recipientEmailLocale({ principalId: t.principalId }),
+-              direction: 'visitor_message',
+-              purpose: 'support.new_message',
+-              senderName: opts.authorName,
+-              messagePreview: body,
+-              bodyHtml: resolvedBody.bodyHtml,
+-              attachments: resolvedBody.attachments,
+-              ctaUrl,
+-              workspaceName: ctx.workspaceName,
+-              logoUrl: ctx.logoUrl ?? undefined,
+-              isFirstMessage: opts.isFirstMessage,
+-              conversationSubject: opts.conversation.subject,
+-              messageId: mintTeamOutboundMessageId(opts.conversation.id) ?? undefined,
+-              inReplyTo: teamRoot ?? undefined,
+-              references: teamRoot ? [teamRoot] : undefined,
+-              conversationId: opts.conversation.id,
+-            }
+-            return mailContact(sendConversationMessageEmail, t.to, message)
+-          })
++          return withEmailOperationId(
++            'conversation-team',
++            opts.messageId ? `${opts.conversation.id}:${opts.messageId}:${t.principalId}` : undefined,
++            () =>
++              deliverInboundNotification(provider, async () => {
++                message ??= {
++                  i18n: await recipientEmailLocale({ principalId: t.principalId }),
++                  direction: 'visitor_message',
++                  purpose: 'support.new_message',
++                  senderName: opts.authorName,
++                  messagePreview: body,
++                  bodyHtml: resolvedBody.bodyHtml,
++                  attachments: resolvedBody.attachments,
++                  ctaUrl,
++                  workspaceName: ctx.workspaceName,
++                  logoUrl: ctx.logoUrl ?? undefined,
++                  isFirstMessage: opts.isFirstMessage,
++                  conversationSubject: opts.conversation.subject,
++                  messageId: mintTeamOutboundMessageId(opts.conversation.id) ?? undefined,
++                  inReplyTo: teamRoot ?? undefined,
++                  references: teamRoot ? [teamRoot] : undefined,
++                  conversationId: opts.conversation.id,
++                }
++                return mailContact(sendConversationMessageEmail, t.to, message)
++              })
++          )
+         })
+     )
+   } catch (err) {
+@@ -512,6 +518,7 @@ async function sendWithRetry<T>(
+  * visitor. The two callers differ only in `direction`.
+  */
+ export async function sendVisitorConversationEmail(opts: {
++  messageId?: ConversationMessageId
+   conversationId: ConversationId
+   visitorPrincipalId: PrincipalId
+   recipient: string
+@@ -572,7 +579,9 @@ export async function sendVisitorConversationEmail(opts: {
+   // the same reason the threading is minted there: a provider that accepted an
+   // attempt we saw fail then delivers the retry as the same message, not a
+   // second one.
+-  const result = await withEmailIdempotencyKey(`conversation-email:${randomUUID()}`, () =>
++  const operation=opts.messageId?`conversation-email:${opts.conversationId}:${opts.messageId}:${opts.visitorPrincipalId}`:undefined
++  const key=operation??(process.env.EMAIL_SIDECAR_URL?undefined:`conversation-email:${randomUUID()}`)
++  const result = await withEmailIdempotencyKey(key, () =>
+     sendWithRetry(opts.conversationId, () =>
+       sendConversationMessageEmail({
+         to: opts.recipient,
+diff --git a/apps/web/src/lib/server/domains/conversation/conversation.service.ts b/apps/web/src/lib/server/domains/conversation/conversation.service.ts
+index 3a3dd2b26..bace7c6b4 100644
+--- a/apps/web/src/lib/server/domains/conversation/conversation.service.ts
++++ b/apps/web/src/lib/server/domains/conversation/conversation.service.ts
+@@ -668,6 +668,7 @@ export async function sendVisitorMessage(
+   }
+ 
+   void notifyVisitorMessage({
++    messageId: txResult.message.id,
+     conversation: txResult.conversation,
+     // Full text, not the truncated preview — notify derives its own
+     // subject/preheader excerpt and renders the whole body inline.
+diff --git a/apps/web/src/lib/server/domains/conversation/conversation.support-retention.ts b/apps/web/src/lib/server/domains/conversation/conversation.support-retention.ts
+new file mode 100644
+index 000000000..c5ac41b1c
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/conversation/conversation.support-retention.ts
+@@ -0,0 +1,493 @@
++/**
++ * Support retention: permanently deletes support conversations, customer
++ * tickets and soft-deleted messages once a workspace-chosen window has passed,
++ * so a published retention period is something the software keeps rather than
++ * a promise someone has to remember.
++ *
++ * OFF UNLESS CONFIGURED. Nothing runs while every `SUPPORT_RETENTION_*`
++ * variable is unset. Once any is set the job is armed, and a malformed or
++ * incomplete configuration fails it loudly instead of turning the sweep off: a
++ * silent no-op here is a broken privacy promise no dashboard would show.
++ *
++ * What goes, each by its own rule:
++ *
++ *  - CLOSED CONVERSATIONS, `closedDays` after they were closed AND after every
++ *    sign of activity: the last visitor-facing message, any message at all
++ *    (internal notes and system events included), and the row's own
++ *    `updated_at` (tags, assignment, attributes). A reopen leaves the thread
++ *    `open` or `snoozed`; a note or edit on a closed thread restarts its clock.
++ *    Spam included: an agent's manual filing is still a person's data
++ *    (machine-filed spam already goes at 30 days through spam-retention).
++ *  - IDLE CONVERSATIONS (optional, `SUPPORT_RETENTION_IDLE_DAYS`), any status,
++ *    when nothing about them moved for that long. A snooze timer still ahead
++ *    keeps a thread. This is the workspace's own rule that a thread untouched
++ *    for that long is no longer needed, open or not.
++ *  - CUSTOMER TICKETS go with their conversation, in the same transaction, but
++ *    only when every customer ticket linked to it is finished: closed past the
++ *    window, untouched past the idle window, or soft-deleted. An open ticket
++ *    inside the window keeps the whole conversation. Unlinked customer tickets
++ *    follow the same rules on their own. Back-office and tracker tickets are
++ *    the team's records and are never touched.
++ *  - SOFT-DELETED TICKETS AND MESSAGES, `closedDays` after the delete. A
++ *    deleted message keeps its text and attachments until then.
++ *  - FILE TOMBSTONES (name, size, hash of a file whose bytes are already gone),
++ *    `closedDays` after the bytes went.
++ *
++ * A HOLD keeps a conversation: one tagged with the hold tag
++ * (`SUPPORT_RETENTION_HOLD_TAG`, default `retention-hold`, compared without
++ * letter case like every tag name; a soft-deleted tag still holds) is skipped,
++ * with its tickets and deleted messages. Renaming or hard-deleting the tag
++ * releases every hold, so a run with no such tag logs a warning.
++ *
++ * BYTES. Attached files follow without new storage code: `files.message_id`
++ * is ON DELETE SET NULL, so a deleted message orphans its file and the next
++ * `file-retention` run (scheduled after this one) deletes the objects unless a
++ * message that stays still names the file. Inline images (`chat-images/`,
++ * `widget-images/` refs in a message body or a legacy attachment) have no file
++ * row, so this sweep deletes those objects itself, before the rows, and only
++ * when no message that stays names them; a storage failure keeps the thread
++ * for the next run.
++ *
++ * LOCKING. Each batch locks its conversations and their customer tickets with
++ * `FOR UPDATE SKIP LOCKED` (never waiting, so it cannot deadlock with a ticket
++ * status sync), then reads the tickets' status in a fresh statement, so a
++ * reopen committed while the batch ran is seen. A row someone else holds is
++ * left for the next run.
++ */
++import { sql } from 'drizzle-orm'
++import { db, type Transaction } from '@/lib/server/db'
++import { getExecuteRows } from '@/lib/server/utils/execute-rows'
++import { logger } from '@/lib/server/logger'
++import { deleteObject } from '@/lib/server/storage/s3'
++import { FILES_PREFIX } from '@/lib/server/domains/files/files.service'
++import {
++  deleteInlineImages,
++  deleteNotificationsFor,
++  uuidArray,
++  type MessageMedia,
++} from './support-data'
++
++const log = logger.child({ component: 'support-retention' })
++
++const DAY_MS = 86_400_000
++export const SUPPORT_RETENTION_MIN_DAYS = 30
++export const SUPPORT_RETENTION_MAX_DAYS = 3650
++export const DEFAULT_SUPPORT_RETENTION_HOLD_TAG = 'retention-hold'
++const VARIABLES = [
++  'SUPPORT_RETENTION_CLOSED_DAYS',
++  'SUPPORT_RETENTION_IDLE_DAYS',
++  'SUPPORT_RETENTION_HOLD_TAG',
++] as const
++
++export interface SupportRetentionPolicy {
++  closedDays: number
++  idleDays: number | null
++  holdTag: string
++}
++
++export class SupportRetentionConfigError extends Error {
++  constructor(message: string) {
++    super(message)
++    this.name = 'SupportRetentionConfigError'
++  }
++}
++
++const isSet = (value: string | undefined) => (value ?? '').trim() !== ''
++
++/** True once an operator has set any retention variable; a malformed value still counts. */
++export function supportRetentionConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
++  return VARIABLES.some((name) => isSet(env[name]))
++}
++
++function parseDays(name: string, raw: string): number {
++  const value = raw.trim()
++  if (!/^\d+$/.test(value)) {
++    throw new SupportRetentionConfigError(`${name} must be a whole number of days`)
++  }
++  const days = Number(value)
++  if (days < SUPPORT_RETENTION_MIN_DAYS || days > SUPPORT_RETENTION_MAX_DAYS) {
++    throw new SupportRetentionConfigError(
++      `${name} must be between ${SUPPORT_RETENTION_MIN_DAYS} and ${SUPPORT_RETENTION_MAX_DAYS} days`
++    )
++  }
++  return days
++}
++
++/** The configured policy, null when nothing is set; throws on anything set but invalid. */
++export function readSupportRetentionPolicy(
++  env: NodeJS.ProcessEnv = process.env
++): SupportRetentionPolicy | null {
++  if (!supportRetentionConfigured(env)) return null
++  if (!isSet(env.SUPPORT_RETENTION_CLOSED_DAYS)) {
++    throw new SupportRetentionConfigError(
++      'SUPPORT_RETENTION_CLOSED_DAYS is required when any support retention variable is set'
++    )
++  }
++  const closedDays = parseDays('SUPPORT_RETENTION_CLOSED_DAYS', env.SUPPORT_RETENTION_CLOSED_DAYS!)
++  const idleDays = isSet(env.SUPPORT_RETENTION_IDLE_DAYS)
++    ? parseDays('SUPPORT_RETENTION_IDLE_DAYS', env.SUPPORT_RETENTION_IDLE_DAYS!)
++    : null
++  if (idleDays !== null && idleDays < closedDays) {
++    throw new SupportRetentionConfigError(
++      'SUPPORT_RETENTION_IDLE_DAYS cannot be shorter than SUPPORT_RETENTION_CLOSED_DAYS'
++    )
++  }
++  const holdTag =
++    (env.SUPPORT_RETENTION_HOLD_TAG ?? '').trim() || DEFAULT_SUPPORT_RETENTION_HOLD_TAG
++  return { closedDays, idleDays, holdTag }
++}
++
++export interface SupportRetentionResult {
++  conversations: number
++  tickets: number
++  messages: number
++  fileTombstones: number
++  /** Inline image objects deleted with the rows that named them. */
++  inlineImages: number
++  /** True when the time budget ran out before every rule was drained. */
++  truncated: boolean
++}
++
++interface Cutoffs {
++  closed: string
++  /** Null when no idle window is configured. */
++  idle: string | null
++  now: string
++  holdTag: string
++}
++
++const holdFor = (conversationId: ReturnType<typeof sql>, holdTag: string) => sql`
++  EXISTS (
++    SELECT 1 FROM conversation_tag_assignments a
++    JOIN conversation_tags t ON t.id = a.conversation_tag_id
++    WHERE a.conversation_id = ${conversationId} AND lower(t.name) = lower(${holdTag})
++  )`
++
++/**
++ * A customer ticket counts as finished: soft-deleted past the window, closed
++ * past the window, or untouched past the idle window. `t` and `s` are the
++ * ticket and its status.
++ */
++const ticketFinished = (c: Cutoffs) => sql`(
++  (t.deleted_at IS NOT NULL AND t.deleted_at < ${c.closed}::timestamptz)
++  OR (s.category = 'closed' AND coalesce(t.resolved_at, t.updated_at) < ${c.closed}::timestamptz
++      AND t.updated_at < ${c.closed}::timestamptz)
++  OR (${c.idle}::timestamptz IS NOT NULL AND t.updated_at < ${c.idle}::timestamptz)
++)`
++
++/** No message of any kind in the conversation since `cutoff`. */
++const quietSince = (cutoff: string) => sql`NOT EXISTS (
++  SELECT 1 FROM conversation_messages m
++  WHERE m.conversation_id = c.id AND m.created_at >= ${cutoff}::timestamptz
++)`
++
++/** One batch of conversations, with the customer tickets that go with them. */
++async function deleteConversationBatch(
++  tx: Transaction,
++  c: Cutoffs,
++  after: string | null,
++  batchSize: number
++): Promise<{ scanned: string[]; conversations: number; tickets: number; inlineImages: number }> {
++  const candidates = getExecuteRows<{ id: string }>(
++    await tx.execute(sql`
++      SELECT c.id FROM conversations c
++      WHERE (
++          (c.status = 'closed'
++            AND coalesce(c.resolved_at, c.last_message_at) < ${c.closed}::timestamptz
++            AND c.last_message_at < ${c.closed}::timestamptz
++            AND coalesce(c.updated_at, c.created_at) < ${c.closed}::timestamptz
++            AND ${quietSince(c.closed)})
++          OR (${c.idle}::timestamptz IS NOT NULL
++            AND c.last_message_at < ${c.idle}::timestamptz
++            AND coalesce(c.updated_at, c.created_at) < ${c.idle}::timestamptz
++            AND ${quietSince(c.idle ?? c.now)}
++            AND NOT (c.status = 'snoozed' AND c.snoozed_until IS NOT NULL
++                     AND c.snoozed_until > ${c.now}::timestamptz))
++        )
++        AND NOT ${holdFor(sql`c.id`, c.holdTag)}
++        AND (${after}::uuid IS NULL OR c.id > ${after}::uuid)
++      ORDER BY c.id
++      LIMIT ${batchSize}
++      FOR UPDATE OF c SKIP LOCKED
++    `)
++  ).map((r) => r.id)
++  const none = { scanned: candidates, conversations: 0, tickets: 0, inlineImages: 0 }
++  if (candidates.length === 0) return none
++
++  // Every customer ticket linked to a candidate, and which of them this batch could lock.
++  const linked = getExecuteRows<{ conversation_id: string; ticket_id: string }>(
++    await tx.execute(sql`
++      SELECT tc.conversation_id, tc.ticket_id FROM ticket_conversations tc
++      JOIN tickets t ON t.id = tc.ticket_id
++      WHERE tc.conversation_id = ANY(${uuidArray(candidates)}) AND t.type = 'customer'
++    `)
++  )
++  const lockedTickets = new Set(
++    getExecuteRows<{ id: string }>(
++      await tx.execute(sql`
++        SELECT t.id FROM tickets t
++        WHERE t.id = ANY(${uuidArray(linked.map((l) => l.ticket_id))})
++        FOR UPDATE OF t SKIP LOCKED
++      `)
++    ).map((r) => r.id)
++  )
++  // A fresh statement: a status change committed while this batch ran is seen here.
++  const finishedTickets = new Set(
++    getExecuteRows<{ id: string }>(
++      await tx.execute(sql`
++        SELECT t.id FROM tickets t
++        JOIN ticket_statuses s ON s.id = t.status_id
++        WHERE t.id = ANY(${uuidArray([...lockedTickets])}) AND ${ticketFinished(c)}
++      `)
++    ).map((r) => r.id)
++  )
++  const blocked = new Set(
++    linked.filter((l) => !finishedTickets.has(l.ticket_id)).map((l) => l.conversation_id)
++  )
++  let doomed = candidates.filter((id) => !blocked.has(id))
++  if (doomed.length === 0) return none
++  const ticketOf = new Map(linked.map((l) => [l.ticket_id, l.conversation_id]))
++  const doomedTickets = linked
++    .filter((l) => doomed.includes(l.conversation_id))
++    .map((l) => l.ticket_id)
++
++  const media = getExecuteRows<MessageMedia>(
++    await tx.execute(sql`
++      SELECT m.id, coalesce(m.conversation_id, m.ticket_id) AS owner, m.content,
++             m.content_json::text AS content_json, m.attachments::text AS attachments
++      FROM conversation_messages m
++      WHERE m.conversation_id = ANY(${uuidArray(doomed)}) OR m.ticket_id = ANY(${uuidArray(doomedTickets)})
++    `)
++  )
++  const images = await deleteInlineImages(tx, media)
++  const failed = new Set([...images.failedOwners].map((owner) => ticketOf.get(owner) ?? owner))
++  doomed = doomed.filter((id) => !failed.has(id))
++  if (doomed.length === 0) return { ...none, inlineImages: images.deleted }
++
++  // A ticket goes only when every conversation it is linked to goes with it.
++  const ticketIds = linked.filter((l) => doomed.includes(l.conversation_id)).map((l) => l.ticket_id)
++  const tickets = getExecuteRows<{ id: string }>(
++    await tx.execute(sql`
++      DELETE FROM tickets t
++      WHERE t.id = ANY(${uuidArray(ticketIds)})
++        AND NOT EXISTS (
++          SELECT 1 FROM ticket_conversations tc
++          WHERE tc.ticket_id = t.id AND NOT (tc.conversation_id = ANY(${uuidArray(doomed)}))
++        )
++      RETURNING t.id
++    `)
++  ).length
++  const conversations = getExecuteRows<{ id: string }>(
++    await tx.execute(
++      sql`DELETE FROM conversations WHERE id = ANY(${uuidArray(doomed)}) RETURNING id`
++    )
++  ).length
++  await deleteNotificationsFor(tx, doomed, ticketIds)
++  return { scanned: candidates, conversations, tickets, inlineImages: images.deleted }
++}
++
++/** Customer tickets that no conversation links to, or that were soft-deleted. */
++async function deleteTicketBatch(
++  tx: Transaction,
++  c: Cutoffs,
++  after: string | null,
++  batchSize: number
++): Promise<{ scanned: string[]; deleted: number; inlineImages: number }> {
++  const candidates = getExecuteRows<{ id: string }>(
++    await tx.execute(sql`
++      SELECT t.id FROM tickets t
++      JOIN ticket_statuses s ON s.id = t.status_id
++      WHERE t.type = 'customer'
++        AND (
++          (t.deleted_at IS NOT NULL AND t.deleted_at < ${c.closed}::timestamptz)
++          OR (NOT EXISTS (SELECT 1 FROM ticket_conversations tc WHERE tc.ticket_id = t.id)
++              AND ${ticketFinished(c)})
++        )
++        AND NOT EXISTS (
++          SELECT 1 FROM ticket_conversations tc
++          WHERE tc.ticket_id = t.id AND ${holdFor(sql`tc.conversation_id`, c.holdTag)}
++        )
++        AND (${after}::uuid IS NULL OR t.id > ${after}::uuid)
++      ORDER BY t.id
++      LIMIT ${batchSize}
++      FOR UPDATE OF t SKIP LOCKED
++    `)
++  ).map((r) => r.id)
++  if (candidates.length === 0) return { scanned: [], deleted: 0, inlineImages: 0 }
++  const media = getExecuteRows<MessageMedia>(
++    await tx.execute(sql`
++      SELECT m.id, m.ticket_id AS owner, m.content, m.content_json::text AS content_json,
++             m.attachments::text AS attachments
++      FROM conversation_messages m WHERE m.ticket_id = ANY(${uuidArray(candidates)})
++    `)
++  )
++  const images = await deleteInlineImages(tx, media)
++  const doomed = candidates.filter((id) => !images.failedOwners.has(id))
++  const deleted = getExecuteRows<{ id: string }>(
++    await tx.execute(sql`DELETE FROM tickets WHERE id = ANY(${uuidArray(doomed)}) RETURNING id`)
++  ).length
++  await deleteNotificationsFor(tx, [], doomed)
++  return { scanned: candidates, deleted, inlineImages: images.deleted }
++}
++
++/** Messages soft-deleted longer ago than the window, outside held conversations. */
++async function deleteMessageBatch(
++  tx: Transaction,
++  c: Cutoffs,
++  after: string | null,
++  batchSize: number
++): Promise<{ scanned: string[]; deleted: number; inlineImages: number }> {
++  const media = getExecuteRows<MessageMedia>(
++    await tx.execute(sql`
++      SELECT m.id, m.id AS owner, m.content, m.content_json::text AS content_json,
++             m.attachments::text AS attachments
++      FROM conversation_messages m
++      WHERE m.deleted_at IS NOT NULL AND m.deleted_at < ${c.closed}::timestamptz
++        AND (m.conversation_id IS NULL OR NOT ${holdFor(sql`m.conversation_id`, c.holdTag)})
++        AND (m.ticket_id IS NULL OR NOT EXISTS (
++          SELECT 1 FROM ticket_conversations tc
++          WHERE tc.ticket_id = m.ticket_id AND ${holdFor(sql`tc.conversation_id`, c.holdTag)}
++        ))
++        AND (${after}::uuid IS NULL OR m.id > ${after}::uuid)
++      ORDER BY m.id
++      LIMIT ${batchSize}
++      FOR UPDATE OF m SKIP LOCKED
++    `)
++  )
++  if (media.length === 0) return { scanned: [], deleted: 0, inlineImages: 0 }
++  const images = await deleteInlineImages(tx, media)
++  const doomed = media.map((m) => m.id).filter((id) => !images.failedOwners.has(id))
++  const deleted = getExecuteRows<{ id: string }>(
++    await tx.execute(
++      sql`DELETE FROM conversation_messages WHERE id = ANY(${uuidArray(doomed)}) RETURNING id`
++    )
++  ).length
++  return { scanned: media.map((m) => m.id), deleted, inlineImages: images.deleted }
++}
++
++/**
++ * Tombstones of files whose objects were removed longer ago than the window.
++ * The object is deleted again first (a no-op when it is already gone): a
++ * file-retention run that died between its claim and its storage delete leaves
++ * a tombstone whose bytes remain, and dropping that row would lose the only
++ * record of them. A storage failure keeps the row for the next run.
++ */
++async function deleteTombstoneBatch(c: Cutoffs, after: string | null, batchSize: number) {
++  const rows = getExecuteRows<{ id: string; storage_key: string }>(
++    await db.execute(sql`
++      SELECT f.id, f.storage_key FROM files f
++      WHERE f.deleted_at IS NOT NULL AND f.deleted_at < ${c.closed}::timestamptz
++        AND f.message_id IS NULL
++        AND f.storage_key LIKE ${`${FILES_PREFIX}/%`}
++        AND (${after}::uuid IS NULL OR f.id > ${after}::uuid)
++      ORDER BY f.id
++      LIMIT ${batchSize}
++    `)
++  )
++  const removable: string[] = []
++  for (const row of rows) {
++    try {
++      await deleteObject(row.storage_key)
++      removable.push(row.id)
++    } catch (err) {
++      log.warn({ err, fileId: row.id }, 'tombstone object delete failed; the next run retries it')
++    }
++  }
++  const deleted = getExecuteRows<{ id: string }>(
++    await db.execute(sql`
++      DELETE FROM files
++      WHERE id = ANY(${uuidArray(removable)}) AND deleted_at IS NOT NULL AND message_id IS NULL
++      RETURNING id
++    `)
++  ).length
++  return { scanned: rows.map((r) => r.id), deleted }
++}
++
++type Phase = 'conversations' | 'tickets' | 'messages' | 'fileTombstones'
++const PHASES: Phase[] = ['conversations', 'tickets', 'messages', 'fileTombstones']
++
++/**
++ * Apply `policy` once: every rule in batches of `batchSize`. Each rule gets its
++ * share of what is left of `budgetMs`, so one large backlog cannot starve the
++ * others; whatever is left over runs on the next daily run.
++ */
++export async function sweepSupportRetention(
++  policy: SupportRetentionPolicy,
++  opts?: { now?: Date; batchSize?: number; budgetMs?: number }
++): Promise<SupportRetentionResult> {
++  const now = opts?.now ?? new Date()
++  const batchSize = opts?.batchSize ?? 200
++  const end = Date.now() + (opts?.budgetMs ?? 45_000)
++  const c: Cutoffs = {
++    closed: new Date(now.getTime() - policy.closedDays * DAY_MS).toISOString(),
++    idle:
++      policy.idleDays === null
++        ? null
++        : new Date(now.getTime() - policy.idleDays * DAY_MS).toISOString(),
++    now: now.toISOString(),
++    holdTag: policy.holdTag,
++  }
++  const result: SupportRetentionResult = {
++    conversations: 0,
++    tickets: 0,
++    messages: 0,
++    fileTombstones: 0,
++    inlineImages: 0,
++    truncated: false,
++  }
++
++  const tag = getExecuteRows<{ found: number }>(
++    await db.execute(
++      sql`SELECT 1 AS found FROM conversation_tags WHERE lower(name) = lower(${policy.holdTag}) LIMIT 1`
++    )
++  )
++  if (tag.length === 0) {
++    log.warn(
++      { hold_tag: policy.holdTag },
++      'support retention hold tag does not exist; no conversation is on hold'
++    )
++  }
++
++  for (const [index, phase] of PHASES.entries()) {
++    const deadline = Date.now() + Math.max(0, end - Date.now()) / (PHASES.length - index)
++    let after: string | null = null
++    for (;;) {
++      if (Date.now() >= deadline) {
++        result.truncated = true
++        break
++      }
++      let scanned: string[]
++      if (phase === 'conversations') {
++        const batch = await db.transaction((tx) => deleteConversationBatch(tx, c, after, batchSize))
++        result.conversations += batch.conversations
++        result.tickets += batch.tickets
++        result.inlineImages += batch.inlineImages
++        scanned = batch.scanned
++      } else if (phase === 'tickets') {
++        const batch = await db.transaction((tx) => deleteTicketBatch(tx, c, after, batchSize))
++        result.tickets += batch.deleted
++        result.inlineImages += batch.inlineImages
++        scanned = batch.scanned
++      } else if (phase === 'messages') {
++        const batch = await db.transaction((tx) => deleteMessageBatch(tx, c, after, batchSize))
++        result.messages += batch.deleted
++        result.inlineImages += batch.inlineImages
++        scanned = batch.scanned
++      } else {
++        const batch = await deleteTombstoneBatch(c, after, batchSize)
++        result.fileTombstones += batch.deleted
++        scanned = batch.scanned
++      }
++      if (scanned.length < batchSize) break
++      after = scanned[scanned.length - 1]!
++    }
++  }
++
++  const fields = { ...result, closed_days: policy.closedDays, idle_days: policy.idleDays }
++  if (result.truncated) {
++    log.warn(fields, 'support retention sweep ran out of time; the next run continues')
++  } else {
++    log.info(fields, 'support retention sweep complete')
++  }
++  return result
++}
+diff --git a/apps/web/src/lib/server/domains/conversation/email-sidecar-handler.ts b/apps/web/src/lib/server/domains/conversation/email-sidecar-handler.ts
+new file mode 100644
+index 000000000..a36539b07
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/conversation/email-sidecar-handler.ts
+@@ -0,0 +1,37 @@
++import {createHmac,timingSafeEqual} from 'node:crypto'
++import {readBodyWithLimit} from '@/lib/server/utils/read-body'
++import {inboundAcceptDomains,isEmailInboundConfigured,workspaceSlugFromInboundAddress} from './conversation.email-channel'
++import {currentMailSlug} from './conversation.mail-slug'
++import {parseInboundEmail} from './conversation.email-inbound'
++
++export const SIDECAR_NORMALIZED_CONTENT_TYPE='application/vnd.iplaycafe.void-mail+json'
++export function isSidecarInboundRequest(request:Request):boolean{return (request.headers.get('content-type')??'').split(';')[0].trim().toLowerCase()===SIDECAR_NORMALIZED_CONTENT_TYPE}
++const reply=(status:number)=>Response.json({status:status===200?'accepted':'refused'},{status,headers:{'cache-control':'no-store'}})
++export async function handleSidecarInboundEmail(request:Request):Promise<Response>{
++  const secret=process.env.EMAIL_SIDECAR_INBOUND_SECRET
++  if(!secret||!isEmailInboundConfigured())return reply(503)
++  const timestamp=request.headers.get('x-qb-void-timestamp')??'',signature=request.headers.get('x-qb-void-signature')??''
++  if(!/^\d{10}$/.test(timestamp)||Math.abs(Date.now()/1000-Number(timestamp))>120||!/^[a-f0-9]{64}$/.test(signature))return reply(401)
++  const bytes=await readBodyWithLimit(request,10*1024*1024)
++  if(!bytes)return reply(413)
++  const expected=createHmac('sha256',secret).update(timestamp+'.void-normalized.').update(bytes).digest()
++  if(!timingSafeEqual(expected,Buffer.from(signature,'hex')))return reply(401)
++  try{
++    const value=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes))
++    if(value?.version!=='iplaycafe.void-mail/1'||!/^void-[a-f0-9]{64}$/.test(value.deliveryId)||!Number.isInteger(value.rawSize)||value.rawSize<1||value.rawSize>10*1024*1024||typeof value.envelopeTo!=='string'||typeof value.mailSlug!=='string'||!value.email||typeof value.email!=='object')return reply(400)
++    const at=value.envelopeTo.lastIndexOf('@'),named=workspaceSlugFromInboundAddress(value.envelopeTo)
++    if(value.mailSlug!==currentMailSlug()||named.kind!=='slug'||named.slug!==value.mailSlug||!inboundAcceptDomains().has(value.envelopeTo.slice(at+1).toLowerCase()))return reply(404)
++    const email=value.email
++    if(typeof email.from!=='string'||(email.text!==undefined&&typeof email.text!=='string')||(email.html!==undefined&&typeof email.html!=='string')||(!(typeof email.text==='string'||typeof email.html==='string')&&!(Array.isArray(email.attachments)&&email.attachments.some((a:any)=>typeof a?.content==='string'&&a.content.length>0)))||email.attachments!==undefined&&(!Array.isArray(email.attachments)||email.attachments.length>30||email.attachments.some((a:any)=>typeof a?.content!=='string'||!(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/).test(a.content))))return reply(400)
++    const safeHeaders:Record<string,string>={}
++    // Raw MIME headers are sender-controlled. No forged Authentication-Results
++    // can upgrade the stock cold-inbound sender trust gate.
++    for(const [key,v]of Object.entries(email.headers??{}))if(typeof v==='string'&&/^(message-id|in-reply-to|references|reply-to|auto-submitted|x-auto-response-suppress|precedence|list-.+)$/i.test(key))safeHeaders[key]=v
++    const parsed=parseInboundEmail({...email,to:[value.envelopeTo],headers:safeHeaders})
++    parsed.transportMessageId=value.deliveryId
++    const {ingestParsedEmail}=await import('./conversation.email-inbound.service')
++    const result=await ingestParsedEmail(parsed)
++    // A rate-limited body has not been retained; force durable upstream retry.
++    return reply(result.status==='rate_limited'?429:200)
++  }catch{return reply(503)}
++}
+diff --git a/apps/web/src/lib/server/domains/conversation/support-data.ts b/apps/web/src/lib/server/domains/conversation/support-data.ts
+new file mode 100644
+index 000000000..c55f670c2
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/conversation/support-data.ts
+@@ -0,0 +1,211 @@
++/**
++ * Shared pieces of support retention and support erasure (iPLAYCAFE overlay):
++ * id-array literals, inline message images (`chat-images/`, `widget-images/`
++ * objects that have no `files` row) and teammates' in-app notifications about
++ * a thread, which name it only in `metadata`.
++ */
++import { sql } from 'drizzle-orm'
++import { fromUuid } from '@quackback/ids'
++import type { Transaction } from '@/lib/server/db'
++import { getExecuteRows } from '@/lib/server/utils/execute-rows'
++import { logger } from '@/lib/server/logger'
++import { deleteObject } from '@/lib/server/storage/s3'
++import { storedAssetKeyFromSrc } from '@/lib/server/storage/asset-url'
++
++const log = logger.child({ component: 'support-data' })
++
++/** A uuid[] literal; empty matches nothing. */
++export const uuidArray = (values: string[]) =>
++  values.length === 0
++    ? sql`ARRAY[]::uuid[]`
++    : sql`ARRAY[${sql.join(
++        values.map((v) => sql`${v}`),
++        sql`, `
++      )}]::uuid[]`
++
++/** Prefixes of message images stored without a `files` row. */
++const INLINE_IMAGE_PREFIXES = ['chat-images/', 'widget-images/']
++const STORAGE_REF = /[^\s"'()<>\\]*\/api\/storage\/[^\s"'()<>\\]+/g
++
++/** Inline image keys a message body, rich body or legacy attachment list names. */
++export function inlineImageKeys(texts: Array<string | null | undefined>): string[] {
++  const keys = new Set<string>()
++  for (const text of texts) {
++    for (const ref of text?.match(STORAGE_REF) ?? []) {
++      const key = storedAssetKeyFromSrc(ref)
++      if (key && INLINE_IMAGE_PREFIXES.some((prefix) => key.startsWith(prefix))) keys.add(key)
++    }
++  }
++  return [...keys]
++}
++
++const likePattern = (key: string) => `%${key.replace(/[\\%_]/g, (c) => `\\${c}`)}%`
++
++/** The keys, among `keys`, that a message outside `excludedMessageIds` still names. */
++export async function inlineKeysStillReferenced(
++  reader: Pick<Transaction, 'execute'>,
++  keys: string[],
++  excludedMessageIds: string[]
++): Promise<Set<string>> {
++  const kept = new Set<string>()
++  for (const key of keys) {
++    const rows = getExecuteRows<{ found: number }>(
++      await reader.execute(sql`
++        SELECT 1 AS found FROM conversation_messages m
++        WHERE NOT (m.id = ANY(${uuidArray(excludedMessageIds)}))
++          AND (m.content LIKE ${likePattern(key)}
++            OR m.content_json::text LIKE ${likePattern(key)}
++            OR m.attachments::text LIKE ${likePattern(key)})
++        LIMIT 1
++      `)
++    )
++    if (rows.length > 0) kept.add(key)
++  }
++  return kept
++}
++
++export interface MessageMedia {
++  id: string
++  owner: string
++  content: string | null
++  content_json: string | null
++  attachments: string | null
++}
++
++/**
++ * Delete the inline images of the given messages that nothing else names.
++ * Returns the owners (conversation or ticket ids) whose images could not all be
++ * deleted, so their rows stay for the next run, and the count deleted.
++ */
++export async function deleteInlineImages(
++  tx: Transaction,
++  messages: MessageMedia[]
++): Promise<{ failedOwners: Set<string>; deleted: number }> {
++  const byOwner = new Map<string, string[]>()
++  for (const m of messages) {
++    const keys = inlineImageKeys([m.content, m.content_json, m.attachments])
++    if (keys.length > 0) byOwner.set(m.owner, [...(byOwner.get(m.owner) ?? []), ...keys])
++  }
++  const failedOwners = new Set<string>()
++  let deleted = 0
++  if (byOwner.size === 0) return { failedOwners, deleted }
++  const all = [...new Set([...byOwner.values()].flat())]
++  const kept = await inlineKeysStillReferenced(
++    tx,
++    all,
++    messages.map((m) => m.id)
++  )
++  const done = new Set<string>()
++  for (const [owner, keys] of byOwner) {
++    for (const key of keys) {
++      if (kept.has(key) || done.has(key)) continue
++      try {
++        await deleteObject(key)
++        done.add(key)
++        deleted += 1
++      } catch (err) {
++        log.warn({ err }, 'inline image delete failed; the thread stays for the next run')
++        failedOwners.add(owner)
++      }
++    }
++  }
++  return { failedOwners, deleted }
++}
++
++/**
++ * Teammates' in-app notifications about the deleted threads ("X replied on …"
++ * with a preview). They name the thread only in `metadata`, with no foreign
++ * key, so nothing cascades to them.
++ */
++export async function deleteNotificationsFor(
++  tx: Pick<Transaction, 'execute'>,
++  conversationIds: string[],
++  ticketIds: string[]
++): Promise<void> {
++  const refs = [
++    ...conversationIds.map((id) => fromUuid('conversation', id)),
++    ...ticketIds.map((id) => fromUuid('ticket', id)),
++  ]
++  if (refs.length === 0) return
++  await tx.execute(sql`
++    DELETE FROM in_app_notifications
++    WHERE metadata->>'conversationId' = ANY(${textArray(refs)})
++       OR metadata->>'ticketId' = ANY(${textArray(refs)})
++  `)
++}
++
++/** A text[] literal; empty matches nothing. */
++export const textArray = (values: string[]) =>
++  values.length === 0
++    ? sql`ARRAY[]::text[]`
++    : sql`ARRAY[${sql.join(
++        values.map((v) => sql`${v}`),
++        sql`, `
++      )}]::text[]`
++
++export interface SupportErasureSelector {
++  /** The host's identity `sub`, stored as `user.external_id`. */
++  externalId?: string
++  /** An email address: account email, email-channel identity or principal contact email. */
++  email?: string
++  /** Delete the person's feedback posts instead of re-attributing them. */
++  deletePosts?: boolean
++  /** Also delete threads native removal re-attributed to the placeholder, by visitor email. */
++  includeRemovedThreads?: boolean
++}
++
++export interface SupportErasurePlan {
++  /** Principals by how they were found. */
++  accounts: number
++  emailChannel: number
++  contacts: number
++  /** `user` rows, including ones native removal left without a principal. */
++  users: number
++  conversations: number
++  /** Placeholder threads carrying the email, deleted only with includeRemovedThreads. */
++  removedThreads: number
++  tickets: number
++  messages: number
++  files: number
++  objects: number
++  posts: number
++  emailLog: number
++  /** Signed-in principals whose typed contact email matched; never erased. */
++  otherAccountsSkipped: number
++  /** Why the request cannot be applied, or null. */
++  refused: string | null
++  token: string
++}
++
++/** A reader: the database or a transaction. */
++export type Reader = Pick<Transaction, 'execute'>
++
++export const sorted = (values: Iterable<string>) => [...new Set(values)].sort()
++
++export async function rows<T>(reader: Reader, query: ReturnType<typeof sql>): Promise<T[]> {
++  return getExecuteRows<T>(await reader.execute(query))
++}
++
++export function normaliseSelector(selector: SupportErasureSelector) {
++  const externalId = selector.externalId?.trim() || null
++  const email = selector.email?.trim().toLowerCase() || null
++  if (!externalId && !email) throw new Error('an external id or an email is required')
++  if (email && !/^[^\s@<>"]+@[^\s@<>"]+$/.test(email)) throw new Error('the email is malformed')
++  return {
++    externalId,
++    email,
++    deletePosts: selector.deletePosts === true,
++    includeRemovedThreads: selector.includeRemovedThreads === true,
++  }
++}
++
++/** Mail-log rows to or from the addresses (also `Name <address>`), or about the threads. */
++export function emailLogScope(emails: string[], conversationIds: string[], ticketIds: string[]) {
++  const wrapped = emails.map((e) => `%<${e.replace(/[\\%_]/g, (c) => `\\${c}`)}>%`)
++  return sql`(
++    lower(address) = ANY(${textArray(emails)})
++    OR lower(address) LIKE ANY(${textArray(wrapped)})
++    OR conversation_id = ANY(${uuidArray(conversationIds)})
++    OR ticket_id = ANY(${uuidArray(ticketIds)})
++  )`
++}
+diff --git a/apps/web/src/lib/server/domains/conversation/support-erasure.ts b/apps/web/src/lib/server/domains/conversation/support-erasure.ts
+new file mode 100644
+index 000000000..25dedce16
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/conversation/support-erasure.ts
+@@ -0,0 +1,474 @@
++/**
++ * Support erasure: removes one person's support data for good, for a data
++ * subject's erasure request (iPLAYCAFE overlay).
++ *
++ * Native "remove user" is not an erasure: it re-attributes the person's
++ * conversations to the deleted-user placeholder and keeps their `user` row and
++ * email. This deletes instead.
++ *
++ * WHO. The person is found by the host's identity `sub` (`user.external_id`)
++ * and/or an email address, matched against the account email, the email
++ * channel identity and the `contact_email` of a principal with no account (a
++ * CC'd participant, a cold-inbound sender), never against a signed-in person's
++ * typed `contact_email` (counted as `otherAccountsSkipped`) or
++ * `conversations.visitor_email`: that is unverified text anyone can type, and
++ * matching it would erase whoever typed it. When both selectors are given,
++ * an email that belongs to a different account is refused. A `user` row left
++ * behind by native removal (no principal, external id cleared) is found by
++ * its email and deleted. Threads native removal re-attributed to the
++ * placeholder are counted in the plan and deleted only with
++ * `includeRemovedThreads`, matched by their visitor email, since nothing else
++ * ties them to the person any more. A team principal is refused.
++ *
++ * WHAT. Their conversations with every child row; tickets they requested, of
++ * any type, and customer tickets linked only to their conversations; messages
++ * they wrote anywhere (other threads' last-message previews are cleared);
++ * files they uploaded, and files and inline images their threads carry that no
++ * other message names: objects first, then rows, tombstones included; their
++ * avatar objects; teammates' in-app notifications about their threads; mail
++ * log rows to or from their addresses or about their threads; their help-centre
++ * feedback, analytics page views and devices, and widget origin sessions;
++ * optionally (`deletePosts`) their feedback posts, re-pointing other people's
++ * merged duplicates so they do not vanish; otherwise posts and comments are
++ * re-attributed to the placeholder as native removal does; then their
++ * principals and `user` rows (sessions, accounts, channel identities and their
++ * own notifications cascade).
++ *
++ * KEPT, and said so in SUPPORT-RETENTION.md: audit-log rows (actors, no
++ * content; native 365-day window), the event outbox and job queue (90 days and
++ * less), back-office and tracker tickets the person did not request, and the
++ * native-1 submission/evidence ledgers (ids and digests, no content).
++ *
++ * TWO STEPS. `planSupportErasure` reads only and returns counts and a token,
++ * a hash of every id (and principal role) the apply would touch.
++ * `applySupportErasure` locks the person's rows and threads, plans again under
++ * the locks and refuses unless the token matches and nothing is refused, then
++ * deletes objects and rows in that one transaction. A storage failure aborts
++ * it with the database unchanged (objects already deleted stay deleted; a
++ * re-plan and apply finishes the rest). Single-workspace installs only.
++ */
++import { createHash } from 'node:crypto'
++import { sql } from 'drizzle-orm'
++import { fromUuid, isTypeIdFormat, toUuid } from '@quackback/ids'
++import { db } from '@/lib/server/db'
++import { getExecuteRows } from '@/lib/server/utils/execute-rows'
++import { logger } from '@/lib/server/logger'
++import { deleteObject } from '@/lib/server/storage/s3'
++import {
++  DELETED_USER_PRINCIPAL_ID,
++  reattributeAuthoredContent,
++} from '@/lib/server/domains/principals/principal-reattribute'
++import {
++  deleteNotificationsFor,
++  emailLogScope,
++  inlineImageKeys,
++  inlineKeysStillReferenced,
++  normaliseSelector,
++  rows,
++  sorted,
++  textArray,
++  uuidArray,
++  type Reader,
++  type SupportErasurePlan,
++  type SupportErasureSelector,
++} from './support-data'
++
++const log = logger.child({ component: 'support-erasure' })
++
++export type { SupportErasurePlan, SupportErasureSelector } from './support-data'
++
++interface Resolved {
++  principals: Array<{ id: string; role: string; kind: 'account' | 'emailChannel' | 'contact' }>
++  userIds: string[]
++  emails: string[]
++  conversationIds: string[]
++  removedThreadIds: string[]
++  ticketIds: string[]
++  messageIds: string[]
++  fileIds: string[]
++  objectKeys: string[]
++  postIds: string[]
++  emailLog: number
++  otherAccountsSkipped: number
++  flags: { deletePosts: boolean; includeRemovedThreads: boolean }
++  refused: string | null
++}
++
++async function resolve(reader: Reader, selector: SupportErasureSelector): Promise<Resolved> {
++  const { externalId, email, deletePosts, includeRemovedThreads } = normaliseSelector(selector)
++  const placeholder = toUuid(DELETED_USER_PRINCIPAL_ID)
++
++  const users = await rows<{ id: string; by: 'externalId' | 'email' }>(
++    reader,
++    sql`
++      SELECT id, 'externalId' AS by FROM "user"
++      WHERE ${externalId}::text IS NOT NULL AND external_id = ${externalId}::text
++      UNION ALL
++      SELECT id, 'email' AS by FROM "user"
++      WHERE ${email}::text IS NOT NULL AND lower(email) = ${email}::text
++    `
++  )
++  const byExternal = new Set(users.filter((u) => u.by === 'externalId').map((u) => u.id))
++  const userIds = sorted(users.map((u) => u.id))
++  const accountPrincipals = await rows<{ id: string; role: string; user_id: string }>(
++    reader,
++    sql`SELECT id, role, user_id FROM principal WHERE user_id = ANY(${uuidArray(userIds)})`
++  )
++  // Email-channel and contact-email principals count only when they have no account: a
++  // contact_email is also typed text (pre-chat capture, an agent's edit), so a signed-in
++  // person who typed this address is someone else, never part of this erasure.
++  const emailMatches =
++    email === null
++      ? []
++      : await rows<{
++          id: string
++          role: string
++          kind: 'emailChannel' | 'contact'
++          user_id: string | null
++        }>(
++          reader,
++          sql`
++            SELECT p.id, p.role, 'emailChannel' AS kind, p.user_id FROM principal p
++            WHERE p.id IN (SELECT ci.principal_id FROM channel_identities ci
++                           WHERE ci.channel = 'email' AND ci.external_id = ${email}::text)
++            UNION
++            SELECT p.id, p.role, 'contact' AS kind, p.user_id FROM principal p
++            WHERE lower(p.contact_email) = ${email}::text
++          `
++        )
++  const emailPrincipals = emailMatches.filter((p) => p.user_id === null)
++  const otherAccountsSkipped = new Set(
++    emailMatches.filter((p) => p.user_id !== null && !userIds.includes(p.user_id)).map((p) => p.id)
++  ).size
++  const principalMap = new Map<string, Resolved['principals'][number]>()
++  for (const p of accountPrincipals) {
++    principalMap.set(p.id, { id: p.id, role: p.role, kind: 'account' })
++  }
++  for (const p of emailPrincipals) {
++    if (!principalMap.has(p.id)) principalMap.set(p.id, { id: p.id, role: p.role, kind: p.kind })
++  }
++  const principals = [...principalMap.values()].sort((a, b) => (a.id < b.id ? -1 : 1))
++  const principalIds = principals.map((p) => p.id)
++
++  let refused: string | null = null
++  if (externalId && email && users.some((u) => u.by === 'email' && !byExternal.has(u.id))) {
++    refused = 'the email belongs to a different account than the external id'
++  }
++  if (principals.some((p) => p.role !== 'user')) {
++    refused = 'a team principal matches; erase teammates through team management'
++  }
++  if (principalIds.includes(placeholder)) refused = 'the deleted-user placeholder matches'
++
++  const removedThreadIds =
++    email === null
++      ? []
++      : sorted(
++          (
++            await rows<{ id: string }>(
++              reader,
++              sql`SELECT id FROM conversations
++                  WHERE visitor_principal_id = ${placeholder}::uuid AND lower(visitor_email) = ${email}::text`
++            )
++          ).map((r) => r.id)
++        )
++  if (principals.length === 0 && userIds.length === 0 && removedThreadIds.length === 0) {
++    refused = refused ?? 'no matching person'
++  }
++
++  const emails = sorted([
++    ...(email ? [email] : []),
++    ...(
++      await rows<{ email: string }>(
++        reader,
++        sql`
++          SELECT lower(email) AS email FROM "user"
++            WHERE id = ANY(${uuidArray(userIds)}) AND email IS NOT NULL
++          UNION SELECT lower(contact_email) FROM principal
++            WHERE id = ANY(${uuidArray(principalIds)}) AND contact_email IS NOT NULL
++          UNION SELECT external_id FROM channel_identities
++            WHERE channel = 'email' AND principal_id = ANY(${uuidArray(principalIds)})
++        `
++      )
++    ).map((r) => r.email),
++  ])
++
++  const conversationIds = sorted([
++    ...(
++      await rows<{ id: string }>(
++        reader,
++        sql`SELECT id FROM conversations WHERE visitor_principal_id = ANY(${uuidArray(principalIds)})`
++      )
++    ).map((r) => r.id),
++    ...(includeRemovedThreads ? removedThreadIds : []),
++  ])
++  const ticketIds = sorted(
++    (
++      await rows<{ id: string }>(
++        reader,
++        sql`
++          SELECT t.id FROM tickets t
++          WHERE t.requester_principal_id = ANY(${uuidArray(principalIds)})
++             OR (t.type = 'customer'
++                 AND EXISTS (SELECT 1 FROM ticket_conversations tc WHERE tc.ticket_id = t.id)
++                 AND NOT EXISTS (
++                   SELECT 1 FROM ticket_conversations tc
++                   WHERE tc.ticket_id = t.id
++                     AND NOT (tc.conversation_id = ANY(${uuidArray(conversationIds)}))
++                 ))
++        `
++      )
++    ).map((r) => r.id)
++  )
++  const messages = await rows<{
++    id: string
++    content: string | null
++    content_json: string | null
++    attachments: string | null
++  }>(
++    reader,
++    sql`
++      SELECT m.id, m.content, m.content_json::text AS content_json,
++             m.attachments::text AS attachments
++      FROM conversation_messages m
++      WHERE m.principal_id = ANY(${uuidArray(principalIds)})
++         OR m.conversation_id = ANY(${uuidArray(conversationIds)})
++         OR m.ticket_id = ANY(${uuidArray(ticketIds)})
++    `
++  )
++  const messageIds = sorted(messages.map((m) => m.id))
++
++  // Files: theirs always; one their threads carry only when no other message names it.
++  const attachmentFileIds = new Set<string>()
++  for (const m of messages) {
++    for (const match of m.attachments?.matchAll(/"fileId"\s*:\s*"([^"]+)"/g) ?? []) {
++      if (isTypeIdFormat(match[1]!)) attachmentFileIds.add(toUuid(match[1]!))
++    }
++  }
++  const files = await rows<{
++    id: string
++    storage_key: string
++    meta: { thumbKey?: unknown; renditionKey?: unknown } | null
++    uploaded_by_id: string | null
++  }>(
++    reader,
++    sql`
++      SELECT f.id, f.storage_key, f.meta, f.uploaded_by_id FROM files f
++      WHERE f.uploaded_by_id = ANY(${uuidArray(principalIds)})
++         OR f.message_id = ANY(${uuidArray(messageIds)})
++         OR f.id = ANY(${uuidArray([...attachmentFileIds])})
++    `
++  )
++  const sharedFiles = new Set(
++    (
++      await rows<{ file_id: string }>(
++        reader,
++        sql`
++          SELECT DISTINCT elem->>'fileId' AS file_id FROM conversation_messages m
++          CROSS JOIN LATERAL jsonb_array_elements(
++            CASE WHEN jsonb_typeof(m.attachments) = 'array' THEN m.attachments ELSE '[]'::jsonb END
++          ) AS elem
++          WHERE m.attachments IS NOT NULL AND NOT (m.id = ANY(${uuidArray(messageIds)}))
++            AND elem->>'fileId' = ANY(${textArray(files.map((f) => fromUuid('file', f.id)))})
++        `
++      )
++    ).map((r) => toUuid(r.file_id))
++  )
++  const ownFiles = files.filter(
++    (f) =>
++      (f.uploaded_by_id !== null && principalIds.includes(f.uploaded_by_id)) ||
++      !sharedFiles.has(f.id)
++  )
++  const inline = inlineImageKeys(
++    messages.flatMap((m) => [m.content, m.content_json, m.attachments])
++  )
++  const sharedInline = await inlineKeysStillReferenced(reader, inline, messageIds)
++  const avatars = await rows<{ key: string }>(
++    reader,
++    sql`
++      SELECT avatar_key AS key FROM principal
++        WHERE id = ANY(${uuidArray(principalIds)}) AND avatar_key IS NOT NULL
++      UNION
++      SELECT image_key AS key FROM "user"
++        WHERE id = ANY(${uuidArray(userIds)}) AND image_key IS NOT NULL
++    `
++  )
++  const objectKeys = sorted([
++    ...ownFiles.flatMap((f) =>
++      [f.storage_key, f.meta?.thumbKey, f.meta?.renditionKey].filter(
++        (k): k is string => typeof k === 'string' && k.startsWith('files/')
++      )
++    ),
++    ...inline.filter((k) => !sharedInline.has(k)),
++    ...avatars.map((a) => a.key),
++  ])
++  const postIds = deletePosts
++    ? sorted(
++        (
++          await rows<{ id: string }>(
++            reader,
++            sql`SELECT id FROM posts WHERE principal_id = ANY(${uuidArray(principalIds)})`
++          )
++        ).map((r) => r.id)
++      )
++    : []
++  const emailLog =
++    (
++      await rows<{ count: number }>(
++        reader,
++        sql`SELECT count(*)::int AS count FROM email_log
++            WHERE ${emailLogScope(emails, conversationIds, ticketIds)}`
++      )
++    )[0]?.count ?? 0
++
++  return {
++    principals,
++    userIds,
++    emails,
++    conversationIds,
++    removedThreadIds,
++    ticketIds,
++    messageIds,
++    fileIds: sorted(ownFiles.map((f) => f.id)),
++    objectKeys,
++    postIds,
++    emailLog,
++    otherAccountsSkipped,
++    flags: { deletePosts, includeRemovedThreads },
++    refused,
++  }
++}
++
++function tokenFor(r: Resolved): string {
++  const { emailLog: _count, otherAccountsSkipped: _other, refused: _refused, ...touched } = r
++  return createHash('sha256').update(JSON.stringify(touched)).digest('hex')
++}
++
++function planOf(r: Resolved): SupportErasurePlan {
++  const kinds = (kind: string) => r.principals.filter((p) => p.kind === kind).length
++  return {
++    accounts: kinds('account'),
++    emailChannel: kinds('emailChannel'),
++    contacts: kinds('contact'),
++    users: r.userIds.length,
++    conversations: r.conversationIds.length,
++    removedThreads: r.removedThreadIds.length,
++    tickets: r.ticketIds.length,
++    messages: r.messageIds.length,
++    files: r.fileIds.length,
++    objects: r.objectKeys.length,
++    posts: r.postIds.length,
++    emailLog: r.emailLog,
++    otherAccountsSkipped: r.otherAccountsSkipped,
++    refused: r.refused,
++    token: tokenFor(r),
++  }
++}
++
++/** Read-only: what an apply would erase, and the token it must be given. */
++export async function planSupportErasure(
++  selector: SupportErasureSelector
++): Promise<SupportErasurePlan> {
++  return planOf(await resolve(db, selector))
++}
++
++export class SupportErasureRefused extends Error {
++  constructor(message: string) {
++    super(message)
++    this.name = 'SupportErasureRefused'
++  }
++}
++
++/** Erase what `planSupportErasure` reported, only if nothing changed since. */
++export async function applySupportErasure(
++  selector: SupportErasureSelector,
++  token: string
++): Promise<SupportErasurePlan> {
++  const outline = await resolve(db, selector)
++  if (outline.refused) throw new SupportErasureRefused(outline.refused)
++  if (tokenFor(outline) !== token) {
++    throw new SupportErasureRefused('the data changed since the plan; plan again and review it')
++  }
++  const outlinePrincipals = outline.principals.map((p) => p.id)
++
++  const result = await db.transaction(async (tx) => {
++    // Lock the person and their threads: a new message, ticket or principal
++    // needs one of these rows, so nothing can join the set until commit.
++    await tx.execute(
++      sql`SELECT id FROM "user" WHERE id = ANY(${uuidArray(outline.userIds)}) FOR UPDATE`
++    )
++    await tx.execute(
++      sql`SELECT id FROM principal WHERE id = ANY(${uuidArray(outlinePrincipals)}) FOR UPDATE`
++    )
++    await tx.execute(
++      sql`SELECT id FROM conversations WHERE id = ANY(${uuidArray(outline.conversationIds)}) FOR UPDATE`
++    )
++    await tx.execute(
++      sql`SELECT id FROM tickets WHERE id = ANY(${uuidArray(outline.ticketIds)}) FOR UPDATE`
++    )
++    const r = await resolve(tx, selector)
++    if (r.refused) throw new SupportErasureRefused(r.refused)
++    if (tokenFor(r) !== token) {
++      throw new SupportErasureRefused(
++        'the data changed during the erasure; plan again and review it'
++      )
++    }
++    const ids = r.principals.map((p) => p.id)
++
++    // Objects first: a failure throws and rolls the rows back.
++    for (const key of r.objectKeys) await deleteObject(key)
++
++    const touchedThreads = getExecuteRows<{ id: string }>(
++      await tx.execute(sql`
++        SELECT DISTINCT conversation_id AS id FROM conversation_messages
++        WHERE principal_id = ANY(${uuidArray(ids)}) AND conversation_id IS NOT NULL
++          AND NOT (conversation_id = ANY(${uuidArray(r.conversationIds)}))
++      `)
++    ).map((row) => row.id)
++    await tx.execute(
++      sql`DELETE FROM email_log WHERE ${emailLogScope(r.emails, r.conversationIds, r.ticketIds)}`
++    )
++    await deleteNotificationsFor(tx, r.conversationIds, r.ticketIds)
++    await tx.execute(sql`DELETE FROM files WHERE id = ANY(${uuidArray(r.fileIds)})`)
++    await tx.execute(sql`DELETE FROM tickets WHERE id = ANY(${uuidArray(r.ticketIds)})`)
++    await tx.execute(sql`DELETE FROM conversations WHERE id = ANY(${uuidArray(r.conversationIds)})`)
++    await tx.execute(
++      sql`DELETE FROM conversation_messages WHERE id = ANY(${uuidArray(r.messageIds)})`
++    )
++    await tx.execute(
++      sql`UPDATE conversations SET last_message_preview = NULL WHERE id = ANY(${uuidArray(touchedThreads)})`
++    )
++    if (r.postIds.length > 0) {
++      await tx.execute(
++        sql`UPDATE posts SET canonical_post_id = NULL WHERE canonical_post_id = ANY(${uuidArray(r.postIds)})`
++      )
++      await tx.execute(sql`DELETE FROM posts WHERE id = ANY(${uuidArray(r.postIds)})`)
++    }
++    await tx.execute(
++      sql`DELETE FROM kb_article_feedback WHERE principal_id = ANY(${uuidArray(ids)})`
++    )
++    await tx.execute(sql`DELETE FROM page_views WHERE principal_id = ANY(${uuidArray(ids)})`)
++    await tx.execute(sql`DELETE FROM visitor_devices WHERE principal_id = ANY(${uuidArray(ids)})`)
++    await tx.execute(sql`
++      DELETE FROM widget_origin_session
++      WHERE user_id = ANY(${textArray([...r.userIds, ...r.userIds.map((id) => fromUuid('user', id))])})
++    `)
++    for (const principalId of ids) {
++      await reattributeAuthoredContent(tx, fromUuid('principal', principalId))
++    }
++    await tx.execute(sql`DELETE FROM "user" WHERE id = ANY(${uuidArray(r.userIds)})`)
++    await tx.execute(sql`DELETE FROM principal WHERE id = ANY(${uuidArray(ids)})`)
++    return planOf(r)
++  })
++
++  try {
++    const { cacheDel, CACHE_KEYS } = await import('@/lib/server/cache')
++    for (const userId of outline.userIds) {
++      await cacheDel(CACHE_KEYS.PRINCIPAL_BY_USER(fromUuid('user', userId)))
++    }
++  } catch (err) {
++    log.warn({ err }, 'principal cache invalidation after erasure failed')
++  }
++  const { token: _token, ...counts } = result
++  log.info(counts, 'support erasure applied')
++  return result
++}
+diff --git a/apps/web/src/lib/server/domains/conversation/support-retention-queue.ts b/apps/web/src/lib/server/domains/conversation/support-retention-queue.ts
+new file mode 100644
+index 000000000..c9aa94bb4
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/conversation/support-retention-queue.ts
+@@ -0,0 +1,31 @@
++/**
++ * Support retention — a daily job that applies the workspace's support
++ * retention window (see conversation.support-retention.ts, which states every
++ * rule). Inert until `SUPPORT_RETENTION_CLOSED_DAYS` is set; a set but invalid
++ * value fails the job terminally so it shows as a failure, never as a quiet
++ * no-op.
++ */
++import { TerminalJobError } from '@/lib/server/jobs/definitions'
++import {
++  readSupportRetentionPolicy,
++  SupportRetentionConfigError,
++  supportRetentionConfigured,
++  sweepSupportRetention,
++} from './conversation.support-retention'
++
++/** The cron gate: armed once the window is set at all. */
++export async function supportRetentionEnabled(): Promise<boolean> {
++  return supportRetentionConfigured()
++}
++
++export async function runSupportRetention(): Promise<void> {
++  let policy
++  try {
++    policy = readSupportRetentionPolicy()
++  } catch (err) {
++    if (err instanceof SupportRetentionConfigError) throw new TerminalJobError(err.message)
++    throw err
++  }
++  if (!policy) return
++  await sweepSupportRetention(policy)
++}
+diff --git a/apps/web/src/routes/api/auth/portal-signin.ts b/apps/web/src/routes/api/auth/portal-signin.ts
+index 1eb246fa8..d1fe6cd44 100644
+--- a/apps/web/src/routes/api/auth/portal-signin.ts
++++ b/apps/web/src/routes/api/auth/portal-signin.ts
+@@ -25,6 +25,7 @@ async function linkOriginOf(request: Request): Promise<string | undefined> {
+ }
+ 
+ interface PortalSigninBody {
++  operationId?: unknown
+   email?: unknown
+   callbackURL?: unknown
+ }
+@@ -129,7 +130,12 @@ export async function handlePortalSignin(request: Request): Promise<Response> {
+   }
+ 
+   try {
+-    await requestEmailSignin({ email, callbackURL, linkOrigin: await linkOriginOf(request) })
++    await requestEmailSignin({
++      email,
++      callbackURL,
++      linkOrigin: await linkOriginOf(request),
++      ...(typeof body.operationId === 'string' ? { operationId: body.operationId } : {}),
++    })
+     return Response.json({ ok: true })
+   } catch (err) {
+     // Domain-level, so it says nothing about whether the address holds an
+diff --git a/apps/web/src/routes/api/chat/email/inbound.ts b/apps/web/src/routes/api/chat/email/inbound.ts
+index c7c0cb2e4..9c29a916c 100644
+--- a/apps/web/src/routes/api/chat/email/inbound.ts
++++ b/apps/web/src/routes/api/chat/email/inbound.ts
+@@ -4,6 +4,8 @@ export const Route = createFileRoute('/api/chat/email/inbound')({
+   server: {
+     handlers: {
+       POST: async ({ request }) => {
++        const {isSidecarInboundRequest,handleSidecarInboundEmail}=await import('@/lib/server/domains/conversation/email-sidecar-handler')
++        if(isSidecarInboundRequest(request))return handleSidecarInboundEmail(request)
+         // Two transports, one address. They are told apart by what they send:
+         // the fleet's edge mail bridge POSTs raw MIME, the provider webhook
+         // POSTs JSON. Each handler authenticates its own caller with its own
+diff --git a/packages/email/src/__tests__/sidecar-send.test.ts b/packages/email/src/__tests__/sidecar-send.test.ts
+new file mode 100644
+index 000000000..88c9b76f4
+--- /dev/null
++++ b/packages/email/src/__tests__/sidecar-send.test.ts
+@@ -0,0 +1,59 @@
++import {beforeEach,afterEach,expect,it,vi} from 'vitest'
++import {sendRawEmail,sendInvitationEmail,sendMagicLinkEmail,sendPasswordResetEmail, getEmailProvider, setEmailLogSink,setDefaultFromResolver,resetDefaultFromResolver} from '../index'
++import {withEmailIdempotencyKey} from '../idempotency'
++import {sendingAs,sealedTo} from './brands'
++
++const keys=['EMAIL_SIDECAR_URL','EMAIL_SIDECAR_TOKEN','EMAIL_SES_ACCESS_KEY_ID','EMAIL_SES_SECRET_ACCESS_KEY','EMAIL_SMTP_HOST','EMAIL_RESEND_API_KEY','RESEND_API_KEY','EMAIL_INBOUND_PROVIDER']
++let saved:Record<string,string|undefined>={}
++const transport=vi.fn()
++beforeEach(()=>{saved=Object.fromEntries(keys.map(k=>[k,process.env[k]]));keys.forEach(k=>delete process.env[k]);process.env.EMAIL_SIDECAR_URL='https://mail.example.test/api/platform-mail';process.env.EMAIL_SIDECAR_TOKEN='synthetic-auth';vi.stubGlobal('fetch',transport);transport.mockReset();setEmailLogSink(null)})
++afterEach(()=>{keys.forEach(k=>{if(saved[k]===undefined)delete process.env[k];else process.env[k]=saved[k]});vi.unstubAllGlobals();setEmailLogSink(null)})
++const message={from:sendingAs('Support <support@mail.example.test>'),to:'user@example.test',subject:'private-subject',html:'<p>private-body</p>',text:'private-body',replyTo:'reply+t123.Tag@reply.example.test',messageId:'unstable@sender.test',inReplyTo:'parent@example.test',references:['first@example.test','parent@example.test'],attachments:[{filename:'x.txt',contentType:'text/plain',content:new Uint8Array([65,66])}]}
++it('selects real Sidecar provider and refuses conflicting or half configuration',()=>{
++  expect(getEmailProvider()).toBe('sidecar')
++  process.env.EMAIL_SMTP_HOST='smtp.example.test';expect(()=>getEmailProvider()).toThrow(/More than one/)
++  delete process.env.EMAIL_SMTP_HOST;delete process.env.EMAIL_SIDECAR_TOKEN;expect(()=>getEmailProvider()).toThrow(/EMAIL_SIDECAR/)
++})
++it('actual sendRawEmail sends stable identity and preserves signed Reply-To, threading and attachment bytes',async()=>{
++  let wire:any
++  transport.mockImplementation(async(url:string,init:RequestInit)=>{wire=JSON.parse(init.body as string);expect(url).toBe('https://mail.example.test/api/platform-mail/send');expect(new Headers(init.headers).get('authorization')).toBe('Bearer synthetic-auth');return Response.json({logicalId:wire.logicalId,state:'PROVIDER_ACCEPTED',providerId:'native-1'})})
++  const result=await withEmailIdempotencyKey('ticket:synthetic:notification:1',()=>sendRawEmail(message))
++  expect(result).toEqual({sent:true,messageId:null})
++  expect(wire).toMatchObject({logicalId:expect.stringMatching(/^qb-[a-f0-9]{64}$/),replyTo:message.replyTo,threading:{inReplyTo:'<parent@example.test>',references:'<first@example.test> <parent@example.test>'},attachments:[{contentBase64:'QUI='}]})
++  expect(wire.headers?.['Message-ID']).toBeUndefined()
++})
++it('refuses unscoped sends before network and never logs body/address/exception on Sidecar path',async()=>{
++  const sink=vi.fn();setEmailLogSink(sink)
++  await expect(sendRawEmail(message)).rejects.toMatchObject({retryable:false,code:'LOGICAL_ID_REQUIRED'})
++  expect(transport).not.toHaveBeenCalled();expect(sink).not.toHaveBeenCalled()
++})
++it('lost send response reads receipt; unknown is permanent and never blindly re-POSTed',async()=>{
++  transport.mockImplementation(async(url:string)=>{if(url.endsWith('/send'))throw Error('private-token https://sensitive.example.test');return Response.json({logicalId:url.split('/').at(-1),state:'OUTCOME_UNKNOWN'})})
++  await expect(withEmailIdempotencyKey('unknown-send',()=>sendRawEmail(message))).rejects.toMatchObject({retryable:false,code:'OUTCOME_UNKNOWN',message:'Sidecar mail OUTCOME_UNKNOWN'})
++  expect(transport.mock.calls.map(c=>c[0])).toEqual([expect.stringMatching(/\/send$/),expect.stringMatching(/\/receipt\/qb-/)])
++})
++it('lost response with durable accepted receipt reconciles successfully',async()=>{
++  transport.mockImplementation(async(url:string)=>{if(url.endsWith('/send'))throw Error('connection lost');return Response.json({logicalId:url.split('/').at(-1),state:'PROVIDER_ACCEPTED',providerId:'native-1'})})
++  expect((await withEmailIdempotencyKey('accepted-send',()=>sendRawEmail(message))).sent).toBe(true)
++})
++it('foreign or malformed receipt can never report success',async()=>{
++  transport.mockResolvedValue(Response.json({logicalId:'foreign',state:'PROVIDER_ACCEPTED'}))
++  await expect(withEmailIdempotencyKey('foreign-receipt',()=>sendRawEmail(message))).rejects.toMatchObject({code:'OUTCOME_UNKNOWN',retryable:false})
++})
++it('auth and invitation capability identity is stable across retries and fresh tokens differ',async()=>{
++  const ids:string[]=[]
++  setDefaultFromResolver(()=>sendingAs('support@mail.example.test'))
++  transport.mockImplementation(async(_url:string,init:RequestInit)=>{const wire=JSON.parse(init.body as string);ids.push(wire.logicalId);return Response.json({logicalId:wire.logicalId,state:'PROVIDER_ACCEPTED'})})
++  const to=sealedTo('user@example.test')
++  try{
++    await sendMagicLinkEmail({to,signInUrl:'https://feedback.example.test/auth?token=synthetic-one',code:'123456'})
++    await sendMagicLinkEmail({to,signInUrl:'https://feedback.example.test/auth?token=synthetic-one',code:'123456'})
++    await sendMagicLinkEmail({to,signInUrl:'https://feedback.example.test/auth?token=synthetic-two',code:'123456'})
++    expect(ids[0]).toBe(ids[1]);expect(ids[2]).not.toBe(ids[0])
++    await sendInvitationEmail({to,invitedByName:'Operator',workspaceName:'Test',inviteLink:'https://feedback.example.test/invite/synthetic-one'})
++    await sendInvitationEmail({to,invitedByName:'Operator',workspaceName:'Test',inviteLink:'https://feedback.example.test/invite/synthetic-one'})
++    expect(ids[3]).toBe(ids[4])
++    await sendPasswordResetEmail({to,resetLink:'https://feedback.example.test/reset/synthetic-one'})
++    expect(ids[5]).not.toBe(ids[3]);expect(ids.every(id=>/^qb-[a-f0-9]{64}$/.test(id))).toBe(true)
++  }finally{resetDefaultFromResolver()}
++})
+diff --git a/packages/email/src/idempotency.ts b/packages/email/src/idempotency.ts
+index 65a2f7676..43c814b38 100644
+--- a/packages/email/src/idempotency.ts
++++ b/packages/email/src/idempotency.ts
+@@ -42,3 +42,9 @@ export function currentEmailIdempotencyKey(): string | undefined {
+   if (!raw) return undefined
+   return `qb-${createHash('sha256').update(raw).digest('hex')}`
+ }
++
++/** A persisted business identity (capability token, event ID), never a content hash. */
++export function withEmailOperationId<T>(kind:string,identity:string|undefined,fn:()=>T):T {
++  if(scope.getStore()||!identity)return fn()
++  return withEmailIdempotencyKey(`operation:${kind}:${createHash('sha256').update(identity).digest('hex')}`,fn)
++}
+diff --git a/packages/email/src/index.ts b/packages/email/src/index.ts
+index 30444daba..685e27275 100644
+--- a/packages/email/src/index.ts
++++ b/packages/email/src/index.ts
+@@ -29,8 +29,9 @@ import {
+ } from './ses'
+ import { reportSesTenantPaused, resolveSesTenant } from './tenant-hooks'
+ import { sendViaResend } from './resend'
++import { sendViaSidecar } from './sidecar'
+ import { listUnsubscribeHeaders } from './list-unsubscribe'
+-import { currentEmailIdempotencyKey } from './idempotency'
++import { currentEmailIdempotencyKey, withEmailOperationId } from './idempotency'
+ import { TEMPLATE_TEST_EMAIL_TYPE, currentEmailScope, type RenderedEmail } from './preview'
+ import { EmailConfigError, resendApiKey, resolveEmailProvider } from './provider'
+ import type { EmailProvider } from './provider'
+@@ -644,6 +645,15 @@ async function dispatch(
+     }
+   }
+ 
++  if (provider === 'sidecar') {
++    await sendViaSidecar({from,to:options.to,subject:options.subject,html,text,replyTo:options.replyTo,
++      headers:threadingHeaders,attachments:options.attachments})
++    // Acceptance is not delivery. Do not persist body, subject, recipient,
++    // URLs or exceptions in the platform tail or the generic email-log sink.
++    // Provider Message-ID semantics are unqualified: signed Reply-To owns routing.
++    return {sent:true,messageId:null}
++  }
++
+   if (provider === 'ses') {
+     // Message-ID is platform-controlled: the transport drops ours on the way
+     // out and reports back the one SES assigned. In-Reply-To and References are
+@@ -951,7 +961,7 @@ interface SendInvitationParams {
+ export async function sendInvitationEmail(params: SendInvitationParams): Promise<EmailResult> {
+   const { to, invitedByName, inviteeName, workspaceName, inviteLink, logoUrl, copy } = params
+ 
+-  return sendEmail({
++  return withEmailOperationId("sendInvitationEmail",to+"\n"+inviteLink,()=>sendEmail({
+     to,
+     subject: copy?.subject ?? `${invitedByName} invited you to ${workspaceName}`,
+     react: InvitationEmail({
+@@ -965,7 +975,7 @@ export async function sendInvitationEmail(params: SendInvitationParams): Promise
+     emailType: 'InvitationEmail',
+     workspaceName,
+     preview: { inviteLink },
+-  })
++  }))
+ }
+ 
+ // ============================================================================
+@@ -985,14 +995,14 @@ interface SendPortalInviteParams {
+ export async function sendPortalInviteEmail(params: SendPortalInviteParams): Promise<EmailResult> {
+   const { to, workspaceName, inviteLink, logoUrl, personalMessage, i18n = ENGLISH_EMAIL } = params
+ 
+-  return sendEmail({
++  return withEmailOperationId("sendPortalInviteEmail",to+"\n"+inviteLink,()=>sendEmail({
+     to,
+     subject: i18n.t(PORTAL_INVITE_MESSAGES.subject, { workspace: workspaceName }),
+     react: PortalInviteEmail({ workspaceName, inviteLink, logoUrl, personalMessage, i18n }),
+     emailType: 'PortalInviteEmail',
+     workspaceName,
+     preview: { inviteLink },
+-  })
++  }))
+ }
+ 
+ // ============================================================================
+@@ -1088,14 +1098,14 @@ export async function sendMagicLinkEmail(params: SendMagicLinkParams): Promise<E
+   const { to, signInUrl, code, logoUrl, workspaceName, i18n = ENGLISH_EMAIL } = params
+ 
+   log.debug('sending sign-in email')
+-  return sendEmail({
++  return withEmailOperationId("sendMagicLinkEmail",to+"\n"+signInUrl,()=>sendEmail({
+     to,
+     subject: magicLinkSubject(code, workspaceName, i18n),
+     react: MagicLinkEmail({ signInUrl, code, logoUrl, workspaceName, i18n }),
+     emailType: 'MagicLinkEmail',
+     workspaceName,
+     preview: { signInUrl, code },
+-  })
++  }))
+ }
+ 
+ // ============================================================================
+@@ -1158,7 +1168,7 @@ export async function sendPasswordResetEmail(
+   const { to, resetLink, logoUrl, workspaceName, i18n = ENGLISH_EMAIL } = params
+ 
+   log.debug('sending password reset email')
+-  return sendEmail({
++  return withEmailOperationId("sendPasswordResetEmail",to+"\n"+resetLink,()=>sendEmail({
+     to,
+     subject: i18n.t(PASSWORD_RESET_MESSAGES.subjectNamed, {
+       workspace: workspaceName?.trim() || QUACKBACK_DISPLAY_NAME,
+@@ -1167,7 +1177,7 @@ export async function sendPasswordResetEmail(
+     emailType: 'PasswordResetEmail',
+     workspaceName,
+     preview: { resetLink },
+-  })
++  }))
+ }
+ 
+ // ============================================================================
+@@ -1204,7 +1214,7 @@ export async function sendRecoveryCodeUsedEmail(
+   } = params
+ 
+   log.debug('sending recovery-code-used alert')
+-  return sendEmail({
++  return withEmailOperationId("sendRecoveryCodeUsedEmail",to+"\n"+occurredAt,()=>sendEmail({
+     to,
+     subject: i18n.t(SECURITY_EMAIL_MESSAGES.recoveryEmailSubject),
+     react: RecoveryCodeUsedEmail({
+@@ -1218,7 +1228,7 @@ export async function sendRecoveryCodeUsedEmail(
+     emailType: 'RecoveryCodeUsedEmail',
+     workspaceName,
+     preview: { occurredAt },
+-  })
++  }))
+ }
+ 
+ // ============================================================================
+@@ -1258,7 +1268,7 @@ export async function sendNewSignInEmail(params: SendNewSignInParams): Promise<E
+   } = params
+ 
+   log.debug('sending new-sign-in alert')
+-  return sendEmail({
++  return withEmailOperationId("sendNewSignInEmail",to+"\n"+occurredAt,()=>sendEmail({
+     to,
+     subject: i18n.t(SECURITY_EMAIL_MESSAGES.signInSubject),
+     react: NewSignInEmail({
+@@ -1275,7 +1285,7 @@ export async function sendNewSignInEmail(params: SendNewSignInParams): Promise<E
+     emailType: 'NewSignInEmail',
+     workspaceName,
+     preview: { occurredAt },
+-  })
++  }))
+ }
+ 
+ // ============================================================================
+@@ -2953,6 +2963,8 @@ export async function sendStatusSubscribeConfirmEmail(
+ }
+ 
+ export interface SendVerifyAddressEmailParams {
++  /** Persisted verification row ID + expiry; required for Void, never the 6-digit code alone. */
++  operationId?: string
+   to: string
+   code: string
+   workspaceName?: string
+@@ -2971,11 +2983,11 @@ export async function sendVerifyAddressEmail(
+ ): Promise<EmailResult> {
+   const { to, code, workspaceName, logoUrl, i18n = ENGLISH_EMAIL } = params
+   log.debug('sending address verification code')
+-  return sendEmail({
++  return withEmailOperationId("sendVerifyAddressEmail",params.operationId,()=>sendEmail({
+     to,
+     subject: i18n.t(VERIFY_ADDRESS_MESSAGES.subject),
+     react: VerifyAddressEmail({ code, workspaceName, logoUrl, i18n }),
+     emailType: 'VerifyAddressEmail',
+     workspaceName,
+-  })
++  }))
+ }
+diff --git a/packages/email/src/provider.ts b/packages/email/src/provider.ts
+index 29629b20d..8278cf3ca 100644
+--- a/packages/email/src/provider.ts
++++ b/packages/email/src/provider.ts
+@@ -15,7 +15,7 @@
+  * key left out of the count. A lone Resend key sends whatever that variable says.
+  */
+ 
+-export type EmailProvider = 'ses' | 'smtp' | 'resend' | 'console'
++export type EmailProvider = 'ses' | 'smtp' | 'resend' | 'sidecar' | 'console'
+ 
+ type EnvLike = Record<string, string | undefined>
+ 
+@@ -52,6 +52,7 @@ export class EmailProviderConflictError extends EmailConfigError {
+ }
+ 
+ const PROVIDER_LABEL: Record<Exclude<EmailProvider, 'console'>, string> = {
++  sidecar: 'Sidecar',
+   ses: 'Amazon SES',
+   smtp: 'SMTP',
+   resend: 'Resend',
+@@ -96,6 +97,22 @@ function configuredProviders(
+   if (present(env, 'EMAIL_SMTP_HOST')) {
+     found.push({ provider: 'smtp', variables: ['EMAIL_SMTP_HOST'] })
+   }
++  const hasSidecarUrl = present(env, 'EMAIL_SIDECAR_URL')
++  const hasSidecarToken = present(env, 'EMAIL_SIDECAR_TOKEN')
++  if (hasSidecarUrl || hasSidecarToken) {
++    if (!hasSidecarUrl || !hasSidecarToken) {
++      throw new EmailConfigError('EMAIL_SIDECAR_URL and EMAIL_SIDECAR_TOKEN must both be configured')
++    }
++    const rawUrl = env.EMAIL_SIDECAR_URL!.trim()
++    let endpoint: URL
++    try { endpoint = new URL(rawUrl) } catch {
++      throw new EmailConfigError('EMAIL_SIDECAR_URL must be an HTTPS endpoint')
++    }
++    if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
++      throw new EmailConfigError('EMAIL_SIDECAR_URL must be an HTTPS endpoint without credentials or query')
++    }
++    found.push({provider:'sidecar',variables:['EMAIL_SIDECAR_URL','EMAIL_SIDECAR_TOKEN']})
++  }
+   const resendVars = resendKeyVariables(env)
+   // A key kept for inbound beside another sender is that sender's install
+   // receiving through Resend, not a second sender.
+diff --git a/packages/email/src/sidecar.ts b/packages/email/src/sidecar.ts
+new file mode 100644
+index 000000000..ced26be02
+--- /dev/null
++++ b/packages/email/src/sidecar.ts
+@@ -0,0 +1,51 @@
++import type { EmailAttachment } from './attachment'
++import { currentEmailIdempotencyKey } from './idempotency'
++
++/** No provider text/cause survives into the application logger or SQL sink. */
++export class SidecarEmailError extends Error {
++  readonly retryable = false
++  constructor(readonly code:string){super(`Sidecar mail ${code}`);this.name='SidecarEmailError'}
++}
++interface SidecarSendRequest {
++  from:string;to:string;subject:string;html?:string;text?:string;replyTo?:string
++  headers?:Record<string,string>;attachments?:EmailAttachment[]
++}
++async function receipt(response:Response,logicalId:string):Promise<{state:string}|null>{
++  if(!response.ok||!response.body)return null
++  const reader=response.body.getReader();let size=0;const chunks:Uint8Array[]=[]
++  try{for(;;){const chunk=await reader.read();if(chunk.done)break;size+=chunk.value.length;if(size>4096)return null;chunks.push(chunk.value)}
++    const bytes=new Uint8Array(size);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length}
++    const value=JSON.parse(new TextDecoder().decode(bytes))
++    return value?.logicalId===logicalId&&typeof value.state==='string'?{state:value.state}:null
++  }catch{return null}finally{void reader.cancel().catch(()=>{});reader.releaseLock()}
++}
++export async function sendViaSidecar(request:SidecarSendRequest):Promise<void>{
++  const logicalId=currentEmailIdempotencyKey()
++  // A content hash merges distinct notifications; a random key duplicates a
++  // retried notification. Only the business caller knows its stable identity.
++  if(!logicalId)throw new SidecarEmailError('LOGICAL_ID_REQUIRED')
++  const rawUrl=process.env.EMAIL_SIDECAR_URL?.trim()||''
++  const rawToken=process.env.EMAIL_SIDECAR_TOKEN?.trim()||''
++  const base=rawUrl.replace(/\/$/,'')
++  const headers={'authorization':`Bearer ${rawToken}`,'content-type':'application/json'}
++  const regular:Record<string,string>={},threading:{inReplyTo?:string;references?:string}={}
++  for(const [key,value]of Object.entries(request.headers??{})){
++    if(key.toLowerCase()==='in-reply-to')threading.inReplyTo=value
++    else if(key.toLowerCase()==='references')threading.references=value
++    else if(key.toLowerCase()!=='message-id')regular[key]=value
++  }
++  const body=JSON.stringify({logicalId,from:request.from,to:request.to,subject:request.subject,
++    ...(request.html!==undefined?{html:request.html}:{}),...(request.text!==undefined?{text:request.text}:{}),
++    ...(request.replyTo?{replyTo:request.replyTo}:{}),...(Object.keys(regular).length?{headers:regular}:{}),
++    ...(Object.keys(threading).length?{threading}:{}),
++    ...(request.attachments?.length?{attachments:request.attachments.map(a=>({filename:a.filename,contentType:a.contentType,contentBase64:Buffer.from(a.content).toString('base64')}))}:{})})
++  if(Buffer.byteLength(body)>5*1024*1024)throw new SidecarEmailError('PRIVATE_PORTAL_REQUIRED')
++  let result:{state:string}|null=null
++  try{result=await receipt(await fetch(base+'/send',{method:'POST',headers,body,signal:AbortSignal.timeout(75000),redirect:'error'}),logicalId)}catch{}
++  if(!result||result.state==='OUTCOME_UNKNOWN'){
++    // Read-only reconciliation: never another send on an ambiguous outcome.
++    try{result=await receipt(await fetch(base+'/receipt/'+logicalId,{headers,signal:AbortSignal.timeout(10000),redirect:'error'}),logicalId)}catch{}
++  }
++  if(result?.state==='PROVIDER_ACCEPTED'||result?.state==='DELIVERED')return
++  throw new SidecarEmailError(result&&['REJECTED','BOUNCED','COMPLAINED'].includes(result.state)?result.state:'OUTCOME_UNKNOWN')
++}

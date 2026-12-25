@@ -1,0 +1,31 @@
+diff --git a/apps/web/src/lib/server/policy/authz-matrix/classifications.ts b/apps/web/src/lib/server/policy/authz-matrix/classifications.ts
+index 749860588..7e693d478 100644
+--- a/apps/web/src/lib/server/policy/authz-matrix/classifications.ts
++++ b/apps/web/src/lib/server/policy/authz-matrix/classifications.ts
+@@ -843,6 +843,9 @@ export const BARE_GATE_CLASSIFICATIONS: Record<string, Classification> = {
+     intent: 'KEY_IDENTITY',
+     why: 'Only the calling key’s effective permissions. Internal-only grants are refused.',
+   },
++  'lib/server/functions/widget/native-host.ts::nativeHostActionFn': END_USER(
++    'native launcher host bridge: authenticated end-user session action'
++  ),
+   // Personal API keys: any teammate manages their own keys. A personal key acts
+   // as its creator, so it can never hold more than they do.
+   'lib/server/functions/personal-api-keys.ts::fetchMyApiKeysFn': END_USER(
+diff --git a/apps/web/src/lib/shared/platform-schema.generated.json b/apps/web/src/lib/shared/platform-schema.generated.json
+index 4bc141a99..45171e9ec 100644
+--- a/apps/web/src/lib/shared/platform-schema.generated.json
++++ b/apps/web/src/lib/shared/platform-schema.generated.json
+@@ -181,6 +181,12 @@
+         "kind": "tristate",
+         "group": "advanced",
+         "sensitive": false
++      },
++      {
++        "key": "AI_STRUCTURED_OUTPUT_STREAM",
++        "kind": "tristate",
++        "group": "advanced",
++        "sensitive": false
+       }
+     ]
+   },
