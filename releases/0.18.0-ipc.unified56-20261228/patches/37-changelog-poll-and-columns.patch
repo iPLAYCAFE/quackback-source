@@ -1,0 +1,143 @@
+diff --git a/apps/web/src/components/widget/__tests__/use-changelog-unread.test.tsx b/apps/web/src/components/widget/__tests__/use-changelog-unread.test.tsx
+index 8d017e20f0df93d4bde1d3dff7d3a2d676a9945a..695e5cdf843b387732ac84f5aefae77519ed072d 100644
+--- a/apps/web/src/components/widget/__tests__/use-changelog-unread.test.tsx
++++ b/apps/web/src/components/widget/__tests__/use-changelog-unread.test.tsx
+@@ -15,6 +15,7 @@ const entry = (n: number) => ({
+ let items = [entry(1)]
+ let nextCursor: string | null = null
+ let serverTime: string | undefined
++let listCalls = 0
+ const auth: { user: { id: string } | null; identityResolved: boolean } = {
+   user: null,
+   identityResolved: true,
+@@ -29,7 +30,10 @@ vi.mock('../widget-auth-provider', () => ({
+ }))
+ vi.mock('@/lib/client/widget-auth', () => ({ getWidgetAuthHeaders: () => ({}) }))
+ vi.mock('@/lib/server/functions/widget/changelog', () => ({
+-  widgetListPublicChangelogsFn: () => Promise.resolve({ items, nextCursor, serverTime }),
++  widgetListPublicChangelogsFn: () => {
++    listCalls++
++    return Promise.resolve({ items, nextCursor, serverTime })
++  },
+   widgetListChangelogCategoriesFn: () => Promise.resolve([]),
+ }))
+ 
+@@ -40,6 +44,7 @@ beforeEach(() => {
+   items = [entry(1)]
+   nextCursor = null
+   serverTime = undefined
++  listCalls = 0
+   auth.user = null
+   auth.identityResolved = true
+ })
+@@ -71,6 +76,26 @@ it('badges an entry published later for a visitor who never opened the Changelog
+   await waitFor(() => expect(result.current.unread).toBe(1))
+ })
+ 
++it('looks for a new entry every ten minutes, not every minute', async () => {
++  vi.useFakeTimers()
++  try {
++    const { wrapper } = setup()
++    const { result, unmount } = renderHook(() => useChangelogUnread(true), { wrapper })
++    await act(() => vi.advanceTimersByTimeAsync(1_000))
++    expect(listCalls).toBe(1)
++
++    items = [entry(2), entry(1)]
++    await act(() => vi.advanceTimersByTimeAsync(9 * 60_000))
++    expect(listCalls).toBe(1)
++    await act(() => vi.advanceTimersByTimeAsync(60_000))
++    expect(listCalls).toBe(2)
++    expect(result.current.unread).toBe(1)
++    unmount()
++  } finally {
++    vi.useRealTimers()
++  }
++})
++
+ it('reads and writes no marker until the identity round trip settles', async () => {
+   localStorage.setItem('quackback:changelog-seen-at:user_a', '2026-11-01T12:00:00.000Z')
+   items = [entry(2), entry(1)]
+diff --git a/apps/web/src/components/widget/use-changelog-unread.ts b/apps/web/src/components/widget/use-changelog-unread.ts
+index 5b464f12f24a015ace374be5c842d431b4e1b674..7529554e8169e26a98e49d95914825b866550121 100644
+--- a/apps/web/src/components/widget/use-changelog-unread.ts
++++ b/apps/web/src/components/widget/use-changelog-unread.ts
+@@ -16,6 +16,10 @@ import {
+ import { seenScope } from './seen-scope'
+ import type { WhatsNewEntry as UnreadEntry } from './whats-new'
+ 
++/** How often an open widget looks for a new entry. The answer is the whole
++ *  first page with its text, and a new entry can wait some minutes. */
++const CHANGELOG_POLL_MS = 10 * 60_000
++
+ /**
+  * Unread changelog count for the visitor and the newest unread entry, plus
+  * the mark-seen action the changelog surface calls once entries are on screen. Pass `enabled=false`
+@@ -44,7 +48,7 @@ export function useChangelogUnread(enabled: boolean): {
+   const { data, hasNextPage } = useInfiniteQuery({
+     ...widgetChangelogListQuery(sessionVersion, locale),
+     enabled,
+-    refetchInterval: 60_000,
++    refetchInterval: CHANGELOG_POLL_MS,
+   })
+ 
+   // Re-read the marker whenever the changelog surface advances it (same-tab
+diff --git a/apps/web/src/lib/server/domains/changelog/__tests__/changelog-public-pagination.db.test.ts b/apps/web/src/lib/server/domains/changelog/__tests__/changelog-public-pagination.db.test.ts
+index a1d13be4bb37809e9fa44b51060f67f7af6dc494..54c38f2267a2c5d005d70bc4c8e9a28f589e0d3f 100644
+--- a/apps/web/src/lib/server/domains/changelog/__tests__/changelog-public-pagination.db.test.ts
++++ b/apps/web/src/lib/server/domains/changelog/__tests__/changelog-public-pagination.db.test.ts
+@@ -15,7 +15,11 @@ vi.mock('@/lib/server/db', async (importOriginal) => ({
+ 
+ import { listPublicChangelogs } from '../changelog.public'
+ 
++/** Every statement the code under test sends. */
++const statements: string[] = []
++
+ const fixture = await createDbTestFixture({
++  logger: { logQuery: (query) => void statements.push(query) },
+   probe: async (db) => {
+     await db
+       .select({ id: changelogEntries.id, displayDate: changelogEntries.displayDate })
+@@ -70,6 +74,16 @@ describe.skipIf(!fixture.available)(
+       expect(items.filter((row) => row.dateOnly).map((row) => row.id)).toEqual([backdated])
+     })
+ 
++    it('reads only the columns a reader gets, never the embedding', async () => {
++      const id = await insertPublished(minutes(0))
++      statements.length = 0
++      const { items } = await listPublicChangelogs({ limit: 10 })
++      expect(items.map((e) => e.id)).toEqual([id])
++      const reads = statements.filter((query) => query.includes('from "changelog_entries"'))
++      expect(reads.length).toBeGreaterThan(0)
++      expect(reads.filter((query) => query.includes('"embedding"'))).toEqual([])
++    })
++
+     it('keeps paging when the cursor entry was soft-deleted', async () => {
+       const ids: ChangelogId[] = []
+       for (let i = 0; i < 5; i++) ids.push(await insertPublished(minutes(i)))
+diff --git a/apps/web/src/lib/server/domains/changelog/changelog.public.ts b/apps/web/src/lib/server/domains/changelog/changelog.public.ts
+index ab75e4759bd299cf201bf46d35d50e7eb6a7b783..44abe59aefd4f9da67fca2154fb09730f02e630b 100644
+--- a/apps/web/src/lib/server/domains/changelog/changelog.public.ts
++++ b/apps/web/src/lib/server/domains/changelog/changelog.public.ts
+@@ -283,9 +283,20 @@ export async function listPublicChangelogs(
+     }
+   }
+ 
+-  // Fetch entries
++  // Fetch entries. Only the columns a reader gets: the embedding alone is a
++  // third of a row, and every open widget reads this list on a timer.
+   const entries = await db
+-    .select()
++    .select({
++      id: changelogEntries.id,
++      title: changelogEntries.title,
++      content: changelogEntries.content,
++      contentJson: changelogEntries.contentJson,
++      locale: changelogEntries.locale,
++      publishedAt: changelogEntries.publishedAt,
++      displayDate: changelogEntries.displayDate,
++      announceOnLauncher: changelogEntries.announceOnLauncher,
++      featuredImageUrl: changelogEntries.featuredImageUrl,
++    })
+     .from(changelogEntries)
+     .where(and(...conditions))
+     .orderBy(desc(effectiveDisplayDate), desc(changelogEntries.id))

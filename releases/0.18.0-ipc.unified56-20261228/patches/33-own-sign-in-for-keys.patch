@@ -1,0 +1,431 @@
+diff --git a/apps/web/src/lib/server/auth/__tests__/host-session.db.test.ts b/apps/web/src/lib/server/auth/__tests__/host-session.db.test.ts
+index 7bd8a7788fe794cd5816b0689cbb2c5d14857b91..bbae20ce6426100f4fbf3e4aa9457c2e2d5005a6 100644
+--- a/apps/web/src/lib/server/auth/__tests__/host-session.db.test.ts
++++ b/apps/web/src/lib/server/auth/__tests__/host-session.db.test.ts
+@@ -14,12 +14,14 @@ import { createId, type PrincipalId, type UserId } from '@quackback/ids'
+ import { createDbTestFixture, testDb } from '@/lib/server/__tests__/db-test-fixture'
+ import {
+   account,
++  apiKeys,
+   eq,
+   like,
+   oauthResource,
+   principal,
+   session,
+   settings,
++  ssoRecoveryCode,
+   user,
+   verification,
+   widgetIdentifiedSession,
+@@ -54,6 +56,7 @@ const hoisted = vi.hoisted(() => {
+   return {
+     log,
+     requestHeaders: new Headers(),
++    request: new Request('https://acme.com/'),
+     origins: {
+       primary: 'https://acme.com',
+       feedback: 'https://acme.com',
+@@ -75,6 +78,7 @@ vi.mock('@/lib/server/domains/settings/section-links', () => ({
+ vi.mock('@tanstack/react-start/server', async (importOriginal) => ({
+   ...(await importOriginal<typeof import('@tanstack/react-start/server')>()),
+   getRequestHeaders: () => hoisted.requestHeaders,
++  getRequest: () => hoisted.request,
+ }))
+ // Server functions run their own validator, as the server does.
+ vi.mock('@tanstack/react-start', async (importOriginal) => ({
+@@ -474,6 +478,75 @@ describe.skipIf(!fixture.available)('a session a host app made', () => {
+       ).rejects.toThrow(HOST_REFUSAL)
+     })
+ 
++    it('cannot make, rotate or sign in a key, or make recovery codes', async () => {
++      const personal = await import('@/lib/server/functions/personal-api-keys')
++      const workspace = await import('@/lib/server/functions/api-keys')
++      const { generateRecoveryCodesFn } = await import('@/lib/server/functions/recovery-codes')
++      const { approveCliLoginFn } = await import('@/lib/server/functions/cli-login')
++      type Fn = (args: { data: unknown }) => Promise<unknown>
++      const request = { name: 'Reader', scopes: ['read:feedback'], expiry: '30d' }
++      const id = 'api_key_x'
++      const calls: Array<[Fn, unknown]> = [
++        [personal.createMyApiKeyFn as unknown as Fn, request],
++        [personal.rotateMyApiKeyFn as unknown as Fn, { id }],
++        [workspace.createApiKeyFn as unknown as Fn, { ...request, roleId: 'role_x' }],
++        [workspace.rotateApiKeyFn as unknown as Fn, { id }],
++        [generateRecoveryCodesFn as unknown as Fn, {}],
++        [approveCliLoginFn as unknown as Fn, { userCode: 'ABCDE-FGHJK', options: request }],
++      ]
++      await testDb.update(principal).set({ role: 'admin' }).where(eq(principal.userId, userId))
++      const made = await addSession(userId, 'dashboard', { hostMade: true })
++      const headers = new Headers({ host: 'acme.com', authorization: `Bearer ${made.token}` })
++      hoisted.requestHeaders = headers
++      hoisted.request = new Request(`${ORIGIN}/`, { headers })
++      for (const [fn, data] of calls) await expect(fn({ data })).rejects.toThrow(HOST_REFUSAL)
++      expect(await testDb.select({ id: apiKeys.id }).from(apiKeys)).toEqual([])
++      expect(await testDb.select({ id: ssoRecoveryCode.id }).from(ssoRecoveryCode)).toEqual([])
++
++      // The same person, signed in here, gets past the check.
++      const own = await addSession(userId, 'dashboard')
++      hoisted.requestHeaders = new Headers({
++        host: 'acme.com',
++        authorization: `Bearer ${own.token}`,
++      })
++      const { codes } = (await (generateRecoveryCodesFn as unknown as Fn)({ data: {} })) as {
++        codes: string[]
++      }
++      expect(codes).toHaveLength(10)
++
++      // So does somebody who came through the host app first and then signed in here.
++      asRequest(made)
++      hoisted.requestHeaders.set('host', 'acme.com')
++      hoisted.requestHeaders.set('authorization', `Bearer ${own.token}`)
++      const create = personal.createMyApiKeyFn as unknown as Fn
++      expect(await create({ data: request })).toMatchObject({ ok: true })
++      expect(await testDb.select({ id: apiKeys.id }).from(apiKeys)).toHaveLength(1)
++    })
++
++    it('is given neither the widget secret nor a link of an invitation', async () => {
++      const settingsFns = await import('@/lib/server/functions/settings')
++      const { getPortalInviteLinkFn } = await import('@/lib/server/functions/portal-invites')
++      type Fn = (args: { data: unknown }) => Promise<unknown>
++      const secret = settingsFns.fetchWidgetSecret as unknown as Fn
++      await testDb.update(principal).set({ role: 'admin' }).where(eq(principal.userId, userId))
++      const by = ({ token }: Made) =>
++        new Headers({ host: 'acme.com', authorization: `Bearer ${token}` })
++      hoisted.requestHeaders = by(await addSession(userId, 'dashboard', { hostMade: true }))
++      expect(await secret({ data: {} })).toBeNull()
++      for (const fn of [
++        settingsFns.regenerateWidgetSecretFn,
++        settingsFns.mintWidgetInstallCodeFn,
++        getPortalInviteLinkFn,
++      ]) {
++        await expect((fn as unknown as Fn)({ data: { inviteId: 'invite_x' } })).rejects.toThrow(
++          HOST_REFUSAL
++        )
++      }
++
++      hoisted.requestHeaders = by(await addSession(userId, 'dashboard'))
++      expect(await secret({ data: {} })).toMatch(/^wgt_/)
++    })
++
+     it('is not a recent sign-in', async () => {
+       const made = await addSession(userId, 'dashboard', { hostMade: true })
+       hoisted.requestHeaders = new Headers({ authorization: `Bearer ${made.token}` })
+diff --git a/apps/web/src/lib/server/domains/api-keys/__tests__/cli-login.db.test.ts b/apps/web/src/lib/server/domains/api-keys/__tests__/cli-login.db.test.ts
+index 57146cbc79f313c2736847c0c0ba2e08587c018e..2228cd9d90f08db4323c84f5d0fd5bfc0d306029 100644
+--- a/apps/web/src/lib/server/domains/api-keys/__tests__/cli-login.db.test.ts
++++ b/apps/web/src/lib/server/domains/api-keys/__tests__/cli-login.db.test.ts
+@@ -2,7 +2,16 @@
+ import { afterAll, afterEach, beforeEach, describe, it, expect, vi } from 'vitest'
+ import { createId } from '@quackback/ids'
+ import { createDbTestFixture, testDb } from '@/lib/server/__tests__/db-test-fixture'
+-import { apiKeys, eq, settings, verification, user, principal, session } from '@/lib/server/db'
++import {
++  apiKeys,
++  eq,
++  principal,
++  session,
++  settings,
++  user,
++  verification,
++  widgetIdentifiedSession,
++} from '@/lib/server/db'
+ import type { AuthContext } from '@/lib/server/functions/auth-helpers'
+ import type { PersonalKeyRequest } from '@/lib/shared/personal-key-request'
+ import { ALL_PERMISSIONS } from '@/lib/shared/permissions'
+@@ -140,9 +149,10 @@ async function loginRequest() {
+   const approve = (
+     actor: AuthContext = auth,
+     origin = url,
+-    scopes: PersonalKeyRequest['scopes'] = ['read:feedback']
++    scopes: PersonalKeyRequest['scopes'] = ['read:feedback'],
++    headers: Record<string, string> = {}
+   ) =>
+-    approveCliLogin(new Request(origin), actor, userCode, {
++    approveCliLogin(new Request(origin, { headers }), actor, userCode, {
+       name: 'Reader',
+       scopes,
+       expiry: '30d',
+@@ -194,6 +204,53 @@ describe.skipIf(!fixture.available)('CLI workspace login, transaction-scoped', (
+     expect(await testDb.select().from(verification)).toHaveLength(0)
+   })
+ 
++  // The row's trigger moves a dashboard session back; the scope under test is the later one.
++  async function hostMade(sid: string) {
++    await testDb
++      .insert(widgetIdentifiedSession)
++      .values({ sessionId: sid, hmacVerified: true, identitySource: 'hmac' })
++    await testDb.update(session).set({ scope: 'dashboard' }).where(eq(session.id, sid))
++  }
++
++  it('cannot be approved from a session a host app made', async () => {
++    const { sid, approve } = await loginRequest()
++    await hostMade(sid)
++    await expect(approve()).rejects.toMatchObject({ statusCode: 403 })
++    expect(
++      (await testDb.select().from(verification)).every(
++        (row) => !row.identifier.includes('approved')
++      )
++    ).toBe(true)
++    await expectNoKey()
++  })
++
++  it("stands on the person's own sign-in beside a session a host app made", async () => {
++    const { sid, person, approve, collect } = await loginRequest()
++    await hostMade(sid)
++    const own = (scope: 'portal' | 'dashboard') => ({
++      id: `own-${scope}`,
++      scope,
++      token: `token-${scope}`,
++      userId: person.id,
++      updatedAt: new Date(),
++      expiresAt: new Date(Date.now() + 300_000),
++    })
++    const cookie = (scope: string) => ({ cookie: `better-auth.session_token=token-${scope}.x` })
++    await testDb.insert(session).values([own('portal'), own('dashboard')])
++    await expect(approve(undefined, url, undefined, cookie('portal'))).rejects.toMatchObject({
++      statusCode: 403,
++    })
++    expect(await approve(undefined, url, undefined, cookie('dashboard'))).toEqual({ ok: true })
++    expect((await collect()).status).toBe(200)
++  })
++
++  it('issues no key when the approving session turns out to be host-made', async () => {
++    const { sid, collect } = await approvedRequest()
++    await hostMade(sid)
++    expect((await collect()).status).toBe(403)
++    await expectNoKey()
++  })
++
+   it.each(['signed out', 'left team', 'policy disabled'])(
+     'rechecks approval at collection when %s',
+     async (change) => {
+diff --git a/apps/web/src/lib/server/domains/api-keys/cli-login.ts b/apps/web/src/lib/server/domains/api-keys/cli-login.ts
+index c7c27087267772efffd69dcaa70d682602b3be8e..7c1089b915aaf2ce949d8f146bc741659524591e 100644
+--- a/apps/web/src/lib/server/domains/api-keys/cli-login.ts
++++ b/apps/web/src/lib/server/domains/api-keys/cli-login.ts
+@@ -5,6 +5,11 @@ import {
+   getRequestPermissions,
+   getRequestSession,
+ } from '@/lib/server/auth/request-session'
++import {
++  HOST_SESSION_MESSAGE,
++  hostMadeSessionIds,
++  ownSignIns,
++} from '@/lib/server/auth/host-session'
+ import { requestWorkspaceHost } from '@/lib/server/workspaces/saas-edge-host'
+ import { logger } from '@/lib/server/logger'
+ import { getClientIp } from '@/lib/server/domains/api/rate-limit'
+@@ -94,6 +99,14 @@ async function begin(request: Request) {
+   })
+ }
+ 
++// The dashboard sign-in that vouches for the key: this session, or the person's
++// own one beside it when a host app made this one. Null when there is none.
++async function signInOf(sid: string, userId: string, request: Request): Promise<string | null> {
++  if (!(await hostMadeSessionIds([sid])).has(sid)) return sid
++  const own = await ownSignIns(userId, request.headers)
++  return own.find((row) => row.scope === 'dashboard')?.id ?? null
++}
++
+ // Only the signed-in personal-key page can approve a terminal. No callback URL,
+ // key grants or role can be supplied by an anonymous CLI request.
+ export async function approveCliLogin(
+@@ -111,6 +124,8 @@ export async function approveCliLogin(
+     !/^[A-HJ-NP-Z2-9]{10}$/.test(code)
+   )
+     return { ok: false, code: 'INVALID_CODE' } as const
++  const sid = await signInOf(current.session.id, auth.user.id, request)
++  if (!sid) throw new ForbiddenError('FORBIDDEN', HOST_SESSION_MESSAGE)
+   if (await throttle(request, 'approve', 12)) return { ok: false, code: 'RATE_LIMITED' } as const
+ 
+   // Only the signed-in browser gets advice about its own key policy or grants.
+@@ -143,7 +158,7 @@ export async function approveCliLogin(
+       identifier: READY + row.identifier.slice(WAIT.length),
+       value: JSON.stringify({
+         ...binding,
+-        sid: current.session.id,
++        sid,
+         principalId: auth.principal.id,
+         options,
+       }),
+@@ -177,6 +192,7 @@ async function approvingActor(grant: z.infer<typeof approval>): Promise<AuthCont
+     )
+     .limit(1)
+   if (!person?.email) return null
++  if ((await hostMadeSessionIds([grant.sid])).has(grant.sid)) return null
+   const record = await getRequestPrincipal(person.id)
+   if (
+     !record ||
+diff --git a/apps/web/src/lib/server/functions/__tests__/api-keys-audit.test.ts b/apps/web/src/lib/server/functions/__tests__/api-keys-audit.test.ts
+index f91c58a0a322777ed26406e052018773bcfe99ee..d32a0cffef4849f2d251061985a206e872df3f04 100644
+--- a/apps/web/src/lib/server/functions/__tests__/api-keys-audit.test.ts
++++ b/apps/web/src/lib/server/functions/__tests__/api-keys-audit.test.ts
+@@ -39,6 +39,8 @@ const mocks = vi.hoisted(() => ({
+   updateDeveloperConfig: vi.fn(),
+ }))
+ 
++// Who is signed in is mocked here; the session check has its own tests (host-session.db.test.ts).
++vi.mock('@tanstack/react-start/server', () => ({ getRequestHeaders: () => new Headers() }))
+ vi.mock('@/lib/server/functions/auth-helpers', () => ({ requireAuth: mocks.requireAuth }))
+ vi.mock('@/lib/server/audit/admin-change', () => ({ recordAdminChange: mocks.record }))
+ vi.mock('@/lib/server/domains/api-keys/api-key.service', () => ({
+diff --git a/apps/web/src/lib/server/functions/__tests__/personal-api-keys.db.test.ts b/apps/web/src/lib/server/functions/__tests__/personal-api-keys.db.test.ts
+index ed37eeee8d12cf14f45b92afcb8641a775ba6ded..4566de89b9ef7774beaac56ed49479c5f411c33d 100644
+--- a/apps/web/src/lib/server/functions/__tests__/personal-api-keys.db.test.ts
++++ b/apps/web/src/lib/server/functions/__tests__/personal-api-keys.db.test.ts
+@@ -26,6 +26,8 @@ vi.mock('@tanstack/react-start', () => ({
+     return chain
+   },
+ }))
++// Who is signed in is mocked here; the session check has its own tests (host-session.db.test.ts).
++vi.mock('@tanstack/react-start/server', () => ({ getRequestHeaders: () => new Headers() }))
+ vi.mock('@/lib/server/functions/auth-helpers', () => ({
+   requireAuth: (...args: unknown[]) => hoisted.requireAuth(...args),
+ }))
+diff --git a/apps/web/src/lib/server/functions/api-keys.ts b/apps/web/src/lib/server/functions/api-keys.ts
+index f190038b2d85ab8865d199cd71f1f75e4944ef06..eeafcfc1cb28c077755692961fa4ec77e7fc780c 100644
+--- a/apps/web/src/lib/server/functions/api-keys.ts
++++ b/apps/web/src/lib/server/functions/api-keys.ts
+@@ -11,6 +11,7 @@
+ import { z } from 'zod'
+ import { createServerFn } from '@tanstack/react-start'
+ import { requireAuth } from './auth-helpers'
++import { ownSignIn } from './own-sign-in'
+ import { PERMISSIONS } from '@/lib/shared/permissions'
+ import { API_KEY_SCOPES, EMPTY_SCOPES_MESSAGE } from '@/lib/server/domains/api-keys/api-key-scopes'
+ import type { ApiKeyFilter, ApiKeyId } from '@/lib/server/domains/api-keys/api-key.service'
+@@ -136,6 +137,7 @@ export const createApiKeyFn = createServerFn({ method: 'POST' })
+   .handler(async ({ data }) => {
+     log.debug({ name: data.name }, 'create workspace api key')
+     const auth = await requireAuth({ permission: PERMISSIONS.API_KEY_MANAGE })
++    await ownSignIn()
+ 
+     const { createApiKey } = await import('@/lib/server/domains/api-keys/api-key.service')
+     try {
+@@ -198,6 +200,7 @@ export const rotateApiKeyFn = createServerFn({ method: 'POST' })
+   .handler(async ({ data }) => {
+     log.debug({ api_key_id: data.id }, 'rotate api key')
+     const auth = await requireAuth({ permission: PERMISSIONS.API_KEY_MANAGE })
++    await ownSignIn()
+ 
+     const { rotateApiKey } = await import('@/lib/server/domains/api-keys/api-key.service')
+     try {
+diff --git a/apps/web/src/lib/server/functions/own-sign-in.ts b/apps/web/src/lib/server/functions/own-sign-in.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..dbc5d3734f034768663ba7d72812b23e2dd84e50
+--- /dev/null
++++ b/apps/web/src/lib/server/functions/own-sign-in.ts
+@@ -0,0 +1,10 @@
++import { getRequestHeaders } from '@tanstack/react-start/server'
++
++/**
++ * For server functions that hand out something that outlives the session that
++ * asked: a key, a signing secret, a sign-in link. It takes a sign-in of this portal.
++ */
++export async function ownSignIn(): Promise<void> {
++  const { requireOwnSignIn } = await import('@/lib/server/auth/host-session')
++  await requireOwnSignIn(getRequestHeaders())
++}
+diff --git a/apps/web/src/lib/server/functions/personal-api-keys.ts b/apps/web/src/lib/server/functions/personal-api-keys.ts
+index 700f0745667767987aa9bad14e37b148d5d47590..e390d46909f8fdd6f16fb409b516a9bc8d502157 100644
+--- a/apps/web/src/lib/server/functions/personal-api-keys.ts
++++ b/apps/web/src/lib/server/functions/personal-api-keys.ts
+@@ -11,6 +11,7 @@ import { z } from 'zod'
+ import { createServerFn } from '@tanstack/react-start'
+ import type { PrincipalId } from '@quackback/ids'
+ import { requireAuth } from './auth-helpers'
++import { ownSignIn } from './own-sign-in'
+ import { isTeamMember } from '@/lib/shared/roles'
+ import { canExportWorkspace } from '@/lib/shared/workspace-export-access'
+ import { accessGrantLevel } from '@/lib/shared/api-key-scopes'
+@@ -69,6 +70,7 @@ export const createMyApiKeyFn = createServerFn({ method: 'POST' })
+   .handler(async ({ data }) => {
+     const auth = await requireAuth()
+     if (!isTeamMember(auth.principal.role)) throw new ForbiddenError('FORBIDDEN', NOT_A_TEAMMATE)
++    await ownSignIn()
+     const { issuePersonalKey } = await import('@/lib/server/domains/api-keys/personal-key-issue')
+     return issuePersonalKey(auth, data)
+   })
+@@ -100,6 +102,7 @@ export const rotateMyApiKeyFn = createServerFn({ method: 'POST' })
+   .handler(async ({ data }) => {
+     const auth = await requireAuth()
+     if (!isTeamMember(auth.principal.role)) throw new ForbiddenError('FORBIDDEN', NOT_A_TEAMMATE)
++    await ownSignIn()
+     const { rotateApiKey } = await import('@/lib/server/domains/api-keys/api-key.service')
+     try {
+       const result = await rotateApiKey(data.id as ApiKeyId, own(auth.principal.id))
+diff --git a/apps/web/src/lib/server/functions/portal-invites.ts b/apps/web/src/lib/server/functions/portal-invites.ts
+index aa01af9da387d1f1cc167f0cf94f14d9c1a8d733..da907c0c08d65222fd3c7fae43c480868a69e9bd 100644
+--- a/apps/web/src/lib/server/functions/portal-invites.ts
++++ b/apps/web/src/lib/server/functions/portal-invites.ts
+@@ -16,6 +16,7 @@ import type { InviteId, UserId } from '@quackback/ids'
+ import { db, invitation, principal, eq, and, gt, sql } from '@/lib/server/db'
+ import { PERMISSIONS } from '@/lib/shared/permissions'
+ import { requireAuth } from './auth-helpers'
++import { ownSignIn } from './own-sign-in'
+ import { actorFromAuth, recordAuditEvent } from '@/lib/server/audit/log'
+ import { getSession } from '@/lib/server/auth/session'
+ import { logger } from '@/lib/server/logger'
+@@ -70,6 +71,7 @@ export const getPortalInviteLinkFn = createServerFn({ method: 'POST' })
+   .validator(portalInviteByIdSchema)
+   .handler(async ({ data }) => {
+     const auth = await requireAuth({ permission: PERMISSIONS.SETTINGS_MANAGE })
++    await ownSignIn()
+     const { portalInvitationLink } =
+       await import('@/lib/server/domains/principals/portal-invitations')
+     return portalInvitationLink(data.inviteId as InviteId, {
+diff --git a/apps/web/src/lib/server/functions/recovery-codes.ts b/apps/web/src/lib/server/functions/recovery-codes.ts
+index 33307f4c86a030dbec2554e154d330b444eb5f25..be98f3358d798846b5c61111f165b1acbd0feffe 100644
+--- a/apps/web/src/lib/server/functions/recovery-codes.ts
++++ b/apps/web/src/lib/server/functions/recovery-codes.ts
+@@ -31,6 +31,9 @@ export const generateRecoveryCodesFn = createServerFn({ method: 'POST' })
+   .handler(async () => {
+     const auth = await requireAuth({ permission: PERMISSIONS.AUTH_MANAGE })
+     const userId = auth.user.id as UserId
++    // A recovery code signs in on its own, so it takes a sign-in of this portal.
++    const { requireOwnSignIn } = await import('@/lib/server/auth/host-session')
++    await requireOwnSignIn(getRequestHeaders())
+ 
+     // Drop the prior active batch. Soft-invalidating (setting used_at)
+     // would clutter the metadata view; hard-deleting is simpler and
+diff --git a/apps/web/src/lib/server/functions/settings.ts b/apps/web/src/lib/server/functions/settings.ts
+index 9940603f3209cb7df3d4750b3d78facb904b7023..1e1c9fe1072ab1b9105af31736b0c472ee22f0c8 100644
+--- a/apps/web/src/lib/server/functions/settings.ts
++++ b/apps/web/src/lib/server/functions/settings.ts
+@@ -30,6 +30,7 @@ import { getPublicUrlOrNull } from '@/lib/server/storage/s3'
+ import { actorFromAuth } from '@/lib/server/audit/log'
+ import { updateAuthConfigSchema } from '@/lib/shared/schemas/sign-in'
+ import { assertAnyPermission, requireAuth } from './auth-helpers'
++import { ownSignIn } from './own-sign-in'
+ import { teamMemberWhere } from '@/lib/server/domains/principals/principal.service'
+ import { resolveUserAvatarUrl } from '@/lib/server/domains/principals/principal-display'
+ import { getSession } from '@/lib/server/auth/session'
+@@ -475,6 +476,13 @@ export const fetchWidgetConfig = createServerFn({ method: 'GET' }).handler(async
+ export const fetchWidgetSecret = createServerFn({ method: 'GET' }).handler(async () => {
+   log.debug('fetch widget secret')
+   await requireAuth({ permission: PERMISSIONS.SETTINGS_MANAGE })
++  // The install page opens without the secret, so it is left out rather than refused.
++  try {
++    await ownSignIn()
++  } catch (error) {
++    if (error instanceof ForbiddenError) return null
++    throw error
++  }
+   const { ensureWidgetSecret } = await import('@/lib/server/domains/settings/settings.widget')
+   return await ensureWidgetSecret()
+ })
+@@ -524,6 +532,7 @@ export const deleteWidgetHeroImageFn = createServerFn({ method: 'POST' }).handle
+ export const regenerateWidgetSecretFn = createServerFn({ method: 'POST' }).handler(async () => {
+   log.info('regenerate widget secret')
+   await requireAuth({ permission: PERMISSIONS.SETTINGS_MANAGE })
++  await ownSignIn()
+   const { regenerateWidgetSecret } = await import('@/lib/server/domains/settings/settings.widget')
+   return await regenerateWidgetSecret()
+ })
+@@ -531,6 +540,7 @@ export const regenerateWidgetSecretFn = createServerFn({ method: 'POST' }).handl
+ export const mintWidgetInstallCodeFn = createServerFn({ method: 'POST' }).handler(async () => {
+   log.info('mint widget install pairing code')
+   await requireAuth({ permission: PERMISSIONS.SETTINGS_MANAGE })
++  await ownSignIn()
+   const { mintWidgetInstallCode } =
+     await import('@/lib/server/domains/settings/widget-install-pairing')
+   return await mintWidgetInstallCode()
