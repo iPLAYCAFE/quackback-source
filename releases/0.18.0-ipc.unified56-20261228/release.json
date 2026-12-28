@@ -4,7 +4,7 @@
   "upstream": {
     "repository": "https://github.com/QuackbackIO/quackback.git",
     "tag": "v0.18.0",
-    "commit": "5524b328a1628045cfa7d7a02654e2168c93aafd",
+    "commit": "8dae7594caa513cc9ddcde88d79bd67b34d938d1",
     "appVersion": "0.18.0",
     "widgetSdkVersion": "0.1.7",
     "bunLockSha256": "ef5c9fe09fc12f67e02ba3ae55aa0d976f9c21ae006708ef4dc505cb01670118"
@@ -74,8 +74,8 @@
       "order": 6,
       "file": "patches/02e-cookieless-analytics-changelog-and-hc.patch",
       "overlayId": "cookieless-changelog-hc",
-      "sha256": "e0cab9b16bc8d484779aa4a1acef6b4e5d948631ed4d7264c88c7e18e153efa5",
-      "summary": "Split from 02: cookieless Layer-1 visitor beacon, changelog enhancements that upstream does not have yet, and help-center article feedback",
+      "sha256": "bae9cd67d357899360bc04b2fdd97fe3e0a63dc8bd7674496d5e94ad9115bfbc",
+      "summary": "Split from 02: a test that the visitor beacon stays cookieless (upstream does that itself since #2437), changelog enhancements that upstream does not have yet, and help-center article feedback",
       "status": "public",
       "published": true
     },

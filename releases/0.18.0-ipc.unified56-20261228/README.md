@@ -1,13 +1,15 @@
 # Release `0.18.0-ipc.unified56-20261228`
 
-- **Status:** `unified55` plus one patch. `servedImageDigest` and `servedAt` stay `null` here; rollout receipts live in `iPLAYCAFE/platform` `docs/receipts/`.
-- **Upstream:** `QuackbackIO/quackback` `main` at `5524b328a1628045cfa7d7a02654e2168c93aafd` (`#2410`), the same as `unified55`. App `0.18.0`, widget SDK `0.1.7`, `bun.lock` `ef5c9fe0...`.
+- **Status:** `unified55` on a newer upstream commit, plus one patch. `servedImageDigest` and `servedAt` stay `null` here; rollout receipts live in `iPLAYCAFE/platform` `docs/receipts/`.
+- **Upstream:** `QuackbackIO/quackback` `main` at `8dae7594caa513cc9ddcde88d79bd67b34d938d1` (`#2437`), five commits after `unified55`. App `0.18.0`, widget SDK `0.1.7`, `bun.lock` `ef5c9fe0...`.
 - **Schema digest:** `9eaefdb0d5a7ef76cbc82df3db55a224a7f98174643119747b7ea685f6b811f2` (`ledgerLength: 361`): no new migration.
-- **Patch count:** `27` ordered patches. The 26 patches of `unified55` are byte-identical.
+- **Patch count:** `27` ordered patches. Of the 26 patches of `unified55`, 25 are byte-identical; `02e` lost its change of the visitor beacon.
 
 ## What is new
 
 - **37:** An open widget looks for a new changelog entry every ten minutes. It did so every minute, and each time the server read the whole first page with its text. The public changelog list also reads only the columns it returns; it read the search embedding of every entry too. In a widget that stays open, the badge, the "What's new" card and the open changelog list can show a new entry up to ten minutes later than before. Tests cover both.
+- **02e:** The portal's visitor beacon is upstream's own file again: since `#2437` upstream keeps no visitor id in a cookie either. The test that guards this stays.
+- **From upstream:** the portal keeps no visitor id in a cookie (`#2437`); session replays, off by default, leave out names in labels and addresses (`#2436`); a task with a Unicode line separator and the text after a long quoted list are kept (`#2417`, `#2409`); promotions and profile edits are safe against a removal at the same time (`#2407`).
 
 ## Patch Inventory (`27` patches)
 
@@ -18,7 +20,7 @@
 | 3 | `patches/02b-mail-sidecar-and-support-retention.patch` | `7d02c13f0ffc` | Split from 02: EMAIL_SIDECAR_* + provider 'sidecar', renamed email-void-handler.ts -> email-sidecar-handler.ts, auth mail issuance, and support retention/erasure |
 | 4 | `patches/02c-workers-ai-adapter-and-assistant.patch` | `bee75b9576c0` | Split from 02: Cloudflare Workers AI adapter, outputBudgetOptions/classificationModelOptions, customer-agent same-origin proxy + liveness gate, and AI assistant/embeddings/spam/translation overrides |
 | 5 | `patches/02d-native-host-widget-and-tickets.patch` | `04f14b1a5975` | Split from 02: native-host widget bridge v2, widget SDK postmessage/attachment contracts, and native ticket intake |
-| 6 | `patches/02e-cookieless-analytics-changelog-and-hc.patch` | `e0cab9b16bc8` | Split from 02: cookieless Layer-1 visitor beacon, changelog enhancements that upstream does not have yet, and help-center article feedback |
+| 6 | `patches/02e-cookieless-analytics-changelog-and-hc.patch` | `bae9cd67d357` | Split from 02: a test that the visitor beacon stays cookieless (upstream does that itself since #2437), changelog enhancements that upstream does not have yet, and help-center article feedback |
 | 7 | `patches/04-ai-structured-output-nonstream.patch` | `d1853d7e004d` | Add AI_STRUCTURED_OUTPUT_STREAM=false option for one-shot structured chat output and its @tanstack/ai 1.x contract tests |
 | 8 | `patches/09-pipeline-files-proxy.patch` | `2a649a364ad8` | Proxy /api/storage/$ files/ keys with attachment, sandbox CSP, and nosniff headers even when S3_PROXY=false (including pipeline PDFs in serve-policy) |
 | 9 | `patches/12-generated-and-authz-coverage.patch` | `88c5dfa6d6f5` | Update platform-schema.generated.json (AI_STRUCTURED_OUTPUT_STREAM) and classify nativeHostActionFn in authz-matrix classifications (list_suggestions removed after Stage 3.2 externalization; MATRIX.md updated deterministically by post-apply.py) |
