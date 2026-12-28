@@ -1,0 +1,96 @@
+diff --git a/apps/web/src/lib/server/domains/conversation/__tests__/support-erasure-lock-order.db.test.ts b/apps/web/src/lib/server/domains/conversation/__tests__/support-erasure-lock-order.db.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f926d349dd54a120daf66d2c82d5d6962302910
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/conversation/__tests__/support-erasure-lock-order.db.test.ts
+@@ -0,0 +1,69 @@
++/**
++ * A profile save locks the principal, then the account (profile-write-lock.ts).
++ * An erasure of the same person takes the same order, so one waits for the
++ * other. In the opposite order Postgres ends one of them as a deadlock. This
++ * needs two real transactions, so it commits; the erasure removes the person.
++ */
++import { afterAll, expect, it, vi } from 'vitest'
++import postgres from 'postgres'
++import { createId, type PrincipalId, type UserId } from '@quackback/ids'
++
++const state = vi.hoisted(() => ({ db: null as unknown }))
++vi.mock('@/lib/server/db', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@/lib/server/db')>()),
++  db: new Proxy(
++    {},
++    {
++      get(_, key) {
++        const pool = state.db as Record<string | symbol, unknown>
++        const value = pool[key]
++        return typeof value === 'function' ? value.bind(pool) : value
++      },
++    }
++  ),
++}))
++
++import { createDbFromSql } from '@/lib/server/__tests__/db-test-fixture'
++import { requireTestDatabaseUrl } from '@/lib/server/__tests__/test-database'
++import { eq, principal, user } from '@/lib/server/db'
++import { lockPrincipalForProfile } from '@/lib/server/domains/principals/profile-write-lock'
++import { applySupportErasure, planSupportErasure } from '../support-erasure'
++
++const pool = postgres(requireTestDatabaseUrl(), { max: 4 })
++const db = createDbFromSql(pool)
++state.db = db
++afterAll(() => pool.end())
++
++const outcome = (run: Promise<unknown>) =>
++  run.then(
++    () => 'done',
++    (error: { cause?: { code?: string }; message: string }) => error.cause?.code ?? error.message
++  )
++
++it('waits for a profile save of the same person instead of deadlocking', async () => {
++  const userId = createId('user') as UserId
++  const email = `${userId}@example.com`
++  await db.insert(user).values({ id: userId, name: 'Person', email })
++  await db.insert(principal).values({
++    id: createId('principal') as PrincipalId,
++    userId,
++    role: 'user',
++    type: 'user',
++    displayName: 'Person',
++    createdAt: new Date(),
++  })
++  const plan = await planSupportErasure({ email })
++
++  let erasure: Promise<string> | undefined
++  const save = await outcome(
++    db.transaction(async (tx) => {
++      await lockPrincipalForProfile(tx, userId)
++      erasure = outcome(applySupportErasure({ email }, plan.token))
++      // Long enough for the erasure to reach its first lock.
++      await new Promise((resolve) => setTimeout(resolve, 1_000))
++      await tx.update(user).set({ name: 'Person' }).where(eq(user.id, userId))
++    })
++  )
++  expect([save, await erasure]).toEqual(['done', 'done'])
++  expect(await db.select().from(user).where(eq(user.id, userId))).toEqual([])
++})
+diff --git a/apps/web/src/lib/server/domains/conversation/support-erasure.ts b/apps/web/src/lib/server/domains/conversation/support-erasure.ts
+index 13229512e0c12760828fb7b7dde83507f45061e7..a0a9a2967a884e1fceb40c7618091f48bac14195 100644
+--- a/apps/web/src/lib/server/domains/conversation/support-erasure.ts
++++ b/apps/web/src/lib/server/domains/conversation/support-erasure.ts
+@@ -445,12 +445,13 @@ export async function applySupportErasure(
+ 
+   const result = await db.transaction(async (tx) => {
+     // Lock the person and their threads: a new message, ticket or principal
+-    // needs one of these rows, so nothing can join the set until commit.
++    // needs one of these rows, so nothing can join the set until commit. The
++    // principal comes before the account, as in every profile save and removal.
+     await tx.execute(
+-      sql`SELECT id FROM "user" WHERE id = ANY(${uuidArray(outline.userIds)}) FOR UPDATE`
++      sql`SELECT id FROM principal WHERE id = ANY(${uuidArray(outlinePrincipals)}) FOR UPDATE`
+     )
+     await tx.execute(
+-      sql`SELECT id FROM principal WHERE id = ANY(${uuidArray(outlinePrincipals)}) FOR UPDATE`
++      sql`SELECT id FROM "user" WHERE id = ANY(${uuidArray(outline.userIds)}) FOR UPDATE`
+     )
+     await tx.execute(
+       sql`SELECT id FROM conversations WHERE id = ANY(${uuidArray(outline.conversationIds)}) FOR UPDATE`

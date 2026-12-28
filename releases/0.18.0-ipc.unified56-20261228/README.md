@@ -1,17 +1,18 @@
 # Release `0.18.0-ipc.unified56-20261228`
 
-- **Status:** `unified55` on a newer upstream commit, plus one patch. `servedImageDigest` and `servedAt` stay `null` here; rollout receipts live in `iPLAYCAFE/platform` `docs/receipts/`.
+- **Status:** `unified55` on a newer upstream commit, plus two patches. `servedImageDigest` and `servedAt` stay `null` here; rollout receipts live in `iPLAYCAFE/platform` `docs/receipts/`.
 - **Upstream:** `QuackbackIO/quackback` `main` at `8dae7594caa513cc9ddcde88d79bd67b34d938d1` (`#2437`), five commits after `unified55`. App `0.18.0`, widget SDK `0.1.7`, `bun.lock` `ef5c9fe0...`.
 - **Schema digest:** `9eaefdb0d5a7ef76cbc82df3db55a224a7f98174643119747b7ea685f6b811f2` (`ledgerLength: 361`): no new migration.
-- **Patch count:** `27` ordered patches. Of the 26 patches of `unified55`, 25 are byte-identical; `02e` lost its change of the visitor beacon.
+- **Patch count:** `28` ordered patches. Of the 26 patches of `unified55`, 25 are byte-identical; `02e` lost its change of the visitor beacon.
 
 ## What is new
 
 - **37:** An open widget looks for a new changelog entry every ten minutes. It did so every minute, and each time the server read the whole first page with its text. The public changelog list also reads only the columns it returns; it read the search embedding of every entry too. In a widget that stays open, the badge, the "What's new" card and the open changelog list can show a new entry up to ten minutes later than before. Tests cover both.
+- **38:** support-erase locks the person's principal before the account, the order upstream takes since #2407, so an erasure and a profile save of the same person wait for each other instead of ending in a deadlock. A test runs both at once.
 - **02e:** The portal's visitor beacon is upstream's own file again: since `#2437` upstream keeps no visitor id in a cookie either. The test that guards this stays.
 - **From upstream:** the portal keeps no visitor id in a cookie (`#2437`); session replays, off by default, leave out names in labels and addresses (`#2436`); a task with a Unicode line separator and the text after a long quoted list are kept (`#2417`, `#2409`); promotions and profile edits are safe against a removal at the same time (`#2407`).
 
-## Patch Inventory (`27` patches)
+## Patch Inventory (`28` patches)
 
 | Order | File | SHA-256 (prefix) | Summary |
 | --- | --- | --- | --- |
@@ -42,6 +43,7 @@
 | 25 | `patches/35-erase-invitations-and-status-requests.patch` | `fb289645deea` | support-erase also deletes the invitations (with their links) and the status page requests that hold one of the person's addresses, and counts them in the plan |
 | 26 | `patches/36-suggest-post-ids.patch` | `63e723805f13` | GET /api/v1/apps/suggest answers with the similar posts instead of 500 (the id it reads is already a post_ id), and leaves out posts that were merged into another or whose board was deleted, as the text search does |
 | 27 | `patches/37-changelog-poll-and-columns.patch` | `6b742980c642` | An open widget looks for a new changelog entry every ten minutes instead of every minute, and the public changelog list reads only the columns it returns (no embedding). Tests cover both |
+| 28 | `patches/38-erase-lock-order.patch` | `7018a1ee6d68` | support-erase locks the person's principal before the account, the order upstream takes since #2407, so an erasure and a profile save of the same person wait for each other instead of ending in a deadlock. A test runs both at once |
 
 ## Post-Apply Step
 

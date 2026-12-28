@@ -14,7 +14,7 @@ The upstream source together with these patches is the source of the program you
 
 | Release | Served at | Upstream | Patches |
 | --- | --- | --- | --- |
-| [`0.18.0-ipc.unified56-20261228`](releases/0.18.0-ipc.unified56-20261228/) | next image: `unified55` on a newer upstream commit, plus patch 37 | `main` (`v0.18.0+`, `#2437`) at `8dae7594caa513cc9ddcde88d79bd67b34d938d1` | 27 in order + `post-apply.py`: all 27 published (`complete: true`) |
+| [`0.18.0-ipc.unified56-20261228`](releases/0.18.0-ipc.unified56-20261228/) | next image: `unified55` on a newer upstream commit, plus patches 37 and 38 | `main` (`v0.18.0+`, `#2437`) at `8dae7594caa513cc9ddcde88d79bd67b34d938d1` | 28 in order + `post-apply.py`: all 28 published (`complete: true`) |
 | [`0.18.0-ipc.unified55-20261225`](releases/0.18.0-ipc.unified55-20261225/) | all six portals since 2026-12-25 (20:34Z): `unified54` on a newer upstream commit, plus patch 36 | `main` (`v0.18.0+`, `#2410`) at `5524b328a1628045cfa7d7a02654e2168c93aafd` | 26 in order + `post-apply.py`: all 26 published (`complete: true`) |
 | [`0.18.0-ipc.unified54-20261225`](releases/0.18.0-ipc.unified54-20261225/) | all six portals on 2026-12-25 (15:28Z to 20:34Z): `unified53` plus patches 33 to 35 | `main` (`v0.18.0+`, `#2396`) at `1a273bdde7143de3addf45bc6394002575efa7f9` | 25 in order + `post-apply.py`: all 25 published (`complete: true`) |
 | [`0.18.0-ipc.unified53-20261225`](releases/0.18.0-ipc.unified53-20261225/) | all six portals on 2026-12-25: the patches of `unified52` on a newer upstream commit | `main` (`v0.18.0+`, `#2396`) at `1a273bdde7143de3addf45bc6394002575efa7f9` | 22 in order + `post-apply.py`: all 22 published (`complete`) |

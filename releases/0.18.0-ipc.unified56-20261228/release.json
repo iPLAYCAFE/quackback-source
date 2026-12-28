@@ -267,6 +267,15 @@
       "summary": "An open widget looks for a new changelog entry every ten minutes instead of every minute, and the public changelog list reads only the columns it returns (no embedding). Tests cover both",
       "status": "public",
       "published": true
+    },
+    {
+      "order": 28,
+      "file": "patches/38-erase-lock-order.patch",
+      "overlayId": "erase-lock-order",
+      "sha256": "7018a1ee6d687485cd7b5fb4e6cb041bd5da31315d33f593b63e3fa06b82857f",
+      "summary": "support-erase locks the person's principal before the account, the order upstream takes since #2407, so an erasure and a profile save of the same person wait for each other instead of ending in a deadlock. A test runs both at once",
+      "status": "public",
+      "published": true
     }
   ],
   "complete": true
