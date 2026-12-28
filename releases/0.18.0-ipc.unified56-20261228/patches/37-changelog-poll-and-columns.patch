@@ -115,7 +115,7 @@ index a1d13be4bb37809e9fa44b51060f67f7af6dc494..54c38f2267a2c5d005d70bc4c8e9a28f
        const ids: ChangelogId[] = []
        for (let i = 0; i < 5; i++) ids.push(await insertPublished(minutes(i)))
 diff --git a/apps/web/src/lib/server/domains/changelog/changelog.public.ts b/apps/web/src/lib/server/domains/changelog/changelog.public.ts
-index ab75e4759bd299cf201bf46d35d50e7eb6a7b783..44abe59aefd4f9da67fca2154fb09730f02e630b 100644
+index ab75e4759bd299cf201bf46d35d50e7eb6a7b783..56629ce9fe231c11edead5ec885cc2b6bf3d5f23 100644
 --- a/apps/web/src/lib/server/domains/changelog/changelog.public.ts
 +++ b/apps/web/src/lib/server/domains/changelog/changelog.public.ts
 @@ -283,9 +283,20 @@ export async function listPublicChangelogs(
@@ -123,8 +123,8 @@ index ab75e4759bd299cf201bf46d35d50e7eb6a7b783..44abe59aefd4f9da67fca2154fb09730
    }
  
 -  // Fetch entries
-+  // Fetch entries. Only the columns a reader gets: the embedding alone is a
-+  // third of a row, and every open widget reads this list on a timer.
++  // Fetch entries. Only the columns a reader gets: the embedding is large, and
++  // every open widget reads this list on a timer.
    const entries = await db
 -    .select()
 +    .select({

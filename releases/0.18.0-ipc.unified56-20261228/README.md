@@ -7,7 +7,7 @@
 
 ## What is new
 
-- **37:** An open widget looks for a new changelog entry every ten minutes. It did so every minute, and each time the server read the whole first page with its text. The public changelog list also reads only the columns it returns; it read the search embedding of every entry too. A visitor can see the badge of a new entry up to ten minutes later than before. Tests cover both.
+- **37:** An open widget looks for a new changelog entry every ten minutes. It did so every minute, and each time the server read the whole first page with its text. The public changelog list also reads only the columns it returns; it read the search embedding of every entry too. In a widget that stays open, the badge, the "What's new" card and the open changelog list can show a new entry up to ten minutes later than before. Tests cover both.
 
 ## Patch Inventory (`27` patches)
 
@@ -39,7 +39,7 @@
 | 24 | `patches/34-mail-operation-ids.patch` | `002cea37f67e` | Every email names its operation, so the mail sidecar accepts it: rating request, status page confirmation, test emails, install instructions, notices to managers, setup and plan emails, and the team notice of a first email. A test finds a sender that names none |
 | 25 | `patches/35-erase-invitations-and-status-requests.patch` | `fb289645deea` | support-erase also deletes the invitations (with their links) and the status page requests that hold one of the person's addresses, and counts them in the plan |
 | 26 | `patches/36-suggest-post-ids.patch` | `63e723805f13` | GET /api/v1/apps/suggest answers with the similar posts instead of 500 (the id it reads is already a post_ id), and leaves out posts that were merged into another or whose board was deleted, as the text search does |
-| 27 | `patches/37-changelog-poll-and-columns.patch` | `1078de5d0518` | An open widget looks for a new changelog entry every ten minutes instead of every minute, and the public changelog list reads only the columns it returns (no embedding). Tests cover both |
+| 27 | `patches/37-changelog-poll-and-columns.patch` | `6b742980c642` | An open widget looks for a new changelog entry every ten minutes instead of every minute, and the public changelog list reads only the columns it returns (no embedding). Tests cover both |
 
 ## Post-Apply Step
 

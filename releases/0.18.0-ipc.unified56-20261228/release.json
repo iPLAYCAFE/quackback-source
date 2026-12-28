@@ -263,7 +263,7 @@
       "order": 27,
       "file": "patches/37-changelog-poll-and-columns.patch",
       "overlayId": "changelog-poll-and-columns",
-      "sha256": "1078de5d0518cd49a549723610693d0c0bceddfbdaf58c4eed32a200f35aa276",
+      "sha256": "6b742980c6428bb2e4d5e29d4150780dd6cf6bba890e9af37ad736db2d46a709",
       "summary": "An open widget looks for a new changelog entry every ten minutes instead of every minute, and the public changelog list reads only the columns it returns (no embedding). Tests cover both",
       "status": "public",
       "published": true
