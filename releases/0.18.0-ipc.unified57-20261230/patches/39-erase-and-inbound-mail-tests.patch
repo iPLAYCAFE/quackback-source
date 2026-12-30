@@ -1,0 +1,188 @@
+diff --git a/apps/web/src/lib/server/domains/conversation/__tests__/email-reply-merge.db.test.ts b/apps/web/src/lib/server/domains/conversation/__tests__/email-reply-merge.db.test.ts
+index 3de317eebb9dfd84ca1aaf93a07fbde0a7a87444..c42f8af84a72a249c0be6ce86eb4c5979f62005c 100644
+--- a/apps/web/src/lib/server/domains/conversation/__tests__/email-reply-merge.db.test.ts
++++ b/apps/web/src/lib/server/domains/conversation/__tests__/email-reply-merge.db.test.ts
+@@ -36,12 +36,17 @@ import type { ParsedInboundEmail } from '../conversation.email-inbound'
+ import { ingestInboundEmail, ingestParsedEmail } from '../conversation.email-inbound.service'
+ import { assertConversationSendRate } from '../conversation.ratelimit'
+ import { handleCloudflareInboundEmail } from '../email-cloudflare-handler'
++import {
++  handleSidecarInboundEmail,
++  SIDECAR_NORMALIZED_CONTENT_TYPE,
++} from '../email-sidecar-handler'
+ 
+ process.env.BASE_URL = 'https://quackback.test'
+ process.env.SECRET_KEY ||= 'x'.repeat(32)
+ process.env.EMAIL_INBOUND_DOMAIN = 'mail.example.test'
+ process.env.EMAIL_INBOUND_SIGNING_SECRET = 'whsec_dGVzdHNlY3JldA=='
+ process.env.INBOUND_HMAC_SECRET = 'test-inbound-secret'
++process.env.EMAIL_SIDECAR_INBOUND_SECRET = 'test-sidecar-secret'
+ 
+ // Pause just before the write checks the uploaded files, on either route.
+ const beforeWrite = vi.hoisted(() => vi.fn<() => Promise<void>>())
+@@ -539,3 +544,86 @@ it('lets the provider retry a database failure on a ticket without a chat', asyn
+   expect(await t.deliver()).toEqual({ status: 'duplicate' })
+   expect(await t.messages()).toMatchObject([{ principalId: t.survivor, content: 'A reply' }])
+ })
++
++// The mail sidecar parses the message and signs the result. It delivers again on
++// anything but 200, so the answer decides whether a reply is lost or doubled.
++describe('through the mail sidecar', () => {
++  async function post({ mail }: Thread) {
++    const body = JSON.stringify({
++      version: 'iplaycafe.void-mail/1',
++      deliveryId: `void-${'a'.repeat(64)}`,
++      mailSlug: workspace.email.mailSlug,
++      envelopeTo: mail.toAddresses[0],
++      rawSize: 200,
++      email: {
++        from: mail.from,
++        subject: mail.subject,
++        text: mail.text,
++        message_id: mail.messageId,
++        attachments: mail.attachments!.map((file) => ({
++          filename: file.filename,
++          content_type: file.contentType,
++          content: Buffer.from(file.bytes!).toString('base64'),
++        })),
++      },
++    })
++    const timestamp = String(Math.floor(Date.now() / 1000))
++    const request = new Request('https://quackback.test/api/chat/email/inbound', {
++      method: 'POST',
++      headers: {
++        'content-type': SIDECAR_NORMALIZED_CONTENT_TYPE,
++        'x-qb-void-timestamp': timestamp,
++        'x-qb-void-signature': createHmac('sha256', process.env.EMAIL_SIDECAR_INBOUND_SECRET!)
++          .update(`${timestamp}.void-normalized.${body}`)
++          .digest('hex'),
++      },
++      body,
++    })
++    return (await inbound.run(() => handleSidecarInboundEmail(request))).status
++  }
++
++  it.each(['conversation', 'paired ticket'] as const)(
++    'stores a reply to a %s once when its sender is merged during the delivery',
++    async (path) => {
++      const t = await thread(path)
++      beforeWrite.mockImplementationOnce(t.merge)
++      expect(await post(t)).toBe(200)
++      expect(await post(t)).toBe(200)
++      const messages = await t.messages()
++      expect(messages).toMatchObject([
++        { principalId: t.survivor, content: 'A reply', attachments: [{ name: 'notes.txt' }] },
++      ])
++      expect(await db.select().from(files).where(eq(files.uploadedById, t.survivor))).toMatchObject(
++        [{ messageId: messages[0]!.id }]
++      )
++      expect(uploads.size).toBe(1)
++    }
++  )
++
++  it('accepts and logs a reply that the surviving account may not send', async () => {
++    const t = await thread('conversation')
++    await db.update(principal).set({ blockedAt: new Date() }).where(eq(principal.id, t.survivor))
++    beforeWrite.mockImplementationOnce(t.merge)
++    expect(await post(t)).toBe(200)
++    expect(await t.messages()).toEqual([])
++    await expectRejection(t.mail, 'suppressed')
++  })
++
++  it('asks for the delivery again when the surviving account is over the rate limit', async () => {
++    const t = await thread('conversation')
++    for (let i = 0; i < 20; i++) await inbound.run(() => assertConversationSendRate(t.survivor))
++    beforeWrite.mockImplementationOnce(t.merge)
++    expect(await post(t)).toBe(429)
++    expect(await t.messages()).toEqual([])
++  })
++
++  it('asks for the delivery again after a database failure, and stores it then', async () => {
++    const t = await thread('ticket')
++    t.mail.attachments = []
++    beforeWrite.mockImplementationOnce(t.merge)
++    expect(await post(t)).toBe(503)
++    expect(await t.messages()).toEqual([])
++    expect(await post(t)).toBe(200)
++    expect(await t.messages()).toMatchObject([{ principalId: t.survivor, content: 'A reply' }])
++  })
++})
+diff --git a/apps/web/src/lib/server/domains/conversation/__tests__/support-erasure.test.ts b/apps/web/src/lib/server/domains/conversation/__tests__/support-erasure.test.ts
+index 73818866f3391782dce3a22a3a804ec29f867155..74c0568a92471dcbd67edbfa8d5561aa016acd35 100644
+--- a/apps/web/src/lib/server/domains/conversation/__tests__/support-erasure.test.ts
++++ b/apps/web/src/lib/server/domains/conversation/__tests__/support-erasure.test.ts
+@@ -16,7 +16,9 @@ import {
+   files,
+   inAppNotifications,
+   invitation,
++  postCommentEditHistory,
+   postComments,
++  postEditHistory,
+   posts,
+   principal,
+   statusSubscriptionRequests,
+@@ -653,6 +655,64 @@ describe.skipIf(!fixture.available)('support erasure (real DB, rolled back)', ()
+     expect(dup!.c).toBeNull()
+   })
+ 
++  it('erases someone who edited a post and a comment, and keeps the earlier versions', async () => {
++    const subject = await person({ externalId: 'sub-edits' })
++    const other = await person()
++    const own = await feedbackPost(subject.principalId)
++    const theirs = await feedbackPost(other.principalId)
++    const [comment] = await testDb
++      .insert(postComments)
++      .values({ postId: theirs, principalId: subject.principalId, content: 'me too' })
++      .returning()
++    const version = { previousTitle: 'Bug', previousContent: 'first' }
++    await testDb.insert(postEditHistory).values([
++      { postId: own, editorPrincipalId: subject.principalId, ...version },
++      { postId: theirs, editorPrincipalId: subject.principalId, ...version },
++      { postId: theirs, editorPrincipalId: other.principalId, ...version },
++    ])
++    await testDb.insert(postCommentEditHistory).values({
++      commentId: comment!.id,
++      editorPrincipalId: subject.principalId,
++      previousContent: 'me',
++    })
++    const editors = async (postId: typeof own) =>
++      (
++        await testDb
++          .select({ editor: postEditHistory.editorPrincipalId })
++          .from(postEditHistory)
++          .where(eq(postEditHistory.postId, postId))
++      )
++        .map((row) => row.editor)
++        .sort()
++
++    const plan = await planSupportErasure({ externalId: 'sub-edits' })
++    await applySupportErasure({ externalId: 'sub-edits' }, plan.token)
++
++    expect(await count(principal, subject.principalId)).toBe(0)
++    expect(await editors(own)).toEqual([DELETED_USER_PRINCIPAL_ID])
++    expect(await editors(theirs)).toEqual([DELETED_USER_PRINCIPAL_ID, other.principalId].sort())
++    expect(
++      await testDb
++        .select({
++          editor: postCommentEditHistory.editorPrincipalId,
++          content: postCommentEditHistory.previousContent,
++        })
++        .from(postCommentEditHistory)
++        .where(eq(postCommentEditHistory.commentId, comment!.id))
++    ).toEqual([{ editor: DELETED_USER_PRINCIPAL_ID, content: 'me' }])
++
++    // With their posts deleted, the versions of those posts go too.
++    const second = await person({ externalId: 'sub-edits-delete' })
++    const gone = await feedbackPost(second.principalId)
++    await testDb
++      .insert(postEditHistory)
++      .values({ postId: gone, editorPrincipalId: second.principalId, ...version })
++    const selector = { externalId: 'sub-edits-delete', deletePosts: true }
++    await applySupportErasure(selector, (await planSupportErasure(selector)).token)
++    expect(await count(principal, second.principalId)).toBe(0)
++    expect(await editors(gone)).toEqual([])
++  })
++
+   it('is complete: by email, nothing of the person is left to plan afterwards', async () => {
+     const subject = await person({ externalId: 'sub-twice', email: 'twice@example.test' })
+     await thread(subject.principalId)
