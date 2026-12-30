@@ -1,0 +1,452 @@
+diff --git a/apps/web/src/lib/server/domains/conversation/__tests__/support-erasure-lock-order.db.test.ts b/apps/web/src/lib/server/domains/conversation/__tests__/support-erasure-lock-order.db.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..166b2590f3021a6826f9e4f2efcb82d767fd0e1b
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/conversation/__tests__/support-erasure-lock-order.db.test.ts
+@@ -0,0 +1,348 @@
++/**
++ * An erasure beside a write of the same person, in both orders. Whoever is
++ * first finishes: no deadlock, and nothing joins a person who is being erased.
++ * A profile save locks the principal, then the account (profile-write-lock.ts).
++ * A chat message, a ticket that reopens and a post edit lock their own row,
++ * then the author through a foreign key. A ticket reply does the opposite.
++ * This needs real transactions on their own connections, so it commits.
++ */
++import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
++import { randomUUID } from 'node:crypto'
++import postgres from 'postgres'
++import { createId, type PrincipalId, type UserId } from '@quackback/ids'
++
++const state = vi.hoisted(() => ({
++  db: null as unknown,
++  deleteObject: vi.fn(async (_key: string) => {}),
++}))
++vi.mock('@/lib/server/db', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@/lib/server/db')>()),
++  db: new Proxy(
++    {},
++    {
++      get(_, key) {
++        const pool = state.db as Record<string | symbol, unknown>
++        const value = pool[key]
++        return typeof value === 'function' ? value.bind(pool) : value
++      },
++    }
++  ),
++}))
++vi.mock('@/lib/server/storage/s3', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@/lib/server/storage/s3')>()),
++  deleteObject: state.deleteObject,
++}))
++// Keep the writes real. Do not publish, notify or contact anyone.
++vi.mock('../conversation.notify', () => ({ notifyVisitorMessage: vi.fn() }))
++vi.mock('../conversation.webhooks', () => ({
++  recordVisitorEvents: async () => ({ deferred: true }),
++}))
++vi.mock('../conversation.query', async (original) => ({
++  ...(await original<typeof import('../conversation.query')>()),
++  conversationToDTO: (row: { id: string }) => ({ id: row.id }),
++}))
++vi.mock('../conversation.spam-filter', () => ({
++  fixedSpamSignalFor: async () => null,
++  maybeAutoFileSpam: vi.fn(async () => {}),
++}))
++vi.mock('../routing/router', () => ({ routeConversation: vi.fn(async () => null) }))
++vi.mock('@/lib/server/realtime/conversation-channels', () => ({
++  publishConversationMessage: vi.fn(),
++  publishConversationUpdate: vi.fn(),
++  publishTicketEvent: vi.fn(),
++  publishAgentConversationEvent: vi.fn(),
++}))
++vi.mock('../../tickets/ticket.webhooks', () => ({
++  emitTicketReplied: vi.fn(),
++  emitTicketStatusChanged: vi.fn(),
++  emitTicketAssigned: vi.fn(),
++}))
++
++import { createDbFromSql } from '@/lib/server/__tests__/db-test-fixture'
++import { requireTestDatabaseUrl } from '@/lib/server/__tests__/test-database'
++import {
++  boards,
++  conversationMessages,
++  conversations,
++  eq,
++  postEditHistory,
++  posts,
++  principal,
++  sql,
++  ticketActivity,
++  ticketStatuses,
++  tickets,
++  user,
++  type Transaction,
++} from '@/lib/server/db'
++import { lockPrincipalForProfile } from '@/lib/server/domains/principals/profile-write-lock'
++import { DELETED_USER_PRINCIPAL_ID } from '@/lib/server/domains/principals/principal-reattribute'
++import { appendInboundTicketReply } from '../../tickets/requester.service'
++import { sendVisitorMessage } from '../conversation.service'
++import { applySupportErasure, planSupportErasure } from '../support-erasure'
++
++process.env.BASE_URL = 'https://quackback.test'
++process.env.SECRET_KEY ||= 'x'.repeat(32)
++
++const name = 'erase_order_' + randomUUID().replaceAll('-', '')
++const pool = postgres(requireTestDatabaseUrl(), { max: 6, connection: { application_name: name } })
++const db = createDbFromSql(pool)
++state.db = db
++beforeEach(() => void state.deleteObject.mockReset().mockResolvedValue(undefined))
++afterAll(() => pool.end())
++
++const outcome = (run: Promise<unknown>) =>
++  run.then(
++    () => 'done',
++    (error: { cause?: { code?: string }; code?: string; message: string }) =>
++      error.cause?.code ?? error.code ?? error.message
++  )
++const CHANGED = 'the data changed during the erasure; plan again and review it'
++
++/** Wait until this many connections of this file wait for a lock. */
++const blocked = (count: number) =>
++  vi.waitFor(
++    async () => {
++      const [row] = await pool<{ waiting: number }[]>`
++        select count(distinct pid)::int as waiting from pg_locks join pg_stat_activity using (pid)
++        where application_name = ${name} and not granted`
++      expect(row!.waiting).toBeGreaterThanOrEqual(count)
++    },
++    { timeout: 10_000, interval: 10 }
++  )
++
++/** Start `first`, then `second`, while `hold` keeps `first` in the middle of its write. */
++async function overlap(
++  hold: (tx: Transaction) => Promise<unknown>,
++  first: () => Promise<unknown>,
++  second: () => Promise<unknown>
++) {
++  const running: Promise<string>[] = []
++  await db.transaction(async (tx) => {
++    await hold(tx)
++    running.push(outcome(first()))
++    await blocked(1)
++    running.push(outcome(second()))
++    await blocked(2)
++  })
++  return Promise.all(running)
++}
++
++async function person() {
++  const userId = createId('user') as UserId
++  const principalId = createId('principal') as PrincipalId
++  const email = `${userId}@example.com`
++  // The picture gives the erasure an object to delete, once it holds all its locks.
++  await db
++    .insert(user)
++    .values({ id: userId, name: 'Person', email, imageKey: `avatars/${userId}.webp` })
++  await db.insert(principal).values({
++    id: principalId,
++    userId,
++    role: 'user',
++    type: 'user',
++    displayName: 'Person',
++    createdAt: new Date(),
++  })
++  const erase = async () => {
++    const plan = await planSupportErasure({ email })
++    return () => applySupportErasure({ email }, plan.token)
++  }
++  const actor = {
++    principalId,
++    role: 'user' as const,
++    principalType: 'user' as const,
++    segmentIds: new Set<never>(),
++  }
++  const exists = async () =>
++    (await db.select().from(principal).where(eq(principal.id, principalId))).length === 1
++  const messages = () =>
++    db
++      .select({ content: conversationMessages.content })
++      .from(conversationMessages)
++      .where(eq(conversationMessages.principalId, principalId))
++  return { userId, principalId, email, erase, actor, exists, messages }
++}
++type Person = Awaited<ReturnType<typeof person>>
++
++async function chat({ principalId }: Person) {
++  const [row] = await db
++    .insert(conversations)
++    .values({ visitorPrincipalId: principalId, channel: 'messenger' })
++    .returning({ id: conversations.id })
++  return row!.id
++}
++
++const send = (
++  { principalId, actor }: Person,
++  input: Omit<Parameters<typeof sendVisitorMessage>[0], 'content'>
++) => sendVisitorMessage({ content: principalId, ...input }, { principalId }, actor)
++
++async function ticket({ principalId }: Person) {
++  const slug = randomUUID()
++  const [status] = await db
++    .insert(ticketStatuses)
++    .values({ name: slug, slug, category: 'open' })
++    .returning({ id: ticketStatuses.id })
++  const [row] = await db
++    .insert(tickets)
++    .values({ title: 'Export', statusId: status!.id, requesterPrincipalId: principalId })
++    .returning({ id: tickets.id })
++  return row!.id
++}
++
++it('waits for a profile save of the same person instead of deadlocking', async () => {
++  const { userId, email } = await person()
++  const plan = await planSupportErasure({ email })
++
++  let erasure: Promise<string> | undefined
++  const save = await outcome(
++    db.transaction(async (tx) => {
++      await lockPrincipalForProfile(tx, userId)
++      erasure = outcome(applySupportErasure({ email }, plan.token))
++      // Long enough for the erasure to reach its first lock.
++      await new Promise((resolve) => setTimeout(resolve, 1_000))
++      await tx.update(user).set({ name: 'Person' }).where(eq(user.id, userId))
++    })
++  )
++  expect([save, await erasure]).toEqual(['done', 'done'])
++  expect(await db.select().from(user).where(eq(user.id, userId))).toEqual([])
++})
++
++describe('the other write is first', () => {
++  const messagesHeld = (tx: Transaction) =>
++    tx.execute(sql`LOCK TABLE conversation_messages IN SHARE MODE`)
++
++  it.each(['an existing chat', 'a new chat'])(
++    'lets a message to %s finish, and erases it only after a new plan',
++    async (kind) => {
++      const p = await person()
++      const conversationId = kind === 'a new chat' ? undefined : await chat(p)
++      const erase = await p.erase()
++      expect(await overlap(messagesHeld, () => send(p, { conversationId }), erase)).toEqual([
++        'done',
++        CHANGED,
++      ])
++      expect(await p.messages()).toEqual([{ content: p.principalId }])
++      expect(await outcome((await p.erase())())).toBe('done')
++      expect([await p.exists(), await p.messages()]).toEqual([false, []])
++    },
++    30_000
++  )
++
++  it('lets a ticket reply finish, and erases it only after a new plan', async () => {
++    const p = await person()
++    const id = await ticket(p)
++    const reply = () => appendInboundTicketReply(id, p.principalId, { content: p.principalId })
++    expect(await overlap(messagesHeld, reply, await p.erase())).toEqual(['done', CHANGED])
++    expect(await p.messages()).toEqual([{ content: p.principalId }])
++  }, 30_000)
++
++  it('lets a ticket of the person reopen, then erases both', async () => {
++    const p = await person()
++    const id = await ticket(p)
++    const held = (tx: Transaction) => tx.execute(sql`LOCK TABLE ticket_activity IN SHARE MODE`)
++    // The order of autoReopenOnRequesterReply: the ticket, then who reopened it.
++    const reopen = () =>
++      db.transaction(async (tx) => {
++        await tx.update(tickets).set({ reopenedCount: 1 }).where(eq(tickets.id, id))
++        await tx
++          .insert(ticketActivity)
++          .values({ ticketId: id, principalId: p.principalId, type: 'ticket.reopened' })
++      })
++    expect(await overlap(held, reopen, await p.erase())).toEqual(['done', 'done'])
++    expect(await db.select().from(tickets).where(eq(tickets.id, id))).toEqual([])
++  }, 30_000)
++
++  it('lets a post edit of the person finish, then moves the post and its earlier version', async () => {
++    const p = await person()
++    const boardId = createId('board')
++    const postId = createId('post')
++    await db.insert(boards).values({ id: boardId, slug: boardId, name: 'Bugs' })
++    await db
++      .insert(posts)
++      .values({ id: postId, boardId, title: 'Bug', content: 'one', principalId: p.principalId })
++    const held = (tx: Transaction) => tx.execute(sql`LOCK TABLE post_edit_history IN SHARE MODE`)
++    // The order of userEditPost: the post, then the earlier version with its editor.
++    const edit = () =>
++      db.transaction(async (tx) => {
++        await tx.select().from(posts).where(eq(posts.id, postId)).for('update')
++        await tx.insert(postEditHistory).values({
++          postId,
++          editorPrincipalId: p.principalId,
++          previousTitle: 'Bug',
++          previousContent: 'one',
++        })
++        await tx.update(posts).set({ content: 'two' }).where(eq(posts.id, postId))
++      })
++    expect(await overlap(held, edit, await p.erase())).toEqual(['done', 'done'])
++    const [post] = await db.select().from(posts).where(eq(posts.id, postId))
++    const [version] = await db
++      .select()
++      .from(postEditHistory)
++      .where(eq(postEditHistory.postId, postId))
++    expect([post!.content, post!.principalId, version!.editorPrincipalId]).toEqual([
++      'two',
++      DELETED_USER_PRINCIPAL_ID,
++      DELETED_USER_PRINCIPAL_ID,
++    ])
++  }, 30_000)
++
++  it('gives up without a change when a row stays busy', async () => {
++    const p = await person()
++    const conversationId = await chat(p)
++    const erase = await p.erase()
++    const result = await db.transaction(async (tx) => {
++      await tx
++        .select()
++        .from(conversations)
++        .where(eq(conversations.id, conversationId))
++        .for('no key update')
++      return outcome(erase())
++    })
++    expect(result).toMatch(/no row changed, try again/)
++    expect(state.deleteObject).not.toHaveBeenCalled()
++    expect(await p.exists()).toBe(true)
++    expect(await outcome(erase())).toBe('done')
++  }, 30_000)
++})
++
++describe('the erasure is first', () => {
++  it.each([
++    ['a message to an existing chat', 'CONVERSATION_NOT_FOUND'],
++    ['a new chat', '23503'],
++    ['a new chat with an address', 'PRINCIPAL_NOT_FOUND'],
++    ['a ticket reply', '23503'],
++  ])(
++    'refuses %s',
++    async (kind, refusal) => {
++      const p = await person()
++      const conversationId = await chat(p)
++      const ticketId = await ticket(p)
++      const write = () =>
++        kind === 'a ticket reply'
++          ? appendInboundTicketReply(ticketId, p.principalId, { content: p.principalId })
++          : send(p, {
++              conversationId: kind === 'a message to an existing chat' ? conversationId : undefined,
++              visitorEmail: kind === 'a new chat with an address' ? p.email : undefined,
++            })
++      let writing: Promise<string> | undefined
++      // It holds its locks and has read what to erase. A write that is not made
++      // to wait here is one the erasure never saw.
++      state.deleteObject.mockImplementationOnce(async () => {
++        writing = outcome(write())
++        await Promise.race([writing, blocked(1)])
++      })
++      const erasure = await outcome((await p.erase())())
++      expect([erasure, await writing]).toEqual(['done', refusal])
++      expect([await p.exists(), await p.messages()]).toEqual([false, []])
++      // Nor is it left under the placeholder.
++      const left = await db
++        .select({ id: conversationMessages.id })
++        .from(conversationMessages)
++        .where(eq(conversationMessages.content, p.principalId))
++      expect(left).toEqual([])
++    },
++    30_000
++  )
++})
+diff --git a/apps/web/src/lib/server/domains/conversation/support-erasure.ts b/apps/web/src/lib/server/domains/conversation/support-erasure.ts
+index 13229512e0c12760828fb7b7dde83507f45061e7..716d478a89db8547c0764ffde026e10bb8625055 100644
+--- a/apps/web/src/lib/server/domains/conversation/support-erasure.ts
++++ b/apps/web/src/lib/server/domains/conversation/support-erasure.ts
+@@ -51,8 +51,9 @@
+ import { createHash } from 'node:crypto'
+ import { sql } from 'drizzle-orm'
+ import { fromUuid, isTypeIdFormat, toUuid } from '@quackback/ids'
+-import { db } from '@/lib/server/db'
++import { db, type Transaction } from '@/lib/server/db'
+ import { getExecuteRows } from '@/lib/server/utils/execute-rows'
++import { hasPgErrorCode } from '@/lib/server/utils/pg-error'
+ import { logger } from '@/lib/server/logger'
+ import { deleteObject } from '@/lib/server/storage/s3'
+ import { revokeMagicLinkTokens } from '@/lib/server/auth/magic-link-revoke'
+@@ -431,6 +432,11 @@ export class SupportErasureRefused extends Error {
+   }
+ }
+ 
++/** How long an erasure that holds the person waits for a row of theirs. Below Postgres's
++ *  deadlock_timeout (1 s), so the erasure steps back before the other writer is ended. */
++const ROW_WAIT_MS = 200
++const ATTEMPTS = 5
++
+ /** Erase what `planSupportErasure` reported, only if nothing changed since. */
+ export async function applySupportErasure(
+   selector: SupportErasureSelector,
+@@ -443,20 +449,38 @@ export async function applySupportErasure(
+   }
+   const outlinePrincipals = outline.principals.map((p) => p.id)
+ 
+-  const result = await db.transaction(async (tx) => {
+-    // Lock the person and their threads: a new message, ticket or principal
+-    // needs one of these rows, so nothing can join the set until commit.
++  const erase = async (tx: Transaction) => {
++    // Lock the person first, as every profile save and removal does. FOR UPDATE,
++    // not NO KEY UPDATE: each new conversation, message or ticket of theirs takes
++    // KEY SHARE on the principal, so none can join the set until commit.
++    await tx.execute(
++      sql`SELECT id FROM principal WHERE id = ANY(${uuidArray(outlinePrincipals)}) ORDER BY id FOR UPDATE`
++    )
++    // A writer can hold a row below and wait for the principal: a chat message
++    // locks the conversation first, a ticket reply the principal first, so no
++    // fixed order suits both. Wait briefly, then roll back and let it finish.
++    await tx.execute(sql`SELECT set_config('lock_timeout', ${`${ROW_WAIT_MS}ms`}, true)`)
+     await tx.execute(
+-      sql`SELECT id FROM "user" WHERE id = ANY(${uuidArray(outline.userIds)}) FOR UPDATE`
++      sql`SELECT id FROM "user" WHERE id = ANY(${uuidArray(outline.userIds)}) ORDER BY id FOR UPDATE`
+     )
++    // Also the threads of others that hold a message of this person.
++    await tx.execute(sql`
++      SELECT id FROM conversations
++      WHERE id = ANY(${uuidArray(outline.conversationIds)})
++         OR id IN (SELECT conversation_id FROM conversation_messages
++                   WHERE principal_id = ANY(${uuidArray(outlinePrincipals)}))
++      ORDER BY id FOR UPDATE
++    `)
+     await tx.execute(
+-      sql`SELECT id FROM principal WHERE id = ANY(${uuidArray(outlinePrincipals)}) FOR UPDATE`
++      sql`SELECT id FROM tickets WHERE id = ANY(${uuidArray(outline.ticketIds)}) ORDER BY id FOR UPDATE`
+     )
++    // What they wrote elsewhere moves to the placeholder. Lock it before the
++    // first stored object is deleted, so a busy row stops the erasure here.
+     await tx.execute(
+-      sql`SELECT id FROM conversations WHERE id = ANY(${uuidArray(outline.conversationIds)}) FOR UPDATE`
++      sql`SELECT id FROM posts WHERE principal_id = ANY(${uuidArray(outlinePrincipals)}) ORDER BY id FOR UPDATE`
+     )
+     await tx.execute(
+-      sql`SELECT id FROM tickets WHERE id = ANY(${uuidArray(outline.ticketIds)}) FOR UPDATE`
++      sql`SELECT id FROM post_comments WHERE principal_id = ANY(${uuidArray(outlinePrincipals)}) ORDER BY id FOR UPDATE`
+     )
+     const r = await resolve(tx, selector)
+     if (r.refused) throw new SupportErasureRefused(r.refused)
+@@ -525,7 +549,23 @@ export async function applySupportErasure(
+     await tx.execute(sql`DELETE FROM "user" WHERE id = ANY(${uuidArray(r.userIds)})`)
+     await tx.execute(sql`DELETE FROM principal WHERE id = ANY(${uuidArray(ids)})`)
+     return planOf(r)
+-  })
++  }
++
++  let result: SupportErasurePlan | undefined
++  for (let attempt = 1; !result; attempt++) {
++    try {
++      result = await db.transaction(erase)
++    } catch (err) {
++      // lock_not_available: a row was busy. Everything is rolled back and unlocked.
++      if (!hasPgErrorCode(err, '55P03')) throw err
++      if (attempt === ATTEMPTS) {
++        throw new SupportErasureRefused(
++          "somebody is changing this person's data right now; no row changed, try again"
++        )
++      }
++      await new Promise((resume) => setTimeout(resume, ROW_WAIT_MS * attempt))
++    }
++  }
+ 
+   try {
+     const { cacheDel, CACHE_KEYS } = await import('@/lib/server/cache')
