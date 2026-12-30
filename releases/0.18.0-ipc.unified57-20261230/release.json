@@ -272,7 +272,7 @@
       "order": 28,
       "file": "patches/38-erase-lock-order.patch",
       "overlayId": "erase-lock-order",
-      "sha256": "4b0311a4cdd4e15e96d8e4f51ce5decccc89d792dab61952d5d3b449973c6043",
+      "sha256": "7d4f3a01e3db55b5fb17d4cb6cfcf552b66fefb5b5a3462f0878e3ba8cd6a8bf",
       "summary": "support-erase locks the person's principal first (the order upstream takes since #2407), and then waits at most 200 ms for any row of theirs: it rolls back and tries again instead of ending in a deadlock with a message, a ticket or a post of the same person, and nothing new can join a person who is being erased. Tests run both orders on two connections",
       "status": "public",
       "published": true

@@ -1,18 +1,19 @@
 diff --git a/apps/web/src/lib/server/domains/conversation/__tests__/support-erasure-lock-order.db.test.ts b/apps/web/src/lib/server/domains/conversation/__tests__/support-erasure-lock-order.db.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..166b2590f3021a6826f9e4f2efcb82d767fd0e1b
+index 0000000000000000000000000000000000000000..c391c316428673846840bc141b17471b2887b437
 --- /dev/null
 +++ b/apps/web/src/lib/server/domains/conversation/__tests__/support-erasure-lock-order.db.test.ts
-@@ -0,0 +1,348 @@
+@@ -0,0 +1,371 @@
 +/**
 + * An erasure beside a write of the same person, in both orders. Whoever is
 + * first finishes: no deadlock, and nothing joins a person who is being erased.
 + * A profile save locks the principal, then the account (profile-write-lock.ts).
 + * A chat message, a ticket that reopens and a post edit lock their own row,
 + * then the author through a foreign key. A ticket reply does the opposite.
-+ * This needs real transactions on their own connections, so it commits.
++ * This needs real transactions on their own connections, so it commits, and
++ * removes what it made: other tests need a workspace with nobody in it.
 + */
-+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
++import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 +import { randomUUID } from 'node:crypto'
 +import postgres from 'postgres'
 +import { createId, type PrincipalId, type UserId } from '@quackback/ids'
@@ -71,6 +72,7 @@ index 0000000000000000000000000000000000000000..166b2590f3021a6826f9e4f2efcb82d7
 +  conversationMessages,
 +  conversations,
 +  eq,
++  inArray,
 +  postEditHistory,
 +  posts,
 +  principal,
@@ -96,6 +98,23 @@ index 0000000000000000000000000000000000000000..166b2590f3021a6826f9e4f2efcb82d7
 +state.db = db
 +beforeEach(() => void state.deleteObject.mockReset().mockResolvedValue(undefined))
 +afterAll(() => pool.end())
++
++const made = {
++  users: [] as UserId[],
++  principals: [] as PrincipalId[],
++  statuses: [] as (typeof ticketStatuses.$inferSelect.id)[],
++  boards: [] as (typeof boards.$inferSelect.id)[],
++}
++afterEach(async () => {
++  await db.delete(conversations).where(inArray(conversations.visitorPrincipalId, made.principals))
++  await db.delete(tickets).where(inArray(tickets.statusId, made.statuses))
++  await db.delete(ticketStatuses).where(inArray(ticketStatuses.id, made.statuses))
++  await db.delete(posts).where(inArray(posts.boardId, made.boards))
++  await db.delete(boards).where(inArray(boards.id, made.boards))
++  await db.delete(principal).where(inArray(principal.id, made.principals))
++  await db.delete(user).where(inArray(user.id, made.users))
++  for (const ids of Object.values(made)) ids.length = 0
++})
 +
 +const outcome = (run: Promise<unknown>) =>
 +  run.then(
@@ -138,6 +157,8 @@ index 0000000000000000000000000000000000000000..166b2590f3021a6826f9e4f2efcb82d7
 +  const userId = createId('user') as UserId
 +  const principalId = createId('principal') as PrincipalId
 +  const email = `${userId}@example.com`
++  made.users.push(userId)
++  made.principals.push(principalId)
 +  // The picture gives the erasure an object to delete, once it holds all its locks.
 +  await db
 +    .insert(user)
@@ -190,6 +211,7 @@ index 0000000000000000000000000000000000000000..166b2590f3021a6826f9e4f2efcb82d7
 +    .insert(ticketStatuses)
 +    .values({ name: slug, slug, category: 'open' })
 +    .returning({ id: ticketStatuses.id })
++  made.statuses.push(status!.id)
 +  const [row] = await db
 +    .insert(tickets)
 +    .values({ title: 'Export', statusId: status!.id, requesterPrincipalId: principalId })
@@ -264,6 +286,7 @@ index 0000000000000000000000000000000000000000..166b2590f3021a6826f9e4f2efcb82d7
 +    const p = await person()
 +    const boardId = createId('board')
 +    const postId = createId('post')
++    made.boards.push(boardId)
 +    await db.insert(boards).values({ id: boardId, slug: boardId, name: 'Bugs' })
 +    await db
 +      .insert(posts)
