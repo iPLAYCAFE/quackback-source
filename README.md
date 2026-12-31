@@ -14,9 +14,9 @@ The upstream source together with these patches is the source of the program you
 
 | Release | Served at | Upstream | Patches |
 | --- | --- | --- | --- |
-| [`0.18.0-ipc.unified57-20261230`](releases/0.18.0-ipc.unified57-20261230/) | next image: `unified56` on a newer upstream commit, a corrected patch 38 and new tests | `main` (`v0.18.0+`, `#2460`) at `c9a95ecc380d53560c1e55a493c5a8e5cf87dc79` | 29 in order + `post-apply.py`: all 29 published (`complete: true`) |
-| [`0.18.0-ipc.unified56-20261228`](releases/0.18.0-ipc.unified56-20261228/) | all six portals since 2026-12-28 (17:37Z): `unified55` on a newer upstream commit, plus patches 37 and 38 | `main` (`v0.18.0+`, `#2437`) at `8dae7594caa513cc9ddcde88d79bd67b34d938d1` | 28 in order + `post-apply.py`: all 28 published (`complete: true`) |
-| [`0.18.0-ipc.unified55-20261225`](releases/0.18.0-ipc.unified55-20261225/) | all six portals since 2026-12-25 (20:34Z): `unified54` on a newer upstream commit, plus patch 36 | `main` (`v0.18.0+`, `#2410`) at `5524b328a1628045cfa7d7a02654e2168c93aafd` | 26 in order + `post-apply.py`: all 26 published (`complete: true`) |
+| [`0.18.0-ipc.unified57-20261230`](releases/0.18.0-ipc.unified57-20261230/) | all portals since 2026-12-30 (03:01Z; five of them since 2026-12-31): `unified56` on a newer upstream commit, a corrected patch 38 and new tests | `main` (`v0.18.0+`, `#2460`) at `c9a95ecc380d53560c1e55a493c5a8e5cf87dc79` | 29 in order + `post-apply.py`: all 29 published (`complete: true`) |
+| [`0.18.0-ipc.unified56-20261228`](releases/0.18.0-ipc.unified56-20261228/) | all six portals, 2026-12-28 (17:37Z) to 2026-12-30: `unified55` on a newer upstream commit, plus patches 37 and 38 | `main` (`v0.18.0+`, `#2437`) at `8dae7594caa513cc9ddcde88d79bd67b34d938d1` | 28 in order + `post-apply.py`: all 28 published (`complete: true`) |
+| [`0.18.0-ipc.unified55-20261225`](releases/0.18.0-ipc.unified55-20261225/) | all six portals, 2026-12-25 (20:34Z) to 2026-12-28: `unified54` on a newer upstream commit, plus patch 36 | `main` (`v0.18.0+`, `#2410`) at `5524b328a1628045cfa7d7a02654e2168c93aafd` | 26 in order + `post-apply.py`: all 26 published (`complete: true`) |
 | [`0.18.0-ipc.unified54-20261225`](releases/0.18.0-ipc.unified54-20261225/) | all six portals on 2026-12-25 (15:28Z to 20:34Z): `unified53` plus patches 33 to 35 | `main` (`v0.18.0+`, `#2396`) at `1a273bdde7143de3addf45bc6394002575efa7f9` | 25 in order + `post-apply.py`: all 25 published (`complete: true`) |
 | [`0.18.0-ipc.unified53-20261225`](releases/0.18.0-ipc.unified53-20261225/) | all six portals on 2026-12-25: the patches of `unified52` on a newer upstream commit | `main` (`v0.18.0+`, `#2396`) at `1a273bdde7143de3addf45bc6394002575efa7f9` | 22 in order + `post-apply.py`: all 22 published (`complete`) |
 | [`0.18.0-ipc.unified52-20261223`](releases/0.18.0-ipc.unified52-20261223/) | all six portals, 2026-12-23 to 2026-12-25: `unified50` plus patch 32 (host-made sessions cannot change sign-in methods) | `main` (`v0.18.0+`, `#2021`) at `8ffbea1ea9c7d9ec5b298dac6cf1a5570229c84f` | 22 in order + `post-apply.py`: all 22 published (`complete`) |
@@ -75,9 +75,9 @@ Each `releases/<release>/` directory holds:
 You need `git`, a POSIX shell with `sha256sum`, Python 3 (for releases with a `post-apply.py`), and Docker.
 
 ```sh
-sh apply.sh 0.18.0-ipc.unified55-20261225 ./quackback-unified55
-cd ./quackback-unified55
-docker build --file apps/web/Dockerfile --tag quackback:0.18.0-ipc.unified55-20261225 .
+sh apply.sh 0.18.0-ipc.unified57-20261230 ./quackback-unified57
+cd ./quackback-unified57
+docker build --file apps/web/Dockerfile --tag quackback:0.18.0-ipc.unified57-20261230 .
 ```
 
 `apply.sh` checks the release's `SHA256SUMS`, clones upstream Quackback, checks out the exact
