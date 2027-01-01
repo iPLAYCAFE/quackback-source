@@ -1,0 +1,75 @@
+diff --git a/apps/web/src/components/public/__tests__/portal-header-renders.test.tsx b/apps/web/src/components/public/__tests__/portal-header-renders.test.tsx
+index 451e8e2df..1b38ef710 100644
+--- a/apps/web/src/components/public/__tests__/portal-header-renders.test.tsx
++++ b/apps/web/src/components/public/__tests__/portal-header-renders.test.tsx
+@@ -166,12 +166,16 @@ describe('PortalHeader renders', () => {
+     expect(counts.themeMenu).toBe(themeMenu)
+   })
+ 
+-  it('sets the logo, the tabs and the account controls in one row', async () => {
++  it('sets the logo, the tabs and the account controls in one row and wraps nav cleanly below xl viewports', async () => {
+     const { container } = await mount()
+     const row = container.querySelector('[data-header-row]')
+     expect(row).not.toBeNull()
++    expect(row!.className).toMatch(/\bxl:flex-nowrap\b/)
++    expect(row!.className).not.toMatch(/\bmd:flex-nowrap\b/)
+     expect(row!.querySelector('[data-qb-edit="logo"]')).not.toBeNull()
+-    expect(row!.querySelector('nav.portal-nav')).not.toBeNull()
++    const nav = row!.querySelector('nav.portal-nav')
++    expect(nav).not.toBeNull()
++    expect(nav!.className).toMatch(/\bmd:flex-wrap\b/)
+     expect(row!.contains(screen.getByRole('button', { name: 'Toggle theme' }))).toBe(true)
+   })
+ 
+diff --git a/apps/web/src/components/public/portal-header.tsx b/apps/web/src/components/public/portal-header.tsx
+index b3f681eab..a14c49e4e 100644
+--- a/apps/web/src/components/public/portal-header.tsx
++++ b/apps/web/src/components/public/portal-header.tsx
+@@ -343,7 +343,7 @@ export function PortalHeader({
+       className="portal-header sticky top-0 z-40 w-full py-2 border-b border-[var(--header-border)] bg-[var(--header-background)] shadow-sm"
+     >
+       <div className="max-w-6xl mx-auto w-full px-4 sm:px-6">
+-        <div data-header-row="" className="flex flex-wrap items-center gap-x-4 md:flex-nowrap">
++        <div data-header-row="" className="flex flex-wrap items-center gap-x-4 xl:flex-nowrap">
+           <Link
+             to="/"
+             data-qb-edit="logo"
+@@ -377,7 +377,7 @@ export function PortalHeader({
+               </span>
+             )}
+           </Link>
+-          <div className="order-last -mx-1 mt-1 basis-full overflow-x-auto px-1 scrollbar-none md:order-none md:mt-0 md:min-w-0 md:flex-1 md:basis-auto">
++          <div className="order-last -mx-1 mt-1 basis-full overflow-x-auto px-1 scrollbar-none md:overflow-visible xl:order-none xl:mt-0 xl:min-w-0 xl:flex-1 xl:basis-auto">
+             <Navigation
+               navItems={navItems}
+               helpHeaderLinks={
+@@ -386,7 +386,7 @@ export function PortalHeader({
+               supportUnreadTotal={supportUnreadTotal}
+             />
+           </div>
+-          <div className="ms-auto shrink-0 md:ms-0">{authButtons}</div>
++          <div className="ms-auto shrink-0 xl:ms-0">{authButtons}</div>
+         </div>
+       </div>
+     </header>
+@@ -395,7 +395,7 @@ export function PortalHeader({
+ 
+ const navItemClass = (isActive: boolean) =>
+   cn(
+-    'portal-nav__item px-3 py-2 text-sm font-medium transition-colors [border-radius:calc(var(--radius)*0.8)]',
++    'portal-nav__item px-2.5 py-2 text-sm font-medium transition-colors [border-radius:calc(var(--radius)*0.8)]',
+     isActive
+       ? 'portal-nav__item--active bg-[var(--nav-active-background)] text-[var(--nav-active-foreground)]'
+       : 'text-[var(--nav-inactive-color)] hover:text-[var(--nav-active-foreground)] hover:bg-[var(--nav-active-background)]/50'
+@@ -417,7 +417,10 @@ function Navigation({
+   const helpLinks = onHelpPages ? (helpHeaderLinks ?? []).slice(0, 3) : []
+ 
+   return (
+-    <nav data-qb-edit="nav" className="portal-nav flex items-center gap-1 whitespace-nowrap">
++    <nav
++      data-qb-edit="nav"
++      className="portal-nav flex items-center gap-1 whitespace-nowrap md:flex-wrap"
++    >
+       {navItems.map((item) => {
+         if (item.kind === 'link') {
+           return (
