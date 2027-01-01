@@ -1,0 +1,582 @@
+diff --git a/apps/web/src/lib/server/domains/assistant/__tests__/assistant.resume.test.ts b/apps/web/src/lib/server/domains/assistant/__tests__/assistant.resume.test.ts
+new file mode 100644
+index 000000000..ea9f8f7ed
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/assistant/__tests__/assistant.resume.test.ts
+@@ -0,0 +1,98 @@
++import { afterEach, describe, expect, it, vi } from 'vitest'
++import type { PrincipalId } from '@quackback/ids'
++import {
++  handoffAllowsResume,
++  quietTeamReplyAt,
++  releaseTeamTurns,
++  resumeAfterTeamMinutes,
++} from '../assistant.resume'
++
++const AI = 'principal_assistant' as PrincipalId
++const at = (hhmm: string) => `2027-01-01T${hhmm}:00.000Z`
++const row = (who: 'customer' | 'ai' | 'team', hhmm: string) =>
++  ({
++    senderType: who === 'customer' ? 'visitor' : 'agent',
++    createdAt: at(hhmm),
++    author: { principalId: who === 'ai' ? AI : `principal_${who}` },
++  }) as never
++
++afterEach(() => vi.unstubAllEnvs())
++
++describe('resumeAfterTeamMinutes', () => {
++  it.each([
++    ['', null],
++    ['0', null],
++    ['-5', null],
++    ['30m', null],
++    ['1.5', null],
++    ['30', 30],
++    [' 45 ', 45],
++  ])('reads %j as %j', (value, expected) => {
++    vi.stubEnv('ASSISTANT_RESUME_AFTER_TEAM_MINUTES', value)
++    expect(resumeAfterTeamMinutes()).toBe(expected)
++  })
++})
++
++describe('quietTeamReplyAt', () => {
++  it('finds the team reply once the customer returns after the quiet time', () => {
++    const rows = [row('customer', '08:00'), row('ai', '08:01'), row('team', '08:10')]
++    expect(quietTeamReplyAt([...rows, row('customer', '08:39')], AI, 30)).toBeNull()
++    expect(quietTeamReplyAt([...rows, row('customer', '08:40')], AI, 30)).toEqual(
++      new Date(at('08:10'))
++    )
++  })
++
++  it('counts from the newest customer message, so a reminder is answered', () => {
++    const rows = [row('team', '08:10'), row('customer', '08:20'), row('customer', '08:50')]
++    expect(quietTeamReplyAt(rows, AI, 30)).not.toBeNull()
++  })
++
++  it('does not apply when Quackback AI spoke last, or nobody did', () => {
++    expect(
++      quietTeamReplyAt([row('team', '08:00'), row('ai', '08:30'), row('customer', '10:00')], AI, 30)
++    ).toBeNull()
++    expect(quietTeamReplyAt([row('customer', '10:00')], AI, 30)).toBeNull()
++  })
++})
++
++describe('handoffAllowsResume', () => {
++  const handed = (handoffReason: string, hhmm = '08:00') =>
++    ({ status: 'handed_off', handoffReason, endedAt: new Date(at(hhmm)) }) as never
++  const replied = new Date(at('08:10'))
++
++  it('allows a conversation that was never handed off', () => {
++    expect(handoffAllowsResume(null, replied)).toBe(true)
++    expect(
++      handoffAllowsResume({ status: 'active', handoffReason: null, endedAt: null }, replied)
++    ).toBe(true)
++  })
++
++  it.each(['system_error', 'low_confidence', 'capability_limit'])('takes back %s', (reason) => {
++    expect(handoffAllowsResume(handed(reason), replied)).toBe(true)
++  })
++
++  it.each(['explicit_request', 'frustration', 'repetition', 'safety', 'awaiting_confirmation'])(
++    'leaves %s with the team',
++    (reason) => {
++      expect(handoffAllowsResume(handed(reason), replied)).toBe(false)
++    }
++  )
++
++  it('waits for the team to answer the hand-off first', () => {
++    expect(handoffAllowsResume(handed('system_error', '08:20'), replied)).toBe(false)
++  })
++})
++
++it('releaseTeamTurns marks only the turns of the team', () => {
++  expect(
++    releaseTeamTurns([
++      { sender: 'customer', content: 'a' },
++      { sender: 'human_agent', content: 'b' },
++      { sender: 'assistant', content: 'c' },
++    ])
++  ).toEqual([
++    { sender: 'customer', content: 'a' },
++    { sender: 'human_agent', content: 'b', released: true },
++    { sender: 'assistant', content: 'c' },
++  ])
++})
+diff --git a/apps/web/src/lib/server/domains/assistant/__tests__/assistant.runtime.test.ts b/apps/web/src/lib/server/domains/assistant/__tests__/assistant.runtime.test.ts
+index 2651b65ab..f2a2ca2b0 100644
+--- a/apps/web/src/lib/server/domains/assistant/__tests__/assistant.runtime.test.ts
++++ b/apps/web/src/lib/server/domains/assistant/__tests__/assistant.runtime.test.ts
+@@ -464,6 +464,16 @@ describe('respondEligible (silence rule)', () => {
+     ).toBe(true)
+   })
+ 
++  it('a released teammate turn no longer mutes, a newer one still does', () => {
++    const released = [
++      { sender: 'customer' as const, content: 'hi' },
++      { sender: 'human_agent' as const, content: 'I got this', released: true },
++      { sender: 'customer' as const, content: 'something else' },
++    ]
++    expect(respondEligible(released)).toBe(true)
++    expect(respondEligible([...released, { sender: 'human_agent', content: 'back' }])).toBe(false)
++  })
++
+   it('mutes when a human is already handling and Quinn never spoke', () => {
+     expect(
+       respondEligible([
+diff --git a/apps/web/src/lib/server/domains/assistant/assistant.orchestrator.ts b/apps/web/src/lib/server/domains/assistant/assistant.orchestrator.ts
+index 577c51652..06b687ce9 100644
+--- a/apps/web/src/lib/server/domains/assistant/assistant.orchestrator.ts
++++ b/apps/web/src/lib/server/domains/assistant/assistant.orchestrator.ts
+@@ -1,3 +1,4 @@
++/* oxlint-disable max-lines -- one AI turn from its gates to its failure floor; the resume rule added the last lines */
+ import { safeAIError } from '@/lib/server/domains/ai/client-options'
+ /**
+  * Quackback AI turn orchestration — the assistant side of the conversation<->assistant
+@@ -42,6 +43,7 @@ import {
+   clearActivitySnapshot,
+ } from '@/lib/server/domains/assistant/assistant-activity-snapshot'
+ import { assistantLiveness } from '@/lib/server/domains/assistant/assistant-liveness'
++import { releaseQuietTeam } from '@/lib/server/domains/assistant/assistant.resume-gate'
+ import { getLiveWorkflowReferencedAttributeKeys } from '@/lib/server/domains/workflows/workflow.service'
+ import { classifyConversationAttributes } from '@/lib/server/domains/conversation-attributes/ai-classification.service'
+ import {
+@@ -158,11 +160,16 @@ export async function previewAssistantTurnForConversation(
+     ensureAssistantPrincipalId(),
+     loadConversationThread(conversationId),
+   ])
+-  const messages = mapRowsToThreadMessages(threadRows, assistantPrincipalId)
+-  if (messages.length === 0) return 'declined'
++  const thread = mapRowsToThreadMessages(threadRows, assistantPrincipalId)
++  if (thread.length === 0) return 'declined'
++  const widget = (opts?.surface ?? 'widget') === 'widget'
++  const { resumed, messages } = await releaseQuietTeam(thread, widget && threadRows, {
++    conversationId,
++    assistantPrincipalId,
++  })
+   if (!respondEligible(messages)) return 'declined'
+ 
+-  if ((opts?.surface ?? 'widget') === 'widget') {
++  if (widget && !resumed) {
+     const latest = await getLatestInvolvement(conversationId)
+     if (latest?.status === 'handed_off') return 'declined'
+   }
+@@ -209,11 +216,15 @@ export async function runAssistantTurnForConversation(
+   if (opts?.expectedMessageId && opts.expectedMessageId !== latestCustomerMessageId) return
+ 
+   const fileExcerpts = await loadThreadFileExcerpts(threadRows)
+-  const messages = mapRowsToThreadMessages(threadRows, assistantPrincipalId, fileExcerpts)
+-  if (messages.length === 0) return
++  const thread = mapRowsToThreadMessages(threadRows, assistantPrincipalId, fileExcerpts)
++  if (thread.length === 0) return
+ 
+   // Silence rule: a human is handling it. Bail before touching the involvement
+-  // record (no revive, no active lookup) or spending on the model.
++  // record (no revive, no active lookup) or spending on the model. A customer
++  // who returns after the team has let go is answered again.
++  const widget = (opts?.surface ?? 'widget') === 'widget'
++  const ids = { conversationId, assistantPrincipalId }
++  const { resumed, messages } = await releaseQuietTeam(thread, widget && threadRows, ids)
+   if (!respondEligible(messages)) return
+ 
+   // Phase 2 live re-check: fire-and-forget, independent of how this turn
+@@ -238,7 +249,7 @@ export async function runAssistantTurnForConversation(
+   // owns it — including the window before a teammate's first reply, which the
+   // message-based silence rule above cannot see. Quackback AI never re-enters on its
+   // own; a workflow step is the explicit re-engagement path and bypasses this.
+-  if ((opts?.surface ?? 'widget') === 'widget' && latest?.status === 'handed_off') return
++  if (widget && !resumed && latest?.status === 'handed_off') return
+ 
+   // Ephemeral turn signals for the widget's live trace + streamed answer. These
+   // go to the conversation channel ONLY (never the inbox) and are never
+@@ -374,6 +385,13 @@ export async function runAssistantTurnForConversation(
+     // and must be persisted; it simply must not advance resolution state.
+     if (result.status === 'suppressed') return
+ 
++    // A teammate may have come back while the model was working: theirs is the
++    // answer then, and this one is dropped.
++    if (resumed) {
++      const rowsNow = await loadConversationThread(conversationId)
++      if (!(await releaseQuietTeam([], rowsNow, ids)).resumed) return
++    }
++
+     // Defense in depth: public delivery is forbidden if any internal context
+     // reached the model, even when the model omitted that source from its final
+     // citations. Retrieval should prevent this upstream; persistence also
+@@ -390,7 +408,7 @@ export async function runAssistantTurnForConversation(
+     const proposalHandoff =
+       result.escalation?.mode !== 'handoff' &&
+       result.proposedActions.length > 0 &&
+-      latest?.status !== 'handed_off'
++      (resumed || latest?.status !== 'handed_off')
+     const handsOff = result.escalation?.mode === 'handoff' || proposalHandoff
+ 
+     // A substantive answer or escalation engages Quackback AI and needs an
+@@ -498,7 +516,7 @@ export async function runAssistantTurnForConversation(
+     }
+     await endActivityTrace()
+     try {
+-      await runAssistantFailureFloor(conversationId, assistantPrincipalId)
++      await runAssistantFailureFloor(conversationId, assistantPrincipalId, resumed)
+     } catch (floorErr) {
+       // A broken floor must stay observable: log it and surface the ORIGINAL
+       // failure to the caller's catch instead of masking it with the floor's.
+@@ -531,19 +549,25 @@ class InternalSourcedReplyError extends Error {
+  */
+ async function runAssistantFailureFloor(
+   conversationId: ConversationId,
+-  assistantPrincipalId: PrincipalId
++  assistantPrincipalId: PrincipalId,
++  wasResumed: boolean
+ ): Promise<void> {
+   // Re-check ownership at floor time with FRESH reads (never state from the
+   // failed turn): a human may have replied and another turn may have handed
+   // off while this one was failing. Either way the conversation is in human
+   // hands and the floor must stay out.
+   const rowsNow = await loadConversationThread(conversationId)
+-  const messagesNow = mapRowsToThreadMessages(rowsNow, assistantPrincipalId)
++  const threadNow = mapRowsToThreadMessages(rowsNow, assistantPrincipalId)
++  const { resumed, messages: messagesNow } = await releaseQuietTeam(
++    threadNow,
++    wasResumed && rowsNow,
++    { conversationId, assistantPrincipalId }
++  )
+   if (!respondEligible(messagesNow)) return
+   // One latest-row read answers both involvement questions — same invariant
+   // as the pre-turn gate.
+   const latest = await getLatestInvolvement(conversationId)
+-  if (latest?.status === 'handed_off') return
++  if (!resumed && latest?.status === 'handed_off') return
+   const involvement =
+     latest?.status === 'active'
+       ? latest
+diff --git a/apps/web/src/lib/server/domains/assistant/assistant.resume-gate.ts b/apps/web/src/lib/server/domains/assistant/assistant.resume-gate.ts
+new file mode 100644
+index 000000000..5816b7789
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/assistant/assistant.resume-gate.ts
+@@ -0,0 +1,58 @@
++/**
++ * The stored side of assistant.resume.ts: has the team let go of this
++ * conversation, so Quackback AI may answer there again?
++ */
++import { db, eq, conversations } from '@/lib/server/db'
++import type { ConversationId, PrincipalId } from '@quackback/ids'
++import type { ConversationMessageDTO } from '@/lib/shared/conversation/types'
++import { getLatestInvolvement } from '@/lib/server/domains/assistant'
++import type { AssistantThreadMessage } from './assistant.runtime'
++import {
++  handoffAllowsResume,
++  quietTeamReplyAt,
++  releaseTeamTurns,
++  resumeAfterTeamMinutes,
++} from './assistant.resume'
++
++interface ThreadIds {
++  conversationId: ConversationId
++  assistantPrincipalId: PrincipalId
++}
++
++/**
++ * The thread as the silence rule should read it. `resumed` is true, and the
++ * team's turns are released, when the team has let go. Pass `rows` as false
++ * where the rule does not apply. Costs no query while it is off or Quackback AI
++ * spoke last.
++ */
++export async function releaseQuietTeam(
++  thread: AssistantThreadMessage[],
++  rows: ConversationMessageDTO[] | false,
++  ids: ThreadIds
++): Promise<{ resumed: boolean; messages: AssistantThreadMessage[] }> {
++  const resumed = rows !== false && (await teamHasLetGo(rows, ids))
++  return { resumed, messages: resumed ? releaseTeamTurns(thread) : thread }
++}
++
++async function teamHasLetGo(
++  rows: ConversationMessageDTO[],
++  { conversationId, assistantPrincipalId }: ThreadIds
++): Promise<boolean> {
++  const minutes = resumeAfterTeamMinutes()
++  if (minutes === null) return false
++  const repliedAt = quietTeamReplyAt(rows, assistantPrincipalId, minutes)
++  if (!repliedAt) return false
++  const [[owner], latest] = await Promise.all([
++    db
++      .select({
++        agent: conversations.assignedAgentPrincipalId,
++        team: conversations.assignedTeamId,
++      })
++      .from(conversations)
++      .where(eq(conversations.id, conversationId))
++      .limit(1),
++    getLatestInvolvement(conversationId),
++  ])
++  if (!owner || owner.agent || owner.team) return false
++  return handoffAllowsResume(latest, repliedAt)
++}
+diff --git a/apps/web/src/lib/server/domains/assistant/assistant.resume.ts b/apps/web/src/lib/server/domains/assistant/assistant.resume.ts
+new file mode 100644
+index 000000000..2e6b057c3
+--- /dev/null
++++ b/apps/web/src/lib/server/domains/assistant/assistant.resume.ts
+@@ -0,0 +1,72 @@
++/**
++ * When Quackback AI may answer again in a conversation the team has replied in.
++ *
++ * Upstream mutes it for good after a teammate's reply. With
++ * `ASSISTANT_RESUME_AFTER_TEAM_MINUTES` set, a customer who writes again after
++ * that many minutes of silence from the team gets an answer, unless the
++ * conversation still belongs to someone: an assigned teammate or team, or a
++ * hand-off the team has not answered yet or that must stay with a person.
++ * Unset (the default) keeps the upstream rule. Customer-ticket pairs never
++ * reach this rule; the dispatch sites gate them out.
++ */
++import type { AssistantHandoffReason } from '@/lib/server/db'
++import type { PrincipalId } from '@quackback/ids'
++import type { ConversationMessageDTO } from '@/lib/shared/conversation/types'
++import type { AssistantThreadMessage } from './assistant.runtime'
++
++/**
++ * Hand-offs Quackback AI made because it could not answer. A later question may
++ * be one it can. A customer who asked for a person, was upset, or waits for a
++ * teammate's confirmation stays with the team.
++ */
++const RESUMABLE_HANDOFFS: ReadonlySet<AssistantHandoffReason> = new Set([
++  'system_error',
++  'low_confidence',
++  'capability_limit',
++])
++
++/** The configured quiet time in minutes, or null when the rule is off. */
++export function resumeAfterTeamMinutes(): number | null {
++  const raw = process.env.ASSISTANT_RESUME_AFTER_TEAM_MINUTES?.trim() ?? ''
++  if (!/^\d+$/.test(raw)) return null
++  const minutes = Number(raw)
++  return minutes > 0 ? minutes : null
++}
++
++/**
++ * Whether a teammate spoke last and then stayed silent for `minutes` before the
++ * newest customer message. Returns that teammate reply's time, else null.
++ * Measured between messages, so a retried turn decides the same way.
++ */
++export function quietTeamReplyAt(
++  rows: readonly Pick<ConversationMessageDTO, 'senderType' | 'createdAt' | 'author'>[],
++  assistantPrincipalId: PrincipalId,
++  minutes: number
++): Date | null {
++  const lastReply = rows.findLast((m) => m.senderType === 'agent')
++  const lastCustomer = rows.findLast((m) => m.senderType === 'visitor')
++  if (!lastReply || !lastCustomer) return null
++  if (lastReply.author?.principalId === assistantPrincipalId) return null
++  const repliedAt = new Date(lastReply.createdAt)
++  const quietMs = new Date(lastCustomer.createdAt).getTime() - repliedAt.getTime()
++  return quietMs >= minutes * 60_000 ? repliedAt : null
++}
++
++/** Whether the latest hand-off, if any, is answered by the team and may be taken back. */
++export function handoffAllowsResume(
++  latest: {
++    status: string
++    handoffReason: AssistantHandoffReason | null
++    endedAt: Date | null
++  } | null,
++  teamRepliedAt: Date
++): boolean {
++  if (latest?.status !== 'handed_off') return true
++  if (!latest.handoffReason || !RESUMABLE_HANDOFFS.has(latest.handoffReason)) return false
++  return !!latest.endedAt && teamRepliedAt > latest.endedAt
++}
++
++/** The thread with the team's turns marked as no longer muting Quackback AI. */
++export function releaseTeamTurns(messages: AssistantThreadMessage[]): AssistantThreadMessage[] {
++  return messages.map((m) => (m.sender === 'human_agent' ? { ...m, released: true } : m))
++}
+diff --git a/apps/web/src/lib/server/domains/assistant/assistant.runtime.ts b/apps/web/src/lib/server/domains/assistant/assistant.runtime.ts
+index 651e07f9e..edd54b72b 100644
+--- a/apps/web/src/lib/server/domains/assistant/assistant.runtime.ts
++++ b/apps/web/src/lib/server/domains/assistant/assistant.runtime.ts
+@@ -124,6 +124,8 @@ export interface AssistantThreadMessage {
+    * can stream them to a vision-capable model. Absent on every other turn.
+    */
+   attachments?: ConversationAttachment[]
++  /** A teammate's turn that no longer mutes Quackback AI (assistant.resume.ts). */
++  released?: boolean
+ }
+ 
+ /** A handoff Quackback AI requested by calling handoff_to_human. */
+@@ -519,7 +521,8 @@ export function salvageAssistantOutput(raw: string): AssistantOutput | null {
+ /**
+  * Silence rule: any human teammate reply after Quackback AI's last message mutes it
+  * until an explicit re-engagement (assign-back or a later workflow step), which
+- * the caller signals by not passing the muting human turn. When Quackback AI has never
++ * the caller signals by not passing the muting human turn, or by marking it
++ * `released` so the model still reads it. When Quackback AI has never
+  * spoken, any human teammate turn means a human is already handling it.
+  */
+ export function respondEligible(messages: AssistantThreadMessage[]): boolean {
+@@ -527,7 +530,7 @@ export function respondEligible(messages: AssistantThreadMessage[]): boolean {
+   for (let i = 0; i < messages.length; i++) {
+     if (messages[i].sender === 'assistant') lastAssistant = i
+   }
+-  return !messages.some((m, i) => m.sender === 'human_agent' && i > lastAssistant)
++  return !messages.some((m, i) => m.sender === 'human_agent' && !m.released && i > lastAssistant)
+ }
+ 
+ /**
+diff --git a/apps/web/src/lib/server/domains/conversation/__tests__/conversation-assistant-turn.test.ts b/apps/web/src/lib/server/domains/conversation/__tests__/conversation-assistant-turn.test.ts
+index 01117f6b3..566e9d3aa 100644
+--- a/apps/web/src/lib/server/domains/conversation/__tests__/conversation-assistant-turn.test.ts
++++ b/apps/web/src/lib/server/domains/conversation/__tests__/conversation-assistant-turn.test.ts
+@@ -166,6 +166,8 @@ const insertedMessages: Record<string, unknown>[] = []
+ const updateSets: Record<string, unknown>[] = []
+ // The status the reply's own conversation read sees (the turn may have closed it).
+ const storedConversation = { status: 'open' }
++// The stored owner, as the resume rule reads it.
++const storedOwner: { agent: string | null; team: string | null } = { agent: null, team: null }
+ 
+ function conversationRow(override: Record<string, unknown> = {}) {
+   return {
+@@ -198,7 +200,9 @@ vi.mock('@/lib/server/db', () => {
+     c.where = vi.fn(() => c)
+     c.orderBy = vi.fn(() => c)
+     c.limit = vi.fn(async () =>
+-      label === 'conversations' ? [conversationRow({ status: storedConversation.status })] : []
++      label === 'conversations'
++        ? [conversationRow({ status: storedConversation.status, ...storedOwner })]
++        : []
+     )
+     c.returning = vi.fn(async () => {
+       if (label === 'conversation_messages') {
+@@ -319,6 +323,9 @@ beforeEach(() => {
+   insertedMessages.length = 0
+   updateSets.length = 0
+   storedConversation.status = 'open'
++  storedOwner.agent = null
++  storedOwner.team = null
++  vi.unstubAllEnvs()
+   assistantMock.isAssistantConfigured.mockReturnValue(true)
+   assistantMock.ensureAssistantPrincipal.mockResolvedValue({ id: 'principal_assistant' })
+   assistantMock.voidAssumedResolutionForConversation.mockResolvedValue(null)
+@@ -460,6 +467,122 @@ describe('runAssistantTurnForConversation gate', () => {
+   })
+ })
+ 
++describe('runAssistantTurnForConversation after a teammate reply', () => {
++  const message = (who: 'customer' | 'team', at: string) => ({
++    id: `conversation_message_${at}`,
++    senderType: who === 'customer' ? 'visitor' : 'agent',
++    content: who,
++    author: { principalId: `principal_${who}` },
++    createdAt: `2027-01-01T${at}:00.000Z`,
++  })
++  const quiet = [
++    message('customer', '07:00'),
++    message('team', '07:31'),
++    message('customer', '09:29'),
++  ]
++  const handedOff = (handoffReason: string, endedAt = '2027-01-01T07:10:00.000Z') =>
++    ({
++      id: 'assistant_involvement_1',
++      status: 'handed_off',
++      handoffReason,
++      endedAt: new Date(endedAt),
++    }) as never
++
++  beforeEach(() => {
++    vi.stubEnv('ASSISTANT_RESUME_AFTER_TEAM_MINUTES', '30')
++    assistantMock.loadConversationThread.mockResolvedValue(quiet as never)
++    assistantMock.mapRowsToThreadMessages.mockImplementation(((rows: typeof quiet) =>
++      rows.map((m) => ({
++        sender: m.senderType === 'visitor' ? 'customer' : 'human_agent',
++        content: m.content,
++      }))) as never)
++    // The real rule, for threads without an assistant turn.
++    assistantMock.respondEligible.mockImplementation(
++      ((messages: { sender: string; released?: boolean }[]) =>
++        !messages.some((m) => m.sender === 'human_agent' && !m.released)) as never
++    )
++    assistantMock.runAssistantTurn.mockResolvedValue(answered({}))
++  })
++
++  async function expectTurn(runs: boolean) {
++    expect(await previewAssistantTurnForConversation(CONV)).toBe(runs ? 'eligible' : 'declined')
++    await runAssistantTurnForConversation(CONV)
++    expect(assistantMock.runAssistantTurn).toHaveBeenCalledTimes(runs ? 1 : 0)
++    expect(insertedMessages).toHaveLength(runs ? 1 : 0)
++  }
++
++  it('answers a customer who returns after the quiet time, with the team turn in view', async () => {
++    await expectTurn(true)
++    expect(assistantMock.runAssistantTurn.mock.calls[0]![0].messages).toContainEqual({
++      sender: 'human_agent',
++      content: 'team',
++      released: true,
++    })
++  })
++
++  it('stays silent when the rule is off', async () => {
++    vi.stubEnv('ASSISTANT_RESUME_AFTER_TEAM_MINUTES', '')
++    await expectTurn(false)
++  })
++
++  it('stays silent within the quiet time', async () => {
++    assistantMock.loadConversationThread.mockResolvedValue([
++      message('team', '09:10'),
++      message('customer', '09:29'),
++    ] as never)
++    await expectTurn(false)
++  })
++
++  it.each(['agent', 'team'] as const)('stays silent while assigned to a %s', async (owner) => {
++    storedOwner[owner] = 'owner_1'
++    await expectTurn(false)
++  })
++
++  it('takes back a hand-off the team has answered', async () => {
++    assistantMock.getLatestInvolvement.mockResolvedValue(handedOff('system_error'))
++    await expectTurn(true)
++    expect(assistantMock.openInvolvement).toHaveBeenCalledOnce()
++  })
++
++  it('leaves a customer who asked for a person with the team', async () => {
++    assistantMock.getLatestInvolvement.mockResolvedValue(handedOff('explicit_request'))
++    await expectTurn(false)
++  })
++
++  it('leaves a hand-off the team has not answered', async () => {
++    assistantMock.getLatestInvolvement.mockResolvedValue(
++      handedOff('system_error', '2027-01-01T08:00:00.000Z')
++    )
++    await expectTurn(false)
++  })
++
++  it('leaves workflow steps on the upstream rule', async () => {
++    await runAssistantTurnForConversation(CONV, { surface: 'workflow_step' })
++    expect(assistantMock.runAssistantTurn).not.toHaveBeenCalled()
++  })
++
++  it('drops its answer when a teammate replied while it was working', async () => {
++    assistantMock.loadConversationThread
++      .mockResolvedValueOnce(quiet as never)
++      .mockResolvedValue([...quiet, message('team', '09:30')] as never)
++    await runAssistantTurnForConversation(CONV)
++    expect(assistantMock.runAssistantTurn).toHaveBeenCalledOnce()
++    expect(assistantMock.openInvolvement).not.toHaveBeenCalled()
++    expect(insertedMessages).toHaveLength(0)
++  })
++
++  it('hands a failed turn to the team again, also after an earlier hand-off', async () => {
++    assistantMock.getLatestInvolvement.mockResolvedValue(handedOff('system_error'))
++    assistantMock.runAssistantTurn.mockRejectedValue(new Error('llm down'))
++    await runAssistantTurnForConversation(CONV)
++    expect(assistantMock.openInvolvement).toHaveBeenCalledOnce()
++    expect(assistantMock.recordHandoff).toHaveBeenCalledWith(
++      'assistant_involvement_1',
++      'system_error'
++    )
++  })
++})
++
+ describe('runAssistantTurnForConversation escalation dispatch', () => {
+   it('persists an honest inability without opening involvement or stamping an answer', async () => {
+     assistantMock.runAssistantTurn.mockResolvedValue(

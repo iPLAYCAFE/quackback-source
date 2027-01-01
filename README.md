@@ -14,6 +14,7 @@ The upstream source together with these patches is the source of the program you
 
 | Release | Served at | Upstream | Patches |
 | --- | --- | --- | --- |
+| [`0.18.0-ipc.unified58-20270101`](releases/0.18.0-ipc.unified58-20270101/) | not served yet: `unified57` plus patch 40, which is off unless a portal turns it on | `main` (`v0.18.0+`, `#2460`) at `c9a95ecc380d53560c1e55a493c5a8e5cf87dc79` | 30 in order + `post-apply.py`: all 30 published (`complete: true`) |
 | [`0.18.0-ipc.unified57-20261230`](releases/0.18.0-ipc.unified57-20261230/) | all portals since 2026-12-30 (03:01Z; five of them since 2026-12-31): `unified56` on a newer upstream commit, a corrected patch 38 and new tests | `main` (`v0.18.0+`, `#2460`) at `c9a95ecc380d53560c1e55a493c5a8e5cf87dc79` | 29 in order + `post-apply.py`: all 29 published (`complete: true`) |
 | [`0.18.0-ipc.unified56-20261228`](releases/0.18.0-ipc.unified56-20261228/) | all six portals, 2026-12-28 (17:37Z) to 2026-12-30: `unified55` on a newer upstream commit, plus patches 37 and 38 | `main` (`v0.18.0+`, `#2437`) at `8dae7594caa513cc9ddcde88d79bd67b34d938d1` | 28 in order + `post-apply.py`: all 28 published (`complete: true`) |
 | [`0.18.0-ipc.unified55-20261225`](releases/0.18.0-ipc.unified55-20261225/) | all six portals, 2026-12-25 (20:34Z) to 2026-12-28: `unified54` on a newer upstream commit, plus patch 36 | `main` (`v0.18.0+`, `#2410`) at `5524b328a1628045cfa7d7a02654e2168c93aafd` | 26 in order + `post-apply.py`: all 26 published (`complete: true`) |
